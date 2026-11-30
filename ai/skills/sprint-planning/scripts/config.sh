@@ -35,6 +35,10 @@ SPRINT_AGENT_AUTHOR="${SPRINT_AGENT_AUTHOR:-app/posthog}"
 #                                      weekly hero announcement. Empty means the team
 #                                      isn't wired into that bot, so Step 6 skips the
 #                                      automated lookup and asks.
+# SPRINT_MEETING_TITLE              - Frontmatter title of the team's sprint planning
+#                                      meeting notes in SPRINT_MEETING_NOTES_DIR. Empty
+#                                      means the team has no exported meeting notes, so
+#                                      the plan comes from the project board.
 case "${SPRINT_TEAM:-feature-flags}" in
   platform | flags-platform)
     SPRINT_TEAM_SLUG="${SPRINT_TEAM_SLUG:-team-flags-platform}"
@@ -43,6 +47,7 @@ case "${SPRINT_TEAM:-feature-flags}" in
     SPRINT_GOALS_URL="${SPRINT_GOALS_URL:-https://posthog.com/teams/flags-platform#goals}"
     SPRINT_COMMENT_HEADER="${SPRINT_COMMENT_HEADER:-# Team Feature Flags Platform}"
     SPRINT_SUPPORT_HERO_SLACK_CHANNEL="${SPRINT_SUPPORT_HERO_SLACK_CHANNEL:-}"
+    SPRINT_MEETING_TITLE="${SPRINT_MEETING_TITLE:-}"
     ;;
   *)
     SPRINT_TEAM_SLUG="${SPRINT_TEAM_SLUG:-team-feature-flags}"
@@ -51,9 +56,13 @@ case "${SPRINT_TEAM:-feature-flags}" in
     SPRINT_GOALS_URL="${SPRINT_GOALS_URL:-https://posthog.com/teams/feature-flags#goals}"
     SPRINT_COMMENT_HEADER="${SPRINT_COMMENT_HEADER:-# Team Feature Flags}"
     SPRINT_SUPPORT_HERO_SLACK_CHANNEL="${SPRINT_SUPPORT_HERO_SLACK_CHANNEL:-C07Q2U4BH4L}"
+    SPRINT_MEETING_TITLE="${SPRINT_MEETING_TITLE:-Flags Sprint Planning}"
     ;;
 esac
 
 # Space-separated GitHub handles used only if the members API call fails.
 # Leave empty to fall back to asking the user.
 SPRINT_FALLBACK_MEMBERS="${SPRINT_FALLBACK_MEMBERS:-}"
+
+# Directory that Granola exports meeting notes into, searched recursively.
+SPRINT_MEETING_NOTES_DIR="${SPRINT_MEETING_NOTES_DIR:-$HOME/dev/haacked/notes/PostHog/raw}"

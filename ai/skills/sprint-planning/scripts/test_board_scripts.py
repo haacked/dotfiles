@@ -7,6 +7,7 @@ tests assert on the queries the scripts actually built.
 """
 
 import json
+from datetime import date, timedelta
 import os
 import subprocess
 from pathlib import Path
@@ -21,6 +22,8 @@ FETCH_APPROVED_PRS = SCRIPTS / "fetch-approved-prs.sh"
 ARCHIVE_DONE_ITEMS = SCRIPTS / "archive-done-items.sh"
 FETCH_BOARD_GOALS = SCRIPTS / "fetch-board-goals.sh"
 FETCH_TEAM_PRS = SCRIPTS / "fetch-team-prs.sh"
+FETCH_PREVIOUS_COMMENT = SCRIPTS / "fetch-previous-comment.sh"
+FETCH_QUARTER_GOALS = SCRIPTS / "fetch-quarter-goals.sh"
 GH_STUB = SCRIPTS / "gh_stub.py"
 
 
@@ -516,3 +519,88 @@ def test_search_fails_loudly_when_it_fills_the_limit(gh, script, args, stub):
     assert result.returncode != 0
     assert result.stdout == ""
     assert "--limit 5" in result.stderr
+
+
+# --- fetch-previous-comment.sh and fetch-quarter-goals.sh ---
+
+TEAM_COMMENT = """# Team Feature Flags
+
+**Support hero:**
+- @someone: 10/19 - 10/23
+
+## Quarter goals
+
+1. Ship "realtime" cohorts 🟡
+
+## Retro
+
+Shipped things.
+
+## Plan
+
+### High priority
+
+@someone
+- Do the next thing
+"""
+
+
+def sprint_issues(count):
+    """Return count sprint issues, newest first, with the first one covering today."""
+    start = date.today() - timedelta(days=2)
+    issues = []
+    for i in range(count):
+        s = start - timedelta(days=14 * i)
+        e = s + timedelta(days=11)
+        issues.append({"number": 500 - i, "title": f"Sprint - {s:%B} {s.day} to {e:%B} {e.day}"})
+    return json.dumps(issues)
+
+
+def test_previous_comment_sections_prints_raw_markdown_lines(gh):
+    result = gh.run(
+        FETCH_PREVIOUS_COMMENT,
+        ["--sections", "42"],
+        STUB_COMMENTS=json.dumps({"42": ["unrelated comment", TEAM_COMMENT]}),
+    )
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0] == "## Quarter goals"
+    assert '1. Ship "realtime" cohorts 🟡' in lines
+    assert "## Plan" in lines
+    assert "## Retro" not in lines
+
+
+def test_previous_comment_reports_an_issue_without_a_team_comment(gh):
+    result = gh.run(FETCH_PREVIOUS_COMMENT, ["42"], STUB_COMMENTS=json.dumps({"42": ["# Team Feature Flags Platform"]}))
+
+    assert result.stdout.strip() == "NOT_FOUND"
+
+
+def test_quarter_goals_skip_older_sprints_without_a_team_comment(gh):
+    # Issue 500 is the current sprint and 499 the previous one, so the walk starts at 498.
+    result = gh.run(
+        FETCH_QUARTER_GOALS,
+        STUB_SPRINT_ISSUES=sprint_issues(6),
+        STUB_COMMENTS=json.dumps({"499": [TEAM_COMMENT], "496": [TEAM_COMMENT]}),
+    )
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith("Sprint: #496 Sprint - ")
+    assert lines[1] == "## Quarter goals"
+    comment_calls = [c[1] for c in gh.calls if c[:1] == ["api"] and "/comments" in c[1]]
+    assert [c.split("/")[4] for c in comment_calls] == ["498", "497", "496"]
+
+
+def test_quarter_goals_stop_after_four_sprints(gh):
+    result = gh.run(
+        FETCH_QUARTER_GOALS,
+        STUB_SPRINT_ISSUES=sprint_issues(8),
+        STUB_COMMENTS=json.dumps({"493": [TEAM_COMMENT]}),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "NOT_FOUND"
+    comment_calls = [c[1] for c in gh.calls if c[:1] == ["api"] and "/comments" in c[1]]
+    assert len(comment_calls) == 4

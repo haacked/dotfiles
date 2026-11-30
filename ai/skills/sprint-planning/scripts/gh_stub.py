@@ -33,6 +33,10 @@ its --limit and only the fields --json names, as gh does. The ith result is PR
 i, or PR 1000 + i in the agent search, so the two sets never share a URL. It
 closes 2i seconds after SEARCH_EPOCH, or 2i + 1 in the agent search, so a merge
 of the two searches sorts into alternating order.
+
+STUB_SPRINT_ISSUES is the JSON array `gh issue list` returns. STUB_COMMENTS is a
+JSON object from issue number to the list of comment bodies on that issue; an
+issue it leaves out has no comments.
 """
 
 import json
@@ -75,6 +79,18 @@ if argv[:2] == ["project", "item-list"]:
     if total != "none":
         out["totalCount"] = int(total)
     print(json.dumps(out))
+    sys.exit(0)
+
+if argv[:2] == ["issue", "list"]:
+    print(os.environ.get("STUB_SPRINT_ISSUES", "[]"))
+    sys.exit(0)
+
+comments_path = re.fullmatch(r"repos/[^/]+/[^/]+/issues/(\d+)/comments(\?.*)?", argv[1]) if argv[:1] == ["api"] and len(argv) > 1 else None
+if comments_path:
+    bodies = json.loads(os.environ.get("STUB_COMMENTS", "{}")).get(comments_path.group(1), [])
+    # The scripts pass --jq '.[]', which prints one compact JSON object per line.
+    for body in bodies:
+        print(json.dumps({"body": body}))
     sys.exit(0)
 
 if argv[:2] == ["api", "user"]:
