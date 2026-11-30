@@ -593,6 +593,14 @@ def test_quarter_goals_skip_older_sprints_without_a_team_comment(gh):
     assert [c.split("/")[4] for c in comment_calls] == ["498", "497", "496"]
 
 
+def test_quarter_goals_not_found_when_no_sprint_precedes_the_previous_one(gh):
+    result = gh.run(FETCH_QUARTER_GOALS, STUB_SPRINT_ISSUES=sprint_issues(2))
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "NOT_FOUND"
+    assert not [c for c in gh.calls if c[:1] == ["api"] and "/comments" in c[1]]
+
+
 def test_quarter_goals_stop_after_four_sprints(gh):
     result = gh.run(
         FETCH_QUARTER_GOALS,

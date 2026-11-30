@@ -71,6 +71,14 @@ def test_ignores_meetings_outside_the_window(tmp_path):
     assert find_notes(tmp_path, TITLE, "2026-11-30") is None
 
 
+def test_window_includes_the_friday_before_and_excludes_the_saturday_after(tmp_path):
+    # 2026-11-27T20:00Z is Friday 11/27 at noon in Los Angeles.
+    want = note(tmp_path, "friday.md", TITLE, "2026-11-27T20:00:00Z")
+    # 2026-12-05T20:00Z is Saturday 12/05 at noon in Los Angeles. It is newer, so it would win if it matched.
+    note(tmp_path, "saturday.md", TITLE, "2026-12-05T20:00:00Z")
+    assert find_notes(tmp_path, TITLE, "2026-11-30") == want
+
+
 def test_uses_the_local_date_of_a_utc_timestamp(tmp_path):
     # 2026-12-05T02:00Z is Friday 12/04 at 6 PM in Los Angeles, inside the window.
     want = note(tmp_path, "late.md", TITLE, "2026-12-05T02:00:00Z")
