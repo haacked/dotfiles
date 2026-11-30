@@ -42,7 +42,7 @@ fi
 comment=$(gh api "repos/${SPRINT_REPO}/issues/${issue_number}/comments?per_page=100" \
   --paginate \
   --jq '.[]' 2>/dev/null \
-  | jq -s --arg hdr "$SPRINT_COMMENT_HEADER" \
+  | jq -rs --arg hdr "$SPRINT_COMMENT_HEADER" \
       '[.[] | select(.body | split("\n") | map(sub("[ \t\r]+$"; "")) | index($hdr) != null)] | first | .body // empty') \
   || comment=""
 

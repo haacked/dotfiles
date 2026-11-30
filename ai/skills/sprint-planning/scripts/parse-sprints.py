@@ -5,10 +5,13 @@ Reads a JSON array of sprint issues (with 'number' and 'title' fields) from
 stdin. Parses date ranges from titles like "Sprint - Feb 23 to March 8" and
 outputs the current and previous sprint as tab-separated fields.
 
-Usage: echo "$json" | python3 parse-sprints.py
+Usage: echo "$json" | python3 parse-sprints.py [--older N]
 
 Output format (tab-separated, single line):
   current_number\tcurrent_title\tsprint_start\tsprint_end\tprev_number\tprev_title\tprev_start\tprev_end
+
+With --older N, prints instead up to N sprints that started before the
+previous sprint, newest first, one "number\ttitle" line each.
 """
 
 import json
@@ -73,8 +76,8 @@ def parse_sprint_dates(title, today):
     return None, None
 
 
-def select_sprints(sprints, today):
-    """Select the current and previous sprints from a list of parsed sprints."""
+def parse_sprints(sprints, today):
+    """Return the sprints whose titles parse, sorted by start date, newest first."""
     parsed = []
     for s in sprints:
         start, end = parse_sprint_dates(s["title"], today)
@@ -86,8 +89,13 @@ def select_sprints(sprints, today):
                 "end": end,
             })
 
-    # Sort by start date descending (most recent first).
     parsed.sort(key=lambda x: x["start"], reverse=True)
+    return parsed
+
+
+def select_sprints(sprints, today):
+    """Select the current and previous sprints from a list of parsed sprints."""
+    parsed = parse_sprints(sprints, today)
 
     # Find the current sprint: today falls within [start, end].
     current = None
@@ -118,6 +126,14 @@ def select_sprints(sprints, today):
     return current, prev
 
 
+def older_sprints(sprints, today, limit):
+    """Return up to limit sprints that started before the previous sprint, newest first."""
+    _, prev = select_sprints(sprints, today)
+    if prev is None:
+        return []
+    return [s for s in parse_sprints(sprints, today) if s["start"] < prev["start"]][:limit]
+
+
 def sprint_to_tsv(s):
     """Format a sprint as tab-separated fields, or NOT_FOUND sentinels."""
     if s is None:
@@ -128,6 +144,10 @@ def sprint_to_tsv(s):
 def main():
     sprints = json.load(sys.stdin)
     today = date.today()
+    if len(sys.argv) == 3 and sys.argv[1] == "--older":
+        for s in older_sprints(sprints, today, int(sys.argv[2])):
+            print(f"{s['number']}\t{s['title']}")
+        return
     current, prev = select_sprints(sprints, today)
     print(f"{sprint_to_tsv(current)}\t{sprint_to_tsv(prev)}")
 

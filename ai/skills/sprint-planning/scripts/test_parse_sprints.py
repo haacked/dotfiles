@@ -17,6 +17,7 @@ parse_date = _mod.parse_date
 parse_sprint_dates = _mod.parse_sprint_dates
 select_sprints = _mod.select_sprints
 sprint_to_tsv = _mod.sprint_to_tsv
+older_sprints = _mod.older_sprints
 
 
 # --- parse_date ---
@@ -169,3 +170,29 @@ def test_sprint_to_tsv_with_sprint():
 
 def test_sprint_to_tsv_with_none():
     assert sprint_to_tsv(None) == "NOT_FOUND\tNOT_FOUND\tNOT_FOUND\tNOT_FOUND"
+
+
+# --- older_sprints ---
+
+_HISTORY = [
+    {"number": 140326, "title": "Sprint - November 30 to December 11"},
+    {"number": 116781, "title": "Sprint - October 19 to October 30"},
+    {"number": 133091, "title": "Sprint - November 16 to November 27"},
+    {"number": 124574, "title": "Sprint Nov 2 to Nov 13"},
+    {"number": 108337, "title": "Sprint - October 5 to October 16"},
+    {"number": 1, "title": "Not a sprint"},
+]
+
+
+def test_older_sprints_start_before_the_previous_sprint_newest_first():
+    older = older_sprints(_HISTORY, date(2026, 11, 30), 4)
+    assert [s["number"] for s in older] == [124574, 116781, 108337]
+
+
+def test_older_sprints_respects_the_limit():
+    older = older_sprints(_HISTORY, date(2026, 11, 30), 2)
+    assert [s["number"] for s in older] == [124574, 116781]
+
+
+def test_older_sprints_is_empty_without_a_previous_sprint():
+    assert older_sprints(_HISTORY[:1], date(2026, 11, 30), 4) == []
