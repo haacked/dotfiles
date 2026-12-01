@@ -49,8 +49,9 @@ esac
 RUN_KILL_AFTER_SECONDS="${OPS_REPORT_KILL_AFTER_SECONDS:-60}"
 
 # Services covered by the report. Edit this list to add or remove services.
-# Each entry must be a kebab-case slug that resolves to a Grafana dashboard tag
-# and a `{app="<slug>"}` Loki label (see ai/skills/ops-report/SKILL.md).
+# Each entry must be a kebab-case slug with an entry in
+# ai/skills/ops-report/references/services.md, which maps it to its Grafana
+# dashboards, metric selectors, and Loki labels.
 SERVICES=(
   "feature-flags-rust"
   "flag-definitions"

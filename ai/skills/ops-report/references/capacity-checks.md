@@ -1,6 +1,6 @@
 # Service-Specific Capacity Checks
 
-Capacity metrics that indicate approaching limits. All checks currently target the `feature-flags` service; other services have no entries yet. Run every query for each active region in parallel against that region's Prometheus datasource UID.
+Capacity metrics that indicate approaching limits. The service's entry in `services.md` names the sections to run. Run every query for each active region in parallel against that region's Prometheus datasource UID.
 
 ## Feature Flag Count Capacity
 
@@ -177,3 +177,34 @@ histogram_quantile(0.99, sum by(le) (rate(flags_billing_flush_duration_ms_bucket
 - Flush p99 > 5000ms sustained → Warning (half the tick interval). > 9000ms → Critical
 
 **Fallback:** if `flags_billing_records_total` returns no data (the service may not have rolled out the aggregator yet), omit the Billing Aggregator section from the report.
+
+## flag-definitions: Self-Heal Rebuild Queue
+
+When `flag-definitions` finds no cached definitions for a team, it returns 503 and enqueues a rebuild. The `drain_flag_definitions_rebuild_requests` Celery task drains that queue. These queries come from the Feature Flags - Definitions Self-Heal dashboard (`feature-flags-self-heal`). Each sparse counter ends in `or vector(0)`, so a quiet day returns 0 instead of an empty result. Every query here covers the whole window, so run each one as an instant query at `{window_end}`. A range query would evaluate the full lookback at every step, and its early points would read the previous window.
+
+**Cache-miss 503s** (requests that found no cached definitions):
+
+```promql
+sum(increase(flags_flag_definitions_cache_miss_total{reason="cache_miss"}[{window_hours}h])) or vector(0)
+```
+
+**Rebuild outcomes by result:**
+
+```promql
+sum by (result) (increase(posthog_flag_definitions_rebuild_processed_total[{window_hours}h])) or vector(0)
+```
+
+**Queue depth, oldest pending rebuild, and teams with an open circuit** (gauges; take the window maximum):
+
+```promql
+max(max_over_time(posthog_flag_definitions_rebuild_queue_depth[{window_hours}h]))
+max(max_over_time(posthog_flag_definitions_rebuild_oldest_age_seconds[{window_hours}h]))
+max(max_over_time(posthog_flag_definitions_rebuild_dead_letter_teams[{window_hours}h]))
+```
+
+**Interpretation thresholds:**
+
+- Any `result="failure"` rebuild → action item (Warning)
+- Teams with an open circuit above 0 → action item (Warning). Those teams get 503s until someone clears the circuit.
+- Oldest pending rebuild above 300s → action item (Warning). The drain task is not keeping up.
+- Cache-miss 503s with a matching count of successful rebuilds is self-heal working. Report it as information, not as an anomaly.
