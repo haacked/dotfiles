@@ -96,9 +96,9 @@ Store the output plus one as `{token_baseline_line}` (i.e., `line_count + 1`) so
 
 ### Step 2: Discover Dashboards
 
-Read `references/services.md`. If it has an entry for the service, record that entry's fields and use them in every later step. Skip the search below: a slug such as `flag-definitions` matches no dashboard title. Later steps write the entry's Envoy cluster as `{envoy_cluster}`, its Loki app as `{loki_app}`, and its worker keyword as `{service_keyword}`. For a service with no entry, `{loki_app}` is the service name, and `{service_keyword}` is the service name lowercased with hyphens replaced by underscores (e.g., `ingestion` → `ingestion`).
+Read `references/services.md`. If it has an entry for the service, record that entry's fields and use them in every later step. Skip the search below: a slug such as `flag-definitions` matches no dashboard title. Later steps write the entry's Envoy cluster as `{envoy_cluster}`, its Loki app as `{loki_app}`, and its worker keyword as `{service_keyword}`.
 
-Otherwise, search Grafana for dashboards related to the service, for each active region:
+For a service with no entry, `{loki_app}` is the service name, and `{service_keyword}` is the service name lowercased with hyphens replaced by underscores (e.g., `session-replay` → `session_replay`). For `{envoy_cluster}`, list the `upstream_cluster` label values on `{app="contour"}` with `list_loki_label_values` and use the one that contains the service name. If none does, skip the Contour query in Step 8. Search Grafana for dashboards related to the service, for each active region:
 
 ```text
 mcp__grafana__search_dashboards(query="{service}")

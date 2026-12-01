@@ -38,7 +38,7 @@ The Rust service behind `/flags/definitions` and `/api/feature_flag/local_evalua
 
 ### Key queries
 
-Use these in Step 5 in place of the categories that Step 4 extracts from the dashboards. Every query was checked to return a series in both regions on a healthy day.
+Use these in Step 5 in place of the categories that Step 4 extracts from the dashboards. Every query was checked to return a series in both regions on a healthy day. The `[5m]` ranges match the day step. For a week report, change them to `[30m]`, and for a month report to `[2h]`, the same values Step 5 uses for `$__rate_interval`.
 
 **Request rate:**
 
