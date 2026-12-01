@@ -162,7 +162,7 @@ When a check produces an anomaly, record its predicate in the shape Step 6 defin
 
 ### Step 6: Analyze Results
 
-An empty result from an error, failure, or miss counter means the counter did not increase in the window: report 0. A counter series does not exist until its first increment, so a healthy region returns no series for 5xx, cache misses, or rebuild failures. Write such queries with `or vector(0)`. Report NO DATA for a region only when the service's liveness series from `references/services.md` is also empty. Read it from the Step 5 results when Step 5 already ran it. For a service with no entry there, the request-rate series is the liveness series.
+An empty result from an error, failure, or miss counter means the counter did not increase in the window: report 0. A counter series does not exist until its first increment, so a healthy region returns no series for 5xx, cache misses, or rebuild failures. Write such queries with `or vector(0)`. That 0 holds only when the liveness series for the counter's metric source in `references/services.md` is non-empty. The Envoy liveness series vouches for Envoy 5xx counts and the Envoy success rate, and the application series vouches for application counters. When a source's liveness series is empty, report every metric from that source as NO DATA, even one whose query returned 0 or 1 through `or vector(...)`. Read a liveness series from the Step 5 results when Step 5 already ran it. For a service with no entry there, the request-rate series is the liveness series for every source.
 
 For each metric time series, compute:
 

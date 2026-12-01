@@ -180,7 +180,7 @@ histogram_quantile(0.99, sum by(le) (rate(flags_billing_flush_duration_ms_bucket
 
 ## flag-definitions: Self-Heal Rebuild Queue
 
-When `flag-definitions` finds no cached definitions for a team, it returns 503 and enqueues a rebuild. The `drain_flag_definitions_rebuild_requests` Celery task drains that queue. These queries come from the Feature Flags - Definitions Self-Heal dashboard (`feature-flags-self-heal`). Each sparse counter ends in `or vector(0)`, so a quiet day returns 0 instead of an empty result.
+When `flag-definitions` finds no cached definitions for a team, it returns 503 and enqueues a rebuild. The `drain_flag_definitions_rebuild_requests` Celery task drains that queue. These queries come from the Feature Flags - Definitions Self-Heal dashboard (`feature-flags-self-heal`). Each sparse counter ends in `or vector(0)`, so a quiet day returns 0 instead of an empty result. Every query here covers the whole window, so run each one as an instant query at `{window_end}`. A range query would evaluate the full lookback at every step, and its early points would read the previous window.
 
 **Cache-miss 503s** (requests that found no cached definitions):
 

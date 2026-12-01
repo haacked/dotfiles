@@ -9,7 +9,7 @@ A service slug does not always match its Grafana dashboard titles, its Envoy clu
 - **Namespace / container:** the Kubernetes labels for restarts, CPU, memory, and HPA queries.
 - **Loki app:** the `app` label for application logs.
 - **Worker keyword:** the `|= "..."` line filter for `{app="posthog-worker-django"}` logs in Step 8.
-- **Liveness series:** the queries whose empty result means the service, or its scrape, is down. Step 6 reads these before it reports NO DATA.
+- **Liveness series:** one query per metric source, such as Envoy, the application, Kubernetes, or Celery. An empty result means that source, or its scrape, is down. Step 6 reads these before it reports a counter from that source as 0.
 - **Capacity checks:** the sections of `capacity-checks.md` that Step 5b runs.
 
 ## feature-flags (also `feature-flags-rust`)
@@ -21,7 +21,7 @@ The Rust `/flags` evaluation service.
 - **Namespace / container:** `feature-flags` / `feature-flags`. The HPAs are `keda-hpa-feature-flags-1a`, `-1b`, and `-1c`, one per zone.
 - **Loki app:** `feature-flags`
 - **Worker keyword:** `feature_flags`
-- **Liveness series:** `sum(rate(envoy_cluster_upstream_rq{envoy_cluster_name="feature-flags_feature-flags_3001"}[5m]))`
+- **Liveness series:** Envoy and every other source: `sum(rate(envoy_cluster_upstream_rq{envoy_cluster_name="feature-flags_feature-flags_3001"}[5m]))`
 - **Capacity checks:** "Feature Flag Count Capacity", "Scheduled Task Performance", "Sync Task Health", "HPA Scaling Efficiency", and "Billing Aggregator"
 
 ## flag-definitions
@@ -33,12 +33,16 @@ The Rust service behind `/flags/definitions` and `/api/feature_flag/local_evalua
 - **Namespace / container:** `feature-flags-definitions` / `feature-flags-definitions`. The HPAs are `keda-hpa-feature-flags-definitions-1a`, `-1b`, and `-1c`, one per zone, with 8 max replicas each.
 - **Loki app:** `feature-flags-definitions`. The `level` field is in the JSON body, not a stream label. The app logs about 114M lines a day in the US, so a week or month scan runs one query per day.
 - **Worker keyword:** `flag_definitions`. It matches the `drain_flag_definitions_rebuild_requests` Celery task.
-- **Liveness series:** `sum(rate(flags_flag_definitions_requests_total[5m]))` and `count(kube_pod_container_status_ready{namespace="feature-flags-definitions", container="feature-flags-definitions"})`
+- **Liveness series:**
+  - Envoy: `sum(rate(envoy_cluster_upstream_rq{envoy_cluster_name="feature-flags-definitions_feature-flags-definitions_3001"}[5m]))`
+  - Application: `sum(rate(flags_flag_definitions_requests_total[5m]))`
+  - Kubernetes: `count(kube_pod_container_status_ready{namespace="feature-flags-definitions", container="feature-flags-definitions"})`
+  - Celery self-heal task: `max(posthog_flag_definitions_rebuild_queue_depth)`
 - **Capacity checks:** "flag-definitions: Self-Heal Rebuild Queue"
 
 ### Key queries
 
-Use these in Step 5 in place of the categories that Step 4 extracts from the dashboards. Every query was checked to return a series in both regions on a healthy day. The `[5m]` ranges match the day step. For a week report, change them to `[30m]`, and for a month report to `[2h]`, the same values Step 5 uses for `$__rate_interval`.
+Use these in Step 5 in place of the categories that Step 4 extracts from the dashboards. Every query was checked to return a series in both regions on a healthy day. The `[5m]` ranges match the day step. For a week report, change them to `[30m]`, and for a month report to `[2h]`, the same values Step 5 uses for `$__rate_interval`. A query with a `[{window_hours}h]` range is a window total: run it as an instant query at `{window_end}`. A range query would evaluate the full lookback at every step, so its early points would read the previous window.
 
 **Request rate:**
 
