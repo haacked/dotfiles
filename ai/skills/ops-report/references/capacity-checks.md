@@ -1,6 +1,6 @@
 # Service-Specific Capacity Checks
 
-Capacity metrics that indicate approaching limits. Every section targets the `feature-flags` service except "flag-definitions: Self-Heal Rebuild Queue", which targets `flag-definitions`. The service's entry in `services.md` names the sections to run. Run every query for each active region in parallel against that region's Prometheus datasource UID.
+Capacity metrics that indicate approaching limits. The service's entry in `services.md` names the sections to run. Run every query for each active region in parallel against that region's Prometheus datasource UID.
 
 ## Feature Flag Count Capacity
 

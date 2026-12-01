@@ -22,7 +22,7 @@ The Rust `/flags` evaluation service.
 - **Loki app:** `feature-flags`
 - **Worker keyword:** `feature_flags`
 - **Liveness series:** `sum(rate(envoy_cluster_upstream_rq{envoy_cluster_name="feature-flags_feature-flags_3001"}[5m]))`
-- **Capacity checks:** every section except "flag-definitions: Self-Heal Rebuild Queue"
+- **Capacity checks:** "Feature Flag Count Capacity", "Scheduled Task Performance", "Sync Task Health", "HPA Scaling Efficiency", and "Billing Aggregator"
 
 ## flag-definitions
 
@@ -31,10 +31,10 @@ The Rust service behind `/flags/definitions` and `/api/feature_flag/local_evalua
 - **Dashboards:** `dcfcxexi6vn4zkf` (Feature Flags - Definitions), `feature-flags-self-heal` (Feature Flags - Definitions Self-Heal)
 - **Envoy cluster:** `feature-flags-definitions_feature-flags-definitions_3001`
 - **Namespace / container:** `feature-flags-definitions` / `feature-flags-definitions`. The HPAs are `keda-hpa-feature-flags-definitions-1a`, `-1b`, and `-1c`, one per zone, with 8 max replicas each.
-- **Loki app:** `feature-flags-definitions`. The `level` field is in the JSON body, not a stream label, so filter with `| json | level=~"(?i)(warn|warning)"`. A stream selector such as `{app="feature-flags-definitions", level="WARN"}` matches nothing. The app logs about 114M lines a day in the US, so a week or month scan runs one query per day.
+- **Loki app:** `feature-flags-definitions`. The `level` field is in the JSON body, not a stream label. The app logs about 114M lines a day in the US, so a week or month scan runs one query per day.
 - **Worker keyword:** `flag_definitions`. It matches the `drain_flag_definitions_rebuild_requests` Celery task.
 - **Liveness series:** `sum(rate(flags_flag_definitions_requests_total[5m]))` and `count(kube_pod_container_status_ready{namespace="feature-flags-definitions", container="feature-flags-definitions"})`
-- **Capacity checks:** "flag-definitions: Self-Heal Rebuild Queue" only
+- **Capacity checks:** "flag-definitions: Self-Heal Rebuild Queue"
 
 ### Key queries
 

@@ -96,7 +96,7 @@ Store the output plus one as `{token_baseline_line}` (i.e., `line_count + 1`) so
 
 ### Step 2: Discover Dashboards
 
-Read `references/services.md`. If it has an entry for the service, record that entry's dashboard UIDs, Envoy cluster, namespace, container, Loki app, worker keyword, liveness series, and capacity checks, and use them in every later step. Skip the search below: a slug such as `flag-definitions` matches no dashboard title.
+Read `references/services.md`. If it has an entry for the service, record that entry's fields and use them in every later step. Skip the search below: a slug such as `flag-definitions` matches no dashboard title. Later steps write the entry's Envoy cluster as `{envoy_cluster}`, its Loki app as `{loki_app}`, and its worker keyword as `{service_keyword}`. For a service with no entry, `{loki_app}` is the service name, and `{service_keyword}` is the service name lowercased with hyphens replaced by underscores (e.g., `ingestion` → `ingestion`).
 
 Otherwise, search Grafana for dashboards related to the service, for each active region:
 
@@ -123,7 +123,7 @@ The US Loki datasource is typically named `Loki-logs` (uid `P44D702D3E93867EC`),
 
 ### Step 4: Extract Key Queries from Dashboards
 
-If the service's entry in `references/services.md` has a "Key queries" section, use those queries for the categories they cover, and extract panel queries only for the categories they leave out.
+If the service's entry in `references/services.md` has a "Key queries" section, use those queries for the categories they cover. Extract panel queries only from the entry's first dashboard, and only for the categories below that the key queries leave out.
 
 For the most important dashboards (the "general" or overview dashboard first, then latency, cache, and pods dashboards), extract panel queries for each active region:
 
@@ -162,7 +162,7 @@ When a check produces an anomaly, record its predicate in the shape Step 6 defin
 
 ### Step 6: Analyze Results
 
-An empty result from an error, failure, or miss counter means the counter did not increase in the window: report 0. A counter series does not exist until its first increment, so a healthy region returns no series for 5xx, cache misses, or rebuild failures. Write such queries with `or vector(0)`. Report NO DATA for a region only when the service's liveness series from `references/services.md` is also empty. For a service with no entry there, the request-rate series is the liveness series.
+An empty result from an error, failure, or miss counter means the counter did not increase in the window: report 0. A counter series does not exist until its first increment, so a healthy region returns no series for 5xx, cache misses, or rebuild failures. Write such queries with `or vector(0)`. Report NO DATA for a region only when the service's liveness series from `references/services.md` is also empty. Read it from the Step 5 results when Step 5 already ran it. For a service with no entry there, the request-rate series is the liveness series.
 
 For each metric time series, compute:
 
@@ -317,10 +317,10 @@ Query each region where an anomaly was detected using that region's Loki datasou
 The Contour/Envoy access logs are in each region's `Loki-logs` datasource (use the UID discovered in Step 3). Key labels:
 
 - `app="contour"` - Envoy access logs (NOT `app="envoy"`, which is sparse internal logs)
-- `upstream_cluster` - The backend service: the Envoy cluster from `references/services.md`, e.g., `feature-flags_feature-flags_3001`
+- `upstream_cluster` - The backend service, `{envoy_cluster}`, e.g., `feature-flags_feature-flags_3001`
 - `response_code` - HTTP status code as a label (e.g., `"503"`, `"500"`)
 
-Application logs use the Loki app from `references/services.md`, e.g., `app="feature-flags"`, or the service name for a service with no entry there. The examples below use `{loki_app}` and `{envoy_cluster}` for those values.
+Application logs use `app="{loki_app}"`, e.g., `app="feature-flags"`.
 
 #### Query 5xx errors
 
@@ -351,7 +351,7 @@ Check whether the application itself is logging errors for each affected region:
 ```text
 mcp__grafana__query_loki_logs(
   datasourceUid="{loki_uid}",
-  logql='{app="{loki_app}"} | json | level=~"(?i)error"',
+  logql='{app="{loki_app}"} |~ "(?i)error" | json | level=~"(?i)error"',
   startRfc3339="{spike_start}",
   endRfc3339="{spike_end}",
   limit=20
@@ -366,7 +366,7 @@ Regardless of whether anomalies were detected in Step 6, scan the application lo
 # errors
 mcp__grafana__query_loki_logs(
   datasourceUid="{loki_uid}",
-  logql='{app="{loki_app}"} | json | level =~ "(?i)(error|err)"',
+  logql='{app="{loki_app}"} |~ "(?i)err" | json | level =~ "(?i)(error|err)"',
   startRfc3339="{window_start}",
   endRfc3339="{window_end}",
   limit=50
@@ -375,7 +375,7 @@ mcp__grafana__query_loki_logs(
 # warnings
 mcp__grafana__query_loki_logs(
   datasourceUid="{loki_uid}",
-  logql='{app="{loki_app}"} | json | level =~ "(?i)(warn|warning)"',
+  logql='{app="{loki_app}"} |~ "(?i)warn" | json | level =~ "(?i)(warn|warning)"',
   startRfc3339="{window_start}",
   endRfc3339="{window_end}",
   limit=50
@@ -400,7 +400,7 @@ For each region, group the results by message pattern (strip timestamps, request
 Regardless of whether anomalies were detected, scan the worker logs across the **entire reporting window** for errors and warnings related to the service being reported on. Use the same query pattern as the broad log scan above, but with two changes:
 
 - **App label:** `{app="posthog-worker-django"}` instead of `{app="{loki_app}"}`
-- **Line filter:** Add `|= "{service_keyword}"` to scope results to the service. `service_keyword` is the worker keyword from `references/services.md`. For a service with no entry there, derive it from `service` by lowercasing and replacing hyphens with underscores (e.g., `ingestion` → `ingestion`)
+- **Line filter:** Add `|= "{service_keyword}"` to scope results to the service
 
 Run errors and warnings for each active region, with `limit=50`, using the same `{window_start}`/`{window_end}` range. Apply the same `json` parser with level filter, and the same unstructured-log fallback pattern if `json` doesn't match.
 
@@ -507,7 +507,7 @@ Use these thresholds to determine the overall status. Severity measures a spike'
 | **Degraded** | Success rate 95-99%, P99 500ms-2s, brief error spikes, scaling pressure, occasional minor latency spikes, or a critical spike confined to one or two consecutive data points while the window's success rate stays above 99% |
 | **Unhealthy** | Success rate <95%, P99 >2s, sustained errors, restarts, pool exhaustion, frequent latency spikes, or a critical spike spanning three or more consecutive data points |
 
-When the service's entry in `references/services.md` defines its success rate, use that definition. For `flag-definitions`, the success rate excludes only 5xx, because SDKs that poll with a revoked key keep 4xx at several percent of traffic.
+When the service's entry in `references/services.md` defines its success rate, use that definition.
 
 ## Writing Style
 
