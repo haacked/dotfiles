@@ -15,7 +15,7 @@ In every repository, the gate refuses when:
     EXPECTED. checks-rollup.jq puts every unrecognized state, such as STARTUP_FAILURE
     or STALE, in the pending bucket, so the gate reads the state and refuses those.
     checks-rollup.jq also keeps only the newest run of a check, so a running check
-    still refuses when an earlier run of it at the head failed or was cancelled;
+    still refuses when its newest finished run at the head did not pass or skip;
   - the review decision is REVIEW_REQUIRED or CHANGES_REQUESTED, or a reviewer's
     latest decisive review requests changes;
   - a requested bot has not reviewed yet;
@@ -170,13 +170,13 @@ def normalize(raw):
         for method, key in (("MERGE", "mergeCommitAllowed"), ("SQUASH", "squashMergeAllowed"), ("REBASE", "rebaseMergeAllowed"))
         if repo.get(key)
     ]
-    failed_runs = failed_run_keys(pr.get("statusCheckRollup"))
+    behind_failed_runs = checks_behind_a_failed_run(pr.get("statusCheckRollup"))
     checks = [
         {
             "name": c.get("name") or "",
             "state": c.get("state") or "",
             "bucket": c.get("bucket") or "",
-            "earlier_run_failed": (c.get("name") or "", c.get("workflow") or "") in failed_runs,
+            "after_failed_run": (c.get("name") or "", c.get("workflow") or "") in behind_failed_runs,
         }
         for c in raw["checks"]
     ]
@@ -381,7 +381,7 @@ def merge_method(repo):
 
 
 def is_running(check):
-    return check["bucket"] == "pending" and check["state"] in RUNNING_CHECK_STATES and not check["earlier_run_failed"]
+    return check["bucket"] == "pending" and check["state"] in RUNNING_CHECK_STATES and not check["after_failed_run"]
 
 
 def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_checks=False):
@@ -405,7 +405,7 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
         reasons.append(f"GitHub reports the PR as {pr['mergeable'] or 'UNKNOWN'}, not MERGEABLE")
     for check in pr["checks"]:
         if check["bucket"] not in GREEN_CHECK_BUCKETS and not (allow_pending_checks and is_running(check)):
-            earlier = ", and an earlier run of it at this head failed" if check["earlier_run_failed"] and check["bucket"] == "pending" else ""
+            earlier = ", and its last finished run at this head did not pass" if check["after_failed_run"] else ""
             reasons.append(f"check {check['name']} is {check['state'] or 'UNKNOWN'}{earlier}")
     for request in pr["review_requests"]:
         if is_bot(request) or policy == "haacked":
@@ -497,8 +497,18 @@ def checks_rollup(rollup):
     return json.loads(result.stdout)
 
 
-def failed_run_keys(rollup):
-    """Return the (name, workflow) of each check with a failed or cancelled run, counting the runs that checks_rollup drops as older duplicates."""
+def dedup_key(run):
+    """Return the key that checks-rollup.jq's dedup_key gives a rollup node."""
+    if run.get("__typename") == "StatusContext":
+        return "s:" + (run.get("context") or "")
+    return "c:" + (run.get("name") or "") + "/" + (run.get("workflowName") or "")
+
+
+def checks_behind_a_failed_run(rollup):
+    """Return the (name, workflow) of each check whose newest run is still running and whose newest finished run did not pass or skip.
+
+    checks_rollup keeps only each check's newest run, so this reads every run.
+    """
     if not rollup:
         return set()
     # jq runs the filter once per input, so a one-run array per line skips its deduplication.
@@ -506,8 +516,19 @@ def failed_run_keys(rollup):
     result = subprocess.run(["jq", "-c", "-f", str(CHECKS_ROLLUP_JQ)], input=lines, capture_output=True, text=True)
     if result.returncode != 0:
         raise GateError(f"{CHECKS_ROLLUP_JQ.name} failed: {result.stderr.strip()}")
-    runs = [run for line in result.stdout.splitlines() for run in json.loads(line)]
-    return {(run["name"], run["workflow"]) for run in runs if run["bucket"] in ("fail", "cancel")}
+    # A check name can hold U+2028, which str.splitlines() treats as a line break.
+    outputs = [json.loads(line) for line in result.stdout.split("\n") if line]
+    groups = {}
+    for index, (node, output) in enumerate(zip(rollup, outputs)):
+        # jq sorts by startedAt and keeps the later input of a tie.
+        groups.setdefault(dedup_key(node), []).append(((node.get("startedAt") or "", index), output[0]))
+    behind = set()
+    for runs in groups.values():
+        newest = max(runs, key=lambda run: run[0])[1]
+        finished = [run for run in runs if run[1]["state"] not in RUNNING_CHECK_STATES]
+        if newest["state"] in RUNNING_CHECK_STATES and finished and max(finished, key=lambda run: run[0])[1]["bucket"] not in GREEN_CHECK_BUCKETS:
+            behind.add((newest["name"], newest["workflow"]))
+    return behind
 
 
 def gh_pages(path):
