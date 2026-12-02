@@ -86,8 +86,21 @@ def haacked_ready():
     return base_data("haacked")
 
 
-def decide(data, head=HEAD, addressed=ADDRESSED, reviewhog=True):
-    return merge_gate.decide(data, head, addressed, reviewhog)
+def decide(data, head=HEAD, addressed=ADDRESSED, reviewhog=True, **options):
+    return merge_gate.decide(data, head, addressed, reviewhog, **options)
+
+
+# The CheckRun statuses and the StatusContext state that mean a check is still running.
+IN_PROGRESS_STATES = ("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED")
+# checks-rollup.jq buckets every state it does not recognize as pending.
+NOT_RUNNING_PENDING_STATES = ("STARTUP_FAILURE", "STALE", "", "WEIRD", "queued")
+NOT_GREEN_BUCKETS = ("fail", "cancel", "", "weird")
+
+
+def with_check(bucket, state, name="build"):
+    data = posthog_ready()
+    data["pr"]["checks"].append({"name": name, "state": state, "bucket": bucket})
+    return data
 
 
 class MergeGateTest(unittest.TestCase):
@@ -134,11 +147,58 @@ class CommonRulesTest(MergeGateTest):
             data["pr"]["mergeable"] = state
             self.assert_refused(data, "not MERGEABLE")
 
-    def test_red_or_pending_check_is_refused(self):
-        for bucket in ("fail", "pending", "cancel", ""):
-            data = posthog_ready()
-            data["pr"]["checks"].append({"name": "build", "state": "X", "bucket": bucket})
-            self.assert_refused(data, "check build is")
+    def test_pending_check_in_each_running_state_passes_when_pending_checks_are_allowed(self):
+        for state in IN_PROGRESS_STATES:
+            with self.subTest(state=state):
+                self.assert_merges(with_check("pending", state), allow_pending_checks=True)
+
+    def test_failed_cancelled_or_unknown_check_is_refused_when_pending_checks_are_allowed(self):
+        for bucket in NOT_GREEN_BUCKETS:
+            for state in ("X", *IN_PROGRESS_STATES):
+                with self.subTest(bucket=bucket, state=state):
+                    self.assert_refused(with_check(bucket, state), "check build is", allow_pending_checks=True)
+
+    def test_pending_bucket_with_unknown_state_is_refused_when_pending_checks_are_allowed(self):
+        for state in NOT_RUNNING_PENDING_STATES:
+            with self.subTest(state=state):
+                self.assert_refused(with_check("pending", state), "check build is", allow_pending_checks=True)
+
+    def test_every_non_green_check_is_refused_by_default(self):
+        cases = [("pending", state) for state in (*IN_PROGRESS_STATES, *NOT_RUNNING_PENDING_STATES)]
+        cases += [(bucket, state) for bucket in NOT_GREEN_BUCKETS for state in ("X", "IN_PROGRESS", "STARTUP_FAILURE")]
+        for bucket, state in cases:
+            with self.subTest(bucket=bucket, state=state):
+                self.assert_refused(with_check(bucket, state), "check build is")
+
+    def test_green_checks_merge_whether_or_not_pending_checks_are_allowed(self):
+        for bucket, state in (("pass", "SUCCESS"), ("skipping", "SKIPPED"), ("skipping", "NEUTRAL")):
+            for allowed in (False, True):
+                with self.subTest(bucket=bucket, allowed=allowed):
+                    self.assert_merges(with_check(bucket, state), allow_pending_checks=allowed)
+
+    def test_no_checks_merge_whether_or_not_pending_checks_are_allowed(self):
+        for allowed in (False, True):
+            with self.subTest(allowed=allowed):
+                data = posthog_ready()
+                data["pr"]["checks"] = []
+                self.assert_merges(data, allow_pending_checks=allowed)
+
+    def test_failed_check_beside_a_pending_check_is_refused_when_pending_checks_are_allowed(self):
+        data = with_check("pending", "IN_PROGRESS")
+        data["pr"]["checks"].append({"name": "e2e", "state": "FAILURE", "bucket": "fail"})
+        verdict = self.assert_refused(data, "check e2e is FAILURE", allow_pending_checks=True)
+        self.assert_no_reason(verdict, "check build is")
+
+    def test_allowed_pending_check_does_not_clear_other_refusals(self):
+        data = with_check("pending", "IN_PROGRESS")
+        data["pr"]["is_draft"] = True
+        verdict = self.assert_refused(data, "draft", allow_pending_checks=True)
+        self.assert_no_reason(verdict, "check build is")
+
+    def test_pending_check_does_not_lift_the_moved_head_refusal(self):
+        data = with_check("pending", "QUEUED")
+        data["pr"]["head_sha"] = OLD
+        self.assert_refused(data, "not the expected", allow_pending_checks=True)
 
     def test_pending_bot_review_request_is_refused_in_posthog_repos(self):
         data = posthog_ready()
@@ -863,6 +923,23 @@ class NormalizeTest(unittest.TestCase):
     def test_empty_rollup_has_no_checks(self):
         self.assertEqual(merge_gate.checks_rollup(None), [])
 
+    def test_normalized_running_checks_pass_when_pending_checks_are_allowed(self):
+        data = merge_gate.normalize(raw_gh_output())
+        verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
+        self.assertFalse(any(reason.startswith("check ") for reason in verdict["reasons"]), verdict["reasons"])
+
+    def test_normalized_pending_bucket_that_is_not_running_refuses_when_pending_checks_are_allowed(self):
+        rollup = [
+            {"__typename": "CheckRun", "name": "boot", "workflowName": "CI", "status": "COMPLETED", "conclusion": "STARTUP_FAILURE", "startedAt": "2026-11-04T09:00:00Z"},
+            {"__typename": "CheckRun", "name": "old", "workflowName": "CI", "status": "COMPLETED", "conclusion": "STALE", "startedAt": "2026-11-04T09:00:00Z"},
+            {"__typename": "StatusContext", "context": "ci/blank", "state": "", "startedAt": "2026-11-04T09:00:00Z"},
+        ]
+        data = merge_gate.normalize(raw_gh_output(rollup))
+        self.assertEqual({c["bucket"] for c in data["pr"]["checks"]}, {"pending"})
+        verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
+        for reason in ("check boot is STARTUP_FAILURE", "check old is STALE", "check ci/blank is UNKNOWN"):
+            self.assertIn(reason, verdict["reasons"])
+
     def test_normalized_pending_checks_refuse(self):
         data = merge_gate.normalize(raw_gh_output())
         verdict = merge_gate.decide(data, HEAD, ADDRESSED, True)
@@ -870,8 +947,8 @@ class NormalizeTest(unittest.TestCase):
         self.assertIn("check ci/legacy is PENDING", verdict["reasons"])
 
 
-def mergeable_raw():
-    raw = raw_gh_output(ROLLUP[:2])
+def mergeable_raw(rollup=ROLLUP[:2]):
+    raw = raw_gh_output(rollup)
     raw["reviews"] = raw["reviews"][:1]
     raw["threads"] = []
     raw["timeline"] = []
@@ -921,6 +998,14 @@ class MainTest(unittest.TestCase):
         code, verdict = self.run_main(argv, [posthog_without_reviewhog_raw()])
         self.assertEqual(code, 3)
         self.assertIn("no ReviewHog round was requested on this PR", verdict["reasons"])
+
+    def test_allow_pending_checks_flag_reaches_decide(self):
+        argv = ["--head", HEAD, "--addressed-at", ADDRESSED]
+        code, verdict = self.run_main([*argv, "--allow-pending-checks"], [mergeable_raw(ROLLUP[:3])])
+        self.assertEqual(code, 0, verdict)
+        code, verdict = self.run_main(argv, [mergeable_raw(ROLLUP[:3])])
+        self.assertEqual(code, 3)
+        self.assertIn("check slow is IN_PROGRESS", verdict["reasons"])
 
     def test_unknown_mergeability_is_read_again_once(self):
         unknown = mergeable_raw()

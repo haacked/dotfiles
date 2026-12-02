@@ -10,7 +10,10 @@ In every repository, the gate refuses when:
     branch other than the repository's default branch;
   - GitHub does not report it MERGEABLE after one 30-second retry of UNKNOWN;
   - a check, deduplicated the way ci-monitor's checks-rollup.jq does, is not passing
-    or skipped;
+    or skipped. With --allow-pending-checks, a check that is still running also
+    passes when its state is QUEUED, IN_PROGRESS, WAITING, PENDING, REQUESTED, or
+    EXPECTED. checks-rollup.jq puts every unrecognized state, such as STARTUP_FAILURE
+    or STALE, in the pending bucket, so the gate reads the state and refuses those;
   - the review decision is REVIEW_REQUIRED or CHANGES_REQUESTED, or a reviewer's
     latest decisive review requests changes;
   - a requested bot has not reviewed yet;
@@ -77,6 +80,7 @@ COPILOT_LOGINS = set(json.loads((SKILLS_DIR / "wait-for-pr-reviews" / "scripts" 
 # GitHub shows a deleted account's reviews and comments as "ghost", or with no user.
 DELETED_LOGINS = {"", "ghost"}
 GREEN_CHECK_BUCKETS = {"pass", "skipping"}
+RUNNING_CHECK_STATES = {"QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"}
 CHECKS_ROLLUP_JQ = SKILLS_DIR / "ci-monitor" / "scripts" / "helpers" / "checks-rollup.jq"
 MERGEABILITY_RETRY_SECONDS = 30
 DECISIVE_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
@@ -365,7 +369,11 @@ def merge_method(repo):
     return next((m for m in MERGE_METHOD_ORDER if m in allowed), None)
 
 
-def decide(data, head_sha, addressed_at, reviewhog_required):
+def is_running(check):
+    return check["bucket"] == "pending" and check["state"] in RUNNING_CHECK_STATES
+
+
+def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_checks=False):
     repo, pr = data["repo"], data["pr"]
     author = lower(pr["author"])
     owner = lower(repo["owner"])
@@ -385,7 +393,7 @@ def decide(data, head_sha, addressed_at, reviewhog_required):
     if pr["mergeable"] != "MERGEABLE":
         reasons.append(f"GitHub reports the PR as {pr['mergeable'] or 'UNKNOWN'}, not MERGEABLE")
     for check in pr["checks"]:
-        if check["bucket"] not in GREEN_CHECK_BUCKETS:
+        if check["bucket"] not in GREEN_CHECK_BUCKETS and not (allow_pending_checks and is_running(check)):
             reasons.append(f"check {check['name']} is {check['state'] or 'UNKNOWN'}")
     for request in pr["review_requests"]:
         if is_bot(request) or policy == "haacked":
@@ -534,6 +542,7 @@ def main(argv=None):
     parser.add_argument("--head", required=True, help="full SHA the approval must apply to")
     parser.add_argument("--addressed-at", help="UTC time (YYYY-MM-DDTHH:MM:SSZ) when the last address-pr-reviews pass started reading comments")
     parser.add_argument("--no-reviewhog", action="store_true", help="do not require a finished ReviewHog round")
+    parser.add_argument("--allow-pending-checks", action="store_true", help="let a check that is still running pass; a failed or unrecognized check still refuses")
     args = parser.parse_args(argv)
     if args.addressed_at is not None and not ISO_UTC.match(args.addressed_at):
         parser.error("--addressed-at must look like 2026-11-04T17:05:00Z")
@@ -542,7 +551,7 @@ def main(argv=None):
         if data["pr"]["state"] == "OPEN" and data["pr"]["mergeable"] == "UNKNOWN":
             time.sleep(MERGEABILITY_RETRY_SECONDS)
             data = normalize(fetch(args.pr))
-        verdict = decide(data, args.head, args.addressed_at, not args.no_reviewhog)
+        verdict = decide(data, args.head, args.addressed_at, not args.no_reviewhog, args.allow_pending_checks)
     except (GateError, json.JSONDecodeError, KeyError, TypeError) as error:
         print(json.dumps({"merge": False, "error": str(error)}))
         return 1
