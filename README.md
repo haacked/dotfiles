@@ -72,6 +72,7 @@ Skills live in [`ai/skills/`](ai/skills). The installer symlinks the same direct
 | [`spawn-task`](ai/skills/spawn-task) | Start a task in a new worktree as its own Switchboard session, working from a brief written out of the current conversation. Inside a Switchboard session, the new one is its child. |
 | [`sprint-planning`](ai/skills/sprint-planning) | Bi-weekly sprint planning updates for the Feature Flags Platform team. |
 | [`squash`](ai/skills/squash) | Squash each contributor's run of contiguous commits on the branch into one, preserving authorship. |
+| [`sync-branch`](ai/skills/sync-branch) | Bring the branch up to date with its base and push, picking squash, rebase, or merge from its reviewers, commit authors, and commit count. |
 | [`standup`](ai/skills/standup) | Generate standup notes from your recent GitHub PR activity. |
 | [`support`](ai/skills/support) | Support hero workflow: start ticket investigations, find prior notes, generate weekly highlights. |
 | [`teach`](ai/skills/teach) | Teach a topic over several sessions in a workspace of lessons, reference sheets, and learning records. Copied from Matt Pocock's [`mattpocock/skills`](https://github.com/mattpocock/skills) under the MIT license. |
