@@ -39,8 +39,8 @@ ATTEMPTS = "go-codex-reviews"
 # Astra is the strongest Codex model. go reviews with it whatever model the Codex config names.
 MODEL = "gpt-6.2-astra"
 # Max is the highest effort the API accepts.
-# Codex's ultra setting adds a developer message that tells the model to delegate to subagents.
-# This review turns subagents off.
+# At max, Codex tells the model not to spawn subagents.
+# At ultra, Codex tells the model to delegate to subagents.
 REASONING_EFFORT = "max"
 SEVERITIES = ["critical", "high", "medium", "low"]
 STATUSES = ["completed", "blocked"]
