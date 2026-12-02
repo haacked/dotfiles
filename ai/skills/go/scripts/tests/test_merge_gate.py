@@ -61,7 +61,7 @@ def base_data(owner="PostHog"):
             "author": "haacked",
             "review_decision": "",
             "mergeable": "MERGEABLE",
-            "checks": [{"name": "tests", "state": "SUCCESS", "bucket": "pass"}, {"name": "lint", "state": "SKIPPED", "bucket": "skipping"}],
+            "checks": [{"name": "tests", "state": "SUCCESS", "bucket": "pass", "earlier_run_failed": False}, {"name": "lint", "state": "SKIPPED", "bucket": "skipping", "earlier_run_failed": False}],
             "review_requests": [],
             "code_owners": [],
             "code_owners_pending": [],
@@ -99,7 +99,7 @@ NOT_GREEN_BUCKETS = ("fail", "cancel", "", "weird")
 
 def with_check(bucket, state, name="build"):
     data = posthog_ready()
-    data["pr"]["checks"].append({"name": name, "state": state, "bucket": bucket})
+    data["pr"]["checks"].append({"name": name, "state": state, "bucket": bucket, "earlier_run_failed": False})
     return data
 
 
@@ -185,7 +185,7 @@ class CommonRulesTest(MergeGateTest):
 
     def test_failed_check_beside_a_pending_check_is_refused_when_pending_checks_are_allowed(self):
         data = with_check("pending", "IN_PROGRESS")
-        data["pr"]["checks"].append({"name": "e2e", "state": "FAILURE", "bucket": "fail"})
+        data["pr"]["checks"].append({"name": "e2e", "state": "FAILURE", "bucket": "fail", "earlier_run_failed": False})
         verdict = self.assert_refused(data, "check e2e is FAILURE", allow_pending_checks=True)
         self.assert_no_reason(verdict, "check build is")
 
@@ -890,9 +890,9 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual(
             sorted(data["pr"]["checks"], key=lambda c: c["name"]),
             [
-                {"name": "ci/legacy", "state": "PENDING", "bucket": "pending"},
-                {"name": "slow", "state": "IN_PROGRESS", "bucket": "pending"},
-                {"name": "tests", "state": "SUCCESS", "bucket": "pass"},
+                {"name": "ci/legacy", "state": "PENDING", "bucket": "pending", "earlier_run_failed": False},
+                {"name": "slow", "state": "IN_PROGRESS", "bucket": "pending", "earlier_run_failed": False},
+                {"name": "tests", "state": "SUCCESS", "bucket": "pass", "earlier_run_failed": True},
             ],
         )
         self.assertEqual(data["pr"]["review_requests"], [{"login": "core", "type": "Team"}, {"login": "copilot-pull-request-reviewer", "type": "Bot"}])
@@ -918,7 +918,34 @@ class NormalizeTest(unittest.TestCase):
 
     def test_rerun_green_check_replaces_its_failed_run(self):
         data = merge_gate.normalize(raw_gh_output(ROLLUP[:2]))
-        self.assertEqual(data["pr"]["checks"], [{"name": "tests", "state": "SUCCESS", "bucket": "pass"}])
+        self.assertEqual(data["pr"]["checks"], [{"name": "tests", "state": "SUCCESS", "bucket": "pass", "earlier_run_failed": True}])
+
+    def test_running_check_with_an_earlier_failed_run_refuses_when_pending_checks_are_allowed(self):
+        for conclusion in ("FAILURE", "CANCELLED"):
+            with self.subTest(conclusion=conclusion):
+                rollup = [
+                    {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "status": "COMPLETED", "conclusion": conclusion, "startedAt": "2026-11-04T08:00:00Z"},
+                    {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-11-04T09:00:00Z"},
+                ]
+                data = merge_gate.normalize(raw_gh_output(rollup))
+                self.assertEqual([c["state"] for c in data["pr"]["checks"]], ["IN_PROGRESS"])
+                verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
+                self.assertIn("check test is IN_PROGRESS, and an earlier run of it at this head failed", verdict["reasons"])
+
+    def test_running_check_with_an_earlier_failed_run_of_another_check_passes_when_pending_checks_are_allowed(self):
+        rollup = [
+            {"__typename": "CheckRun", "name": "test", "workflowName": "Other", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-11-04T08:00:00Z"},
+            {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-11-04T09:00:00Z"},
+        ]
+        data = merge_gate.normalize(raw_gh_output(rollup))
+        verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
+        self.assertEqual([r for r in verdict["reasons"] if r.startswith("check test is IN_PROGRESS")], [])
+
+    def test_normalized_cancelled_check_refuses_when_pending_checks_are_allowed(self):
+        rollup = [{"__typename": "CheckRun", "name": "build", "workflowName": "CI", "status": "COMPLETED", "conclusion": "CANCELLED", "startedAt": "2026-11-04T09:00:00Z"}]
+        data = merge_gate.normalize(raw_gh_output(rollup))
+        verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
+        self.assertIn("check build is CANCELLED", verdict["reasons"])
 
     def test_empty_rollup_has_no_checks(self):
         self.assertEqual(merge_gate.checks_rollup(None), [])

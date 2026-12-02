@@ -107,7 +107,7 @@ Extract from `$ARGUMENTS`:
 - `MERGE_PR`: boolean, true if `--merge-pr` or `--yolo` is present.
 - `UNATTENDED`: boolean, true if `--unattended`, `--merge-pr`, or `--yolo` is present.
 - `SKIP_CI`: boolean, true if `--skip-ci` is present.
-- `--attended` sets `MERGE_PR`, `UNATTENDED`, and `SKIP_CI` to false.
+- `--attended` sets `MERGE_PR` and `UNATTENDED` to false. A saved `skip-ci` is not restored while `--attended` is present, and `--attended --skip-ci` reaches the ignore check below, which reports that `--skip-ci` was ignored.
 - `TASK` — everything else, joined with spaces.
 - `SLUG` — short kebab-case identifier derived from `TASK` (e.g. "add dark mode toggle" → "add-dark-mode-toggle"). Used in commit messages and planner descriptions. If `TASK` is empty, `SLUG` comes from the state file, the plan file's first heading, or the branch name — resolved in Determine position.
 
@@ -809,7 +809,7 @@ Route on its `state`:
   gh pr merge "$PR_NUMBER" --<method> --match-head-commit "$(git rev-parse HEAD)"
   ```
 
-  Then read `gh pr view "$PR_NUMBER" --json state -q .state`. `MERGED` records `merged`. `OPEN` after a successful command means the repository merges through GitHub's own merge queue and the command added the PR to it, so record `enqueued`. A failed command records `refused` with its error.
+  Then read the PR with `gh api graphql -f query='query{repository(owner:"<owner>",name:"<repo>"){pullRequest(number:<pr>){state isInMergeQueue autoMergeRequest{enabledAt}}}}'`. `MERGED` records `merged`. `OPEN` with `isInMergeQueue: true` means the repository merges through GitHub's own merge queue and the command added the PR to it, so record `enqueued`. `OPEN` outside the queue with an `autoMergeRequest` means that GitHub turned on auto-merge because required checks have not passed, which happens under `--skip-ci`. Turn it off with `gh pr merge "$PR_NUMBER" --disable-auto`, because `/go` never lands a PR through auto-merge, and record `refused` with that reason. Any other `OPEN` records `refused`. A failed command records `refused` with its error.
 - `not_enqueued`: the repository merges through Trunk. Comment `gh pr comment "$PR_NUMBER" --body '/trunk merge'` and record `enqueued`.
 - `testing`: an earlier enqueue is already in the queue. Record `enqueued` and post nothing.
 - `landed`: record `merged`.
@@ -823,7 +823,7 @@ This step ends every run that reaches Wait for CI, and the completion check in D
 
 When `MERGE_PR` is true, open with one line that says whether the PR merged, was added to the merge queue, or was not merged. Take it from `## Merge`, with each reason the gate gave, or, when the Merge step did not run, give the reason it did not, such as red or unfinished CI. When `## Merge` records `manual_merge: true`, say that the PR needs a manual merge: each reason is a comment from a person that `/go` never answers, so running `/go` again will not merge it. Say that the user can read those comments and merge the PR by hand, or that `/go --merge-pr` will merge it after each commenter approves the head.
 
-When `SKIP_CI` is true, ignore `## CI`, which may describe an older head, and read `ci-check-status.sh` once, as Report does, and give CI's state at HEAD in every case. When the PR merged or was queued, say that `/go` did not wait for CI and does not watch it after the merge. When the Merge step refused over a failed, cancelled, or unrecognized check, or because `stamphog` ends in `ci-pending`, say that `/go` does not watch or repair CI under `--skip-ci`, and that `/go --yolo` without `--skip-ci` waits for CI, repairs it, and asks stamphog again. Skip the `## CI` lines below.
+When `SKIP_CI` is true, ignore `## CI`, which may describe an older head, and read `ci-check-status.sh` once, as Report does, and give CI's state at HEAD in every case. That script does not count a cancelled check as failed, and it counts a check whose state it does not recognize as pending. So when the Merge step refused over checks, name each refused check and its state from the gate's reasons instead of the script's counts. When the PR merged or was queued, say that `/go` did not wait for CI and does not watch it after the merge. When the Merge step refused over a failed, cancelled, or unrecognized check, or because `stamphog` ends in `ci-pending`, say that `/go` does not watch or repair CI under `--skip-ci`, and that `/go --yolo` without `--skip-ci` waits for CI, repairs it, and asks stamphog again. Skip the `## CI` lines below.
 
 Otherwise give the CI line from `## CI`:
 

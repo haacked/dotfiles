@@ -13,7 +13,9 @@ In every repository, the gate refuses when:
     or skipped. With --allow-pending-checks, a check that is still running also
     passes when its state is QUEUED, IN_PROGRESS, WAITING, PENDING, REQUESTED, or
     EXPECTED. checks-rollup.jq puts every unrecognized state, such as STARTUP_FAILURE
-    or STALE, in the pending bucket, so the gate reads the state and refuses those;
+    or STALE, in the pending bucket, so the gate reads the state and refuses those.
+    checks-rollup.jq also keeps only the newest run of a check, so a running check
+    still refuses when an earlier run of it at the head failed or was cancelled;
   - the review decision is REVIEW_REQUIRED or CHANGES_REQUESTED, or a reviewer's
     latest decisive review requests changes;
   - a requested bot has not reviewed yet;
@@ -168,7 +170,16 @@ def normalize(raw):
         for method, key in (("MERGE", "mergeCommitAllowed"), ("SQUASH", "squashMergeAllowed"), ("REBASE", "rebaseMergeAllowed"))
         if repo.get(key)
     ]
-    checks = [{"name": c.get("name") or "", "state": c.get("state") or "", "bucket": c.get("bucket") or ""} for c in raw["checks"]]
+    failed_runs = failed_run_keys(pr.get("statusCheckRollup"))
+    checks = [
+        {
+            "name": c.get("name") or "",
+            "state": c.get("state") or "",
+            "bucket": c.get("bucket") or "",
+            "earlier_run_failed": (c.get("name") or "", c.get("workflow") or "") in failed_runs,
+        }
+        for c in raw["checks"]
+    ]
     # gh pr view --json reviewRequests omits Bot reviewers, so requests come from GraphQL.
     first_page = raw["threads"][0]["data"]["repository"]["pullRequest"] if raw["threads"] else {}
     requests = []
@@ -370,7 +381,7 @@ def merge_method(repo):
 
 
 def is_running(check):
-    return check["bucket"] == "pending" and check["state"] in RUNNING_CHECK_STATES
+    return check["bucket"] == "pending" and check["state"] in RUNNING_CHECK_STATES and not check["earlier_run_failed"]
 
 
 def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_checks=False):
@@ -394,7 +405,8 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
         reasons.append(f"GitHub reports the PR as {pr['mergeable'] or 'UNKNOWN'}, not MERGEABLE")
     for check in pr["checks"]:
         if check["bucket"] not in GREEN_CHECK_BUCKETS and not (allow_pending_checks and is_running(check)):
-            reasons.append(f"check {check['name']} is {check['state'] or 'UNKNOWN'}")
+            earlier = ", and an earlier run of it at this head failed" if check["earlier_run_failed"] and check["bucket"] == "pending" else ""
+            reasons.append(f"check {check['name']} is {check['state'] or 'UNKNOWN'}{earlier}")
     for request in pr["review_requests"]:
         if is_bot(request) or policy == "haacked":
             reasons.append(f"the review requested from {request['login']} has not arrived")
@@ -483,6 +495,19 @@ def checks_rollup(rollup):
     if result.returncode != 0:
         raise GateError(f"{CHECKS_ROLLUP_JQ.name} failed: {result.stderr.strip()}")
     return json.loads(result.stdout)
+
+
+def failed_run_keys(rollup):
+    """Return the (name, workflow) of each check with a failed or cancelled run, counting the runs that checks_rollup drops as older duplicates."""
+    if not rollup:
+        return set()
+    # jq runs the filter once per input, so a one-run array per line skips its deduplication.
+    lines = "\n".join(json.dumps([run]) for run in rollup)
+    result = subprocess.run(["jq", "-c", "-f", str(CHECKS_ROLLUP_JQ)], input=lines, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise GateError(f"{CHECKS_ROLLUP_JQ.name} failed: {result.stderr.strip()}")
+    runs = [run for line in result.stdout.splitlines() for run in json.loads(line)]
+    return {(run["name"], run["workflow"]) for run in runs if run["bucket"] in ("fail", "cancel")}
 
 
 def gh_pages(path):
