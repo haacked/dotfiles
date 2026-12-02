@@ -91,7 +91,7 @@ def decide(data, head=HEAD, addressed=ADDRESSED, reviewhog=True, **options):
 
 
 # The CheckRun statuses and the StatusContext state that mean a check is still running.
-IN_PROGRESS_STATES = ("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED")
+RUNNING_STATES = ("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED")
 # checks-rollup.jq buckets every state it does not recognize as pending.
 NOT_RUNNING_PENDING_STATES = ("STARTUP_FAILURE", "STALE", "", "WEIRD", "queued")
 NOT_GREEN_BUCKETS = ("fail", "cancel", "", "weird")
@@ -148,13 +148,13 @@ class CommonRulesTest(MergeGateTest):
             self.assert_refused(data, "not MERGEABLE")
 
     def test_pending_check_in_each_running_state_passes_when_pending_checks_are_allowed(self):
-        for state in IN_PROGRESS_STATES:
+        for state in RUNNING_STATES:
             with self.subTest(state=state):
                 self.assert_merges(with_check("pending", state), allow_pending_checks=True)
 
     def test_failed_cancelled_or_unknown_check_is_refused_when_pending_checks_are_allowed(self):
         for bucket in NOT_GREEN_BUCKETS:
-            for state in ("X", *IN_PROGRESS_STATES):
+            for state in ("X", *RUNNING_STATES):
                 with self.subTest(bucket=bucket, state=state):
                     self.assert_refused(with_check(bucket, state), "check build is", allow_pending_checks=True)
 
@@ -164,7 +164,7 @@ class CommonRulesTest(MergeGateTest):
                 self.assert_refused(with_check("pending", state), "check build is", allow_pending_checks=True)
 
     def test_every_non_green_check_is_refused_by_default(self):
-        cases = [("pending", state) for state in (*IN_PROGRESS_STATES, *NOT_RUNNING_PENDING_STATES)]
+        cases = [("pending", state) for state in (*RUNNING_STATES, *NOT_RUNNING_PENDING_STATES)]
         cases += [(bucket, state) for bucket in NOT_GREEN_BUCKETS for state in ("X", "IN_PROGRESS", "STARTUP_FAILURE")]
         for bucket, state in cases:
             with self.subTest(bucket=bucket, state=state):
