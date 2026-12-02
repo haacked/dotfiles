@@ -519,7 +519,7 @@ Otherwise run `simplify` over those commits, recording declined findings and hel
 
 Codex reviews the whole branch for correctness after every other review and Final simplify, so it reads the code as it will merge. [references/codex-review-prompt.md](references/codex-review-prompt.md) says what the Codex agent checks and how far past the diff it reads.
 
-`scripts/codex-review.py` runs `codex exec` in a fresh, ephemeral session on the Astra model with high reasoning effort, in Codex's read-only sandbox, with skills, plugins, and subagents turned off. It fails the review when Codex edits the checkout or returns findings that do not match the schema. A missing or signed-out `codex` CLI fails the runner with an error that says so. Stop the run there with that error, under `--unattended` as a `## Blocked` entry, and never fall back to `review-code` or a subagent review.
+`scripts/codex-review.py` runs `codex exec` in a fresh, ephemeral session on the GPT-6.2-Astra model at max reasoning effort, in Codex's read-only sandbox, with skills, plugins, and subagents turned off. It fails the review when Codex edits the checkout or returns findings that do not match the schema. A missing or signed-out `codex` CLI fails the runner with an error that says so. Stop the run there with that error, under `--unattended` as a `## Blocked` entry, and never fall back to `review-code` or a subagent review.
 
 Save `active-stage: correctness-review` and `next-action: run-review`. Pass the intent path that Judgment calls defines as `--intent`. The base is where the branch leaves the PR's base branch, so a stacked PR reviews only its own commits:
 
@@ -532,7 +532,7 @@ python3 "$GO_SKILL_DIR/scripts/codex-review.py" run --pr-url "$(gh pr view --jso
 
 If `REF` comes back empty, say so and stop rather than guess, as Quality passes does.
 
-Start it with the harness's background or yielding execution support and poll it, as the Review step does. The default timeout is 30 minutes, adjustable with `--timeout <seconds>`. In Codex, request host execution approval for the command, because the nested `codex exec` needs the network and its own `~/.codex`. Running the command again at the same HEAD and base with a clean tree reuses a finished review.
+Start it with the harness's background or yielding execution support and poll it, as the Review step does. A review at max effort can take over 20 minutes. The default timeout is 90 minutes, adjustable with `--timeout <seconds>`. In Codex, request host execution approval for the command, because the nested `codex exec` needs the network and its own `~/.codex`. Running the command again at the same HEAD and base with a clean tree reuses a finished review.
 
 Proceed only when the runner reports `phase: reviewed` without `stale: true`. Record `correctness-run: <run_id>` in the header and `next-action: verify-findings`. A failure that does not name the CLI or its sign-in leaves the step incomplete: inspect `error` and `error_log`, and retry once. A second failure stops the run. A refusal before launch, such as a dirty checkout or a bad `--base`, prints only to stderr and leaves the earlier run's status in place.
 
