@@ -65,8 +65,8 @@ else
     note "could not look up the branch's PR on GitHub, so its reviewers are unknown"
 fi
 if [[ -n "$pr" ]]; then
-    # REST, not gh pr view, because only REST reports a reviewer's type, and
-    # some bot logins (stamphog, Copilot) carry no [bot] suffix in GraphQL.
+    # This reads reviews over REST because only REST reports a reviewer's type.
+    # GraphQL returns some bot logins, such as stamphog, without a [bot] suffix.
     if reviews_json=$(GH_PROMPT_DISABLED=1 gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews" 2>/dev/null); then
         reviewers=$(jq -r --arg author "$pr_author" '.[]
             | select(.state != "PENDING")
@@ -103,8 +103,8 @@ if [[ -n "$remote_sha" ]]; then
     if ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
         git fetch --quiet origin "refs/heads/$branch" 2>/dev/null || true
     fi
-    # The push leases on remote_sha, so a remote commit that HEAD lacks would
-    # pass the lease and be deleted.
+    # The push leases on remote_sha. A remote commit that HEAD lacks would pass
+    # that lease, and the push would delete it.
     git cat-file -e "$remote_sha^{commit}" 2>/dev/null ||
         refuse "could not fetch origin/$branch to check it for commits HEAD lacks"
     if ! git merge-base --is-ancestor "$remote_sha" HEAD; then
