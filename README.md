@@ -68,6 +68,7 @@ Skills live in [`ai/skills/`](ai/skills). The installer symlinks the same direct
 | [`review-fix-cycle`](ai/skills/review-fix-cycle) | One review, fix, simplify, clean comments, commit iteration. |
 | [`sessions`](ai/skills/sessions) | Show every live Claude session and background agent grouped by what it needs next, with a one-line next step. Sessions that Switchboard manages come from `sb ls --json`. `--act` offers to tell the ones that can continue to continue. |
 | [`simplify`](ai/codex/skills/simplify) | Simplify recently changed code for clarity and maintainability without changing behavior. Codex only; Claude bundles its own. |
+| [`socratic-tutor`](ai/skills/socratic-tutor) | Tutor a topic to mastery with Socratic questions: a diagnostic, a skill map with levels 0 to 5, spaced review, and a final assessment. Copied from Jane Street's [`janestreet/agent_skills`](https://github.com/janestreet/agent_skills) under the MIT license. |
 | [`spawn-task`](ai/skills/spawn-task) | Start a task in a new worktree as its own Switchboard session, working from a brief written out of the current conversation. Inside a Switchboard session, the new one is its child. |
 | [`sprint-planning`](ai/skills/sprint-planning) | Bi-weekly sprint planning updates for the Feature Flags Platform team. |
 | [`squash`](ai/skills/squash) | Squash each contributor's run of contiguous commits on the branch into one, preserving authorship. |
