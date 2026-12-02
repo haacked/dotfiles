@@ -36,9 +36,12 @@ from review_runner import (  # noqa: E402
 
 PROMPT_FILE = Path(__file__).resolve().parents[1] / "references/codex-review-prompt.md"
 ATTEMPTS = "go-codex-reviews"
-# Astra is the model go reviews with, whatever model the Codex config names.
-MODEL = "gpt-6-astra"
-REASONING_EFFORT = "high"
+# Astra is the strongest Codex model. go reviews with it whatever model the Codex config names.
+MODEL = "gpt-6.2-astra"
+# Max is the highest effort the API accepts.
+# Codex's ultra setting adds a developer message that tells the model to delegate to subagents.
+# This review turns subagents off.
+REASONING_EFFORT = "max"
 SEVERITIES = ["critical", "high", "medium", "low"]
 STATUSES = ["completed", "blocked"]
 FINDING_FIELDS = {
@@ -373,7 +376,7 @@ def main():
     runner.add_argument("--pr-url", required=True)
     runner.add_argument("--base", required=True)
     runner.add_argument("--intent")
-    runner.add_argument("--timeout", type=float, default=1800)
+    runner.add_argument("--timeout", type=float, default=5400)
     commands.add_parser("status")
     args = parser.parse_args()
     if args.action == "run":

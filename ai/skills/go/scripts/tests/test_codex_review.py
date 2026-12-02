@@ -242,13 +242,13 @@ class CodexReviewTests(unittest.TestCase):
         args = review["args"]
         self.assertEqual(args[:2], ["exec", "--json"])
         self.assertIn("--ephemeral", args)
-        self.assertEqual(args[args.index("--model") + 1], "gpt-6-astra")
+        self.assertEqual(args[args.index("--model") + 1], "gpt-6.2-astra")
         self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
         disabled = [args[i + 1] for i, arg in enumerate(args) if arg == "--disable"]
         self.assertEqual(sorted(disabled), ["multi_agent", "plugins", "skill_search"])
         configs = [args[i + 1] for i, arg in enumerate(args) if arg == "-c"]
         self.assertIn("skills.include_instructions=false", configs)
-        self.assertIn('model_reasoning_effort="high"', configs)
+        self.assertIn('model_reasoning_effort="max"', configs)
         self.assertEqual(args[args.index("-C") + 1], str(self.repo))
 
     def test_prompt_names_the_range_and_the_pull_request_intent(self):
@@ -283,7 +283,7 @@ class CodexReviewTests(unittest.TestCase):
         self.assertEqual(state["findings_count"], 1)
         self.assertEqual(state["base_sha"], self.base)
         self.assertEqual(state["input_sha"], self.git("rev-parse", "HEAD"))
-        self.assertEqual(state["model"], "gpt-6-astra")
+        self.assertEqual(state["model"], "gpt-6.2-astra")
         saved = json.loads((attempt / "findings.json").read_text())
         self.assertEqual(saved["findings"], [FINDING])
         self.assertEqual(json.loads((attempt / "state.json").read_text()), self.state())
