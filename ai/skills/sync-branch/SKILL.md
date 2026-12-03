@@ -1,0 +1,117 @@
+---
+name: sync-branch
+description: Bring the current branch up to date with its base branch and push it. Picks squash, rebase, or merge from the branch's reviewers, commit authors, and commit count, or takes the strategy as an argument.
+argument-hint: "[squash|rebase|merge]"
+model: sonnet
+metadata:
+  execution-tier: balanced
+---
+
+# Sync Branch
+
+Update the current branch with its base branch, then push it. The `squash` and `resolve-conflicts` skills do the history work; this skill picks the strategy, runs them in order, and pushes.
+
+`strategy_arg` = the text after `/sync-branch`: `squash`, `rebase`, `merge`, or empty. Any other text: show the accepted values and **stop**.
+
+Example invocations:
+
+- `/sync-branch`
+- `/sync-branch merge`
+
+## Strategies
+
+| Strategy | Steps | Push |
+| --- | --- | --- |
+| squash | `squash` skill, then rebase onto the base | `--force-with-lease` |
+| rebase | rebase onto the base | `--force-with-lease` |
+| merge | merge the base into the branch | plain push |
+
+## Steps
+
+### 1. Gather the Facts
+
+```bash
+eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
+git fetch origin "$BASE"
+FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS"
+```
+
+If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, or remote commits that HEAD lacks): report its message and **stop**.
+
+The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets the commit count above which it picks squash.
+
+- `STRATEGY` and `REASON`: the automatic choice. It is `merge` when someone other than the PR author reviewed the PR (`REVIEWERS`) or the branch has commits from other people (`OTHER_AUTHORS`), `squash` when the branch has more than `SQUASH_THRESHOLD` commits, and `rebase` otherwise. Bots never count as reviewers or authors. A branch with no open PR has no reviewers.
+- `ORG` and `UNKNOWN`: `~/.dotfiles/bin/lib/github-accounts.sh` decides whether each reviewer and author in `ORG` is a bot. It counts a member of one of the org's teams as human, and it reads every other account from `~/.dotfiles/ai/config/github-accounts.tsv`. `UNKNOWN` lists the accounts it could not classify, and the script counts them as humans.
+- `BEHIND`: base commits the branch lacks.
+- `REMOTE_SHA`: the remote branch's sha at the time of this read, empty when the branch was never pushed. The force push uses it as its lease.
+- `UNCLEAR`: facts the script could not settle, such as a failed GitHub lookup or an author who shares the user's name under another email.
+
+### 2. Classify Unknown Accounts
+
+Skip this step when `strategy_arg` is set or `UNKNOWN` is empty. Otherwise ask the user whether each account in `UNKNOWN` is a bot or a human, and record each answer:
+
+```bash
+bash ~/.dotfiles/bin/lib/github-accounts.sh record "$ORG" <account> bot   # or human
+```
+
+Then run Step 1 again. If `ORG` is empty, or the user leaves an account unclassified, it stays a human. Tell the user when a recorded answer adds an uncommitted change to `~/.dotfiles`.
+
+### 3. Choose and Announce
+
+The strategy is `strategy_arg` when given, otherwise `STRATEGY`. Before acting, tell the user which strategy runs and why: quote `REASON`, or say the argument chose it. When the argument differs from `STRATEGY`, also state `REASON` so the user sees what the facts say.
+
+If `BEHIND` is `0`, report that the branch already contains `$BASE` and **stop**.
+
+Ask the user before running squash or rebase when any of these hold, and stop unless they confirm:
+
+- `UNCLEAR` is non-empty.
+- `NOTES` from the helper is non-empty.
+- `BASE` differs from `DEFAULT`, so the branch is stacked on another branch. Name the base and how the helper found it (`SOURCE`, `PR`).
+
+For merge, report a non-empty `UNCLEAR` and continue, because a merge rewrites no history.
+
+### 4. Update the Branch
+
+**squash**: invoke the `squash` skill with `--parent $REF`. If it reports nothing to squash, continue. If it stops for any other reason, report that and **stop**. Then run the rebase below.
+
+**rebase**:
+
+```bash
+git rebase "$REF"
+```
+
+**merge**:
+
+```bash
+git merge --no-edit "$REF"
+```
+
+If the rebase or merge stops on conflicts, invoke the `resolve-conflicts` skill. Then confirm the operation finished and the branch contains the base:
+
+```bash
+~/.dotfiles/ai/skills/resolve-conflicts/scripts/conflict-status.sh   # first field must be "none"
+git merge-base --is-ancestor "$REF" HEAD
+```
+
+If either check fails, or `resolve-conflicts` could not resolve a conflict, **stop** without pushing. Report which files still conflict and that `/resolve-conflicts --abort` returns the branch to where it started.
+
+### 5. Push
+
+Confirm `git branch --show-current` still prints `$BRANCH`. Never pass `--force` or `-f`, and never push to `$BASE` or `$DEFAULT`.
+
+| Strategy | `REMOTE_SHA` empty | `REMOTE_SHA` set |
+| --- | --- | --- |
+| squash, rebase | `git push -u origin "$BRANCH"` | `git push --force-with-lease="refs/heads/$BRANCH:$REMOTE_SHA" origin "$BRANCH"` |
+| merge | `git push -u origin "$BRANCH"` | `git push origin "$BRANCH"` |
+
+The lease names `REMOTE_SHA` instead of relying on `origin/$BRANCH`, because any fetch moves that tracking ref and would let the push overwrite commits nobody here has seen.
+
+If the push is rejected, report git's message and **stop**. Do not retry with a stronger force.
+
+### 6. Report
+
+```bash
+git log --oneline "$REF"..HEAD
+```
+
+Summarize the strategy and its reason, what `squash` and `resolve-conflicts` changed, and the push result.
