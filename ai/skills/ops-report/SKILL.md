@@ -1,31 +1,31 @@
 ---
 name: ops-report
-description: Generate a 24-hour operational health report for a PostHog service by querying Grafana dashboards and Prometheus metrics. Produces a formatted markdown report with key metrics, anomalies, and recommendations.
+description: Generate a 24-hour operational health report for a PostHog service listed in references/services.md by running its Prometheus and Loki queries through Grafana. Produces a formatted markdown report with key metrics, anomalies, and recommendations.
 model: sonnet
 metadata:
   execution-tier: balanced
 color: green
 context: fork
 agent: ops-reporter
-allowed-tools: Bash, Read, Grep, Glob, Write, Edit, mcp__grafana__search_dashboards, mcp__grafana__get_dashboard_panel_queries, mcp__grafana__query_prometheus, mcp__grafana__query_prometheus_histogram, mcp__grafana__list_datasources, mcp__grafana__generate_deeplink, mcp__grafana__query_loki_logs, mcp__grafana__query_loki_stats, mcp__grafana__list_loki_label_names, mcp__grafana__list_loki_label_values, mcp__grafana-eu__search_dashboards, mcp__grafana-eu__get_dashboard_panel_queries, mcp__grafana-eu__query_prometheus, mcp__grafana-eu__query_prometheus_histogram, mcp__grafana-eu__list_datasources, mcp__grafana-eu__generate_deeplink, mcp__grafana-eu__query_loki_logs, mcp__grafana-eu__query_loki_stats, mcp__grafana-eu__list_loki_label_names, mcp__grafana-eu__list_loki_label_values
+allowed-tools: Bash, Read, Grep, Glob, Write, Edit, mcp__grafana__query_prometheus, mcp__grafana__query_prometheus_histogram, mcp__grafana__list_datasources, mcp__grafana__generate_deeplink, mcp__grafana__query_loki_logs, mcp__grafana__query_loki_stats, mcp__grafana__list_loki_label_names, mcp__grafana__list_loki_label_values, mcp__grafana-eu__query_prometheus, mcp__grafana-eu__query_prometheus_histogram, mcp__grafana-eu__list_datasources, mcp__grafana-eu__generate_deeplink, mcp__grafana-eu__query_loki_logs, mcp__grafana-eu__query_loki_stats, mcp__grafana-eu__list_loki_label_names, mcp__grafana-eu__list_loki_label_values
 argument-hint: "[service] [--window day|week|month] [--region us|eu|both]"
 ---
 
 # Ops Report
 
-Generate a 24-hour operational health report for a PostHog service by querying Grafana dashboards and Prometheus/VictoriaMetrics metrics.
+Generate a 24-hour operational health report for a PostHog service by running the Prometheus/VictoriaMetrics and Loki queries that `references/services.md` lists for it. The report reads no queries from Grafana dashboards. It uses dashboards only for links.
 
 ## Arguments (parsed from user input)
 
-- **service** (optional): The service to report on (default: `feature-flags`). Other examples: `ingestion`, `capture`
+- **service** (optional): The service to report on, as a `## <service>` heading in `references/services.md` (default: `feature-flags-rust`). The other registered service is `flag-definitions`.
 - **--window** (optional): Lookback window: `day` (24h), `week` (7d), or `month` (30d). Default: `day`
 - **--region** (optional): Grafana region to query: `us`, `eu`, or `both` (default: `both`)
 
 Example invocations:
 
-- `/ops-report` - daily report for feature flags (both regions, the default)
-- `/ops-report feature-flags --window week` - weekly report for both regions
-- `/ops-report ingestion --region eu` - daily ingestion report from EU only
+- `/ops-report` - daily report for feature-flags-rust (both regions, the default)
+- `/ops-report feature-flags-rust --window week` - weekly report for both regions
+- `/ops-report flag-definitions --region eu` - daily flag-definitions report from EU only
 - `/ops-report --region us` - US-only report
 
 ## MCP Server Mapping
@@ -45,7 +45,7 @@ Follow these steps in order.
 
 Extract from user input:
 
-- `service` - kebab-case service name, default "feature-flags"
+- `service` - kebab-case service name, default "feature-flags-rust"
 - `window` - one of `day`, `week`, `month`. Default "day"
 - `region` - one of `us`, `eu`, `both`. Default "both"
 
@@ -94,19 +94,11 @@ claude-session-tokens --line-count
 
 Store the output plus one as `{token_baseline_line}` (i.e., `line_count + 1`) so that `--sum-from` starts after the last pre-existing line.
 
-### Step 2: Discover Dashboards
+### Step 2: Load the Service Entry
 
-Read `references/services.md`. If it has an entry for the service, record that entry's fields and use them in every later step. Skip the search below: a slug such as `flag-definitions` matches no dashboard title. Later steps write the entry's Envoy cluster as `{envoy_cluster}`, its Loki app as `{loki_app}`, and its worker keyword as `{service_keyword}`.
+Read `references/services.md` and find the `## {service}` heading that matches the service exactly. If there is none, tell the user and stop. Name the registered services and say that the service needs an entry there. Do not search Grafana for dashboards: a slug such as `flag-definitions` matches no dashboard title, and the report reads its queries from the entry.
 
-For a service with no entry, `{loki_app}` is the service name, and `{service_keyword}` is the service name lowercased with hyphens replaced by underscores (e.g., `session-replay` → `session_replay`). For `{envoy_cluster}`, list the `upstream_cluster` label values on `{app="contour"}` with `list_loki_label_values` and use the one that contains the service name. If none does, skip the Contour query in Step 8. Search Grafana for dashboards related to the service, for each active region:
-
-```text
-mcp__grafana__search_dashboards(query="{service}")
-```
-
-Filter results to dashboards tagged with the service name or whose title contains the service name. Record each dashboard's UID, title, description, and region. Dashboard UIDs are often the same across regions; query both independently.
-
-If no dashboards are found in either region, tell the user and stop. Say that the service needs an entry in `references/services.md`.
+Record the entry's fields and use them in every later step. Later steps write the entry's Envoy cluster as `{envoy_cluster}`, its Loki app as `{loki_app}`, and its worker keyword as `{service_keyword}`.
 
 ### Step 3: Discover Datasources
 
@@ -119,21 +111,13 @@ mcp__grafana__list_datasources(type="loki")
 
 For each region, use the datasource named "VictoriaMetrics" (or the default Prometheus datasource). Record each region's Prometheus UID and Loki UID separately. Do not hardcode UIDs; discover them here.
 
+If discovery fails in every active region, because the Grafana tools are missing or every call errors, tell the user why and stop without writing a report. A DNS error such as `no such host` usually means Tailscale is down.
+
 The US Loki datasource is typically named `Loki-logs` (uid `P44D702D3E93867EC`), but always verify via discovery rather than assuming.
 
-### Step 4: Extract Key Queries from Dashboards
+### Step 4: Collect the Key Queries
 
-If the service's entry in `references/services.md` has a "Key queries" section, use those queries for the categories they cover. Extract panel queries only from the entry's first dashboard, and only for the categories below that the key queries leave out.
-
-For the most important dashboards (the "general" or overview dashboard first, then latency, cache, and pods dashboards), extract panel queries for each active region:
-
-```text
-mcp__grafana__get_dashboard_panel_queries(uid="{dashboard_uid}")
-```
-
-If dashboards share the same UID across regions, the panel structure will be identical, so you only need to extract queries once and reuse them for both regions' metric queries in Step 5.
-
-Identify the key metrics to query. Prioritize these categories:
+The entry's key queries section holds the queries for Step 5. They cover these categories:
 
 1. **Request rate** - throughput over time
 2. **Success/error rate** - 2xx/3xx vs 5xx responses
@@ -142,6 +126,8 @@ Identify the key metrics to query. Prioritize these categories:
 5. **Pod/scaling** - HPA replica count, pod restarts
 6. **DB/cache performance** - pool utilization, cache hit rates, connection times
 7. **Evaluation errors** - service-specific error counters
+
+When the entry has no query for a category, list that category as not covered in the report's Data Sources section.
 
 ### Step 5: Query Metrics
 
@@ -156,13 +142,13 @@ Run PromQL range queries against each active region's Prometheus datasource, sto
 
 ### Step 5b: Service-Specific Capacity Checks
 
-Read `references/capacity-checks.md` and run the sections that the service's entry in `references/services.md` lists, for each active region. Skip this step for a service with no entry there.
+Read `references/capacity-checks.md` and run the sections that the service's entry in `references/services.md` lists, for each active region.
 
 When a check produces an anomaly, record its predicate in the shape Step 6 defines below, so Step 6b can re-evaluate it.
 
 ### Step 6: Analyze Results
 
-An empty result from an error, failure, or miss counter means the counter did not increase in the window: report 0. A counter series does not exist until its first increment, so a healthy region returns no series for 5xx, cache misses, or rebuild failures. Write such queries with `or vector(0)`. That 0 holds only when the liveness series for the counter's metric source in `references/services.md` is non-empty. The Envoy liveness series vouches for Envoy 5xx counts and the Envoy success rate, and the application series vouches for application counters. When a source's liveness series is empty, report every metric from that source as NO DATA, even one whose query returned 0 or 1 through `or vector(...)`. Read a liveness series from the Step 5 results when Step 5 already ran it. For a service with no entry there, the request-rate series is the liveness series for every source.
+An empty result from an error, failure, or miss counter means the counter did not increase in the window: report 0. A counter series does not exist until its first increment, so a healthy region returns no series for 5xx, cache misses, or rebuild failures. Write such queries with `or vector(0)`. That 0 holds only when the liveness series for the counter's metric source in `references/services.md` is non-empty. The Envoy liveness series vouches for Envoy 5xx counts and the Envoy success rate, and the application series vouches for application counters. When a source's liveness series is empty, report every metric from that source as NO DATA, even one whose query returned 0 or 1 through `or vector(...)`. Read a liveness series from the Step 5 results when Step 5 already ran it.
 
 For each metric time series, compute:
 
@@ -292,7 +278,7 @@ Do not take the count from prior reports under `~/dev/haacked/notes/PostHog/raw/
 
 ### Step 7: Generate Dashboard Links
 
-For each dashboard used, generate deep links with the time range for each active region. Dashboard links use relative time ranges (`now-{window_hours}h`) so they open correctly in the browser. This is the only place relative expressions are used:
+For each dashboard UID in the entry's Dashboards field, generate deep links with the time range for each active region. Dashboard links use relative time ranges (`now-{window_hours}h`) so they open correctly in the browser. This is the only place relative expressions are used:
 
 ```text
 mcp__grafana__generate_deeplink(
