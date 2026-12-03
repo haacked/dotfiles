@@ -153,4 +153,62 @@ assert_run 'fail when the clone is present but the helper is gone' 0 '' 'non-zer
   bash -c 'DOTFILES_DIR="$2" "$1/record-step.sh" address-pr-reviews >/dev/null 2>&1 || echo non-zero' \
   bash "$scripts" "$sandbox/broken-clone"
 
+# Step 5 runs the bundled Codex correctness review over this run's fixes. The runner
+# imports its sibling review_runner.py and reads its sibling prompt, so this run from
+# the copied folder fails when either one did not travel. The sandbox's git mock
+# refuses the runner's git calls, so this call puts the real git and stand-ins for
+# codex and gh first on its PATH. An agent harness checks the PR head out detached,
+# which the review has to accept.
+real_git=$(command -v git)
+python=$(command -v python3)
+review_bin="$sandbox/review-bin"
+review_repo="$sandbox/review-repo"
+mkdir -p "$review_bin" "$review_repo"
+ln -s "$real_git" "$review_bin/git"
+cat >"$review_bin/gh" <<'MOCK'
+#!/usr/bin/env bash
+[[ "$1 $2" == 'pr view' ]] || exit 1
+echo '{"title":"Fix the value","body":"Makes app.txt hold the right value."}'
+MOCK
+cat >"$review_bin/codex" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1 $2" == 'login status' ]]; then
+  echo 'Logged in'
+  exit 0
+fi
+[[ "$1" == exec ]] || exit 1
+cat >/dev/null
+result=
+while (($#)); do
+  if [[ "$1" == --output-last-message ]]; then
+    result="$2"
+  fi
+  shift
+done
+echo '{"status":"completed","summary":"Correct.","findings":[]}' >"$result"
+echo '{"type":"turn.completed"}'
+MOCK
+chmod +x "$review_bin/gh" "$review_bin/codex"
+review_git() {
+  env -i PATH="$PATH" HOME="$sandbox/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    "$real_git" -C "$review_repo" -c user.name=Fixture -c user.email=fixture@example.com \
+    -c commit.gpgsign=false "$@"
+}
+review_git init -q -b main
+printf 'original\n' >"$review_repo/app.txt"
+review_git add app.txt
+review_git commit -qm 'Initial fixture'
+review_base=$(review_git rev-parse HEAD)
+printf 'fixed\n' >"$review_repo/app.txt"
+review_git commit -qam 'Fix the value'
+review_git checkout -q --detach
+
+# shellcheck disable=SC2016
+assert_run 'review a detached fix commit through the bundled Codex runner' 0 \
+  '{phase, findings_count, branch}' '{"phase":"reviewed","findings_count":0,"branch":""}' \
+  bash -c 'cd "$4" && PATH="$1:/usr/bin:/bin" "$2" "$3/codex-review.py" run --namespace address-pr-reviews \
+    --allow-detached --pr-url https://github.com/PostHog/posthog/pull/98865 --base "$5"' \
+  bash "$review_bin" "$python" "$scripts" "$review_repo" "$review_base"
+
 print_results

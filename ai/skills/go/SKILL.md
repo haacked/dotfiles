@@ -520,7 +520,7 @@ Otherwise run `simplify` over those commits, recording declined findings and hel
 
 ### Correctness review
 
-Codex reviews the whole branch for correctness after every other review and Final simplify, so it reads the code as it will merge. [references/codex-review-prompt.md](references/codex-review-prompt.md) says what the Codex agent checks and how far past the diff it reads.
+Codex reviews the whole branch for correctness after every other review and Final simplify, so it reads the code as it will merge. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the Codex agent checks and how far past the diff it reads.
 
 `scripts/codex-review.py` runs `codex exec` in a fresh, ephemeral session on the GPT-6.2-Astra model at max reasoning effort, in Codex's read-only sandbox, with skills, plugins, and subagents turned off. It fails the review when Codex edits the checkout or returns findings that do not match the schema. A missing or signed-out `codex` CLI fails the runner with an error that says so. Stop the run there with that error, under `--unattended` as a `## Blocked` entry, and never fall back to `review-code` or a subagent review.
 

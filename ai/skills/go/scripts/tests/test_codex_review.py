@@ -387,6 +387,55 @@ class CodexReviewTests(unittest.TestCase):
 
         self.assert_refused(self.run_review(), "clean checkout")
 
+    def test_detached_head_is_refused_unless_allowed(self):
+        self.git("checkout", "-q", "--detach")
+
+        self.assert_refused(self.run_review(), "detached HEAD")
+
+        state = self.assert_success(self.run_review("--allow-detached"))
+
+        self.assertEqual(state["branch"], "")
+        self.assertFalse(self.output(self.invoke("status"))["stale"])
+
+    def test_namespace_keeps_its_review_apart_from_the_default(self):
+        first = self.assert_success(self.run_review())
+
+        other = self.assert_success(
+            self.run_review("--namespace", "address-pr-reviews")
+        )
+
+        self.assertNotEqual(other["run_id"], first["run_id"])
+        self.assertEqual(self.state()["run_id"], first["run_id"])
+        notes = self.repo / ".notes"
+        self.assertEqual(
+            json.loads(
+                (notes / "address-pr-reviews-codex-review-state.json").read_text()
+            )["run_id"],
+            other["run_id"],
+        )
+        self.assertEqual(
+            other["findings_file"],
+            str(
+                notes
+                / "address-pr-reviews-codex-reviews"
+                / other["run_id"]
+                / "findings.json"
+            ),
+        )
+        status = self.output(self.invoke("status", "--namespace", "address-pr-reviews"))
+        self.assertEqual(status["run_id"], other["run_id"])
+        self.assertTrue(status["artifact_valid"])
+        self.assertEqual(self.output(self.invoke("status"))["run_id"], first["run_id"])
+
+    def test_namespace_that_could_leave_the_notes_directory_is_refused(self):
+        for namespace in ("../escape", "Upper", "a/b", ""):
+            with self.subTest(namespace):
+                result = self.run_review("--namespace", namespace)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--namespace", result.stderr)
+                self.assertEqual(self.reviews(), [])
+
     def test_same_range_reuses_the_review(self):
         first = self.assert_success(self.run_review())
 

@@ -34,8 +34,7 @@ from review_runner import (  # noqa: E402
 )
 
 
-PROMPT_FILE = Path(__file__).resolve().parents[1] / "references/codex-review-prompt.md"
-ATTEMPTS = "go-codex-reviews"
+PROMPT_FILE = Path(__file__).resolve().parent / "codex-review-prompt.md"
 # Astra is the strongest Codex model. go reviews with it whatever model the Codex config names.
 MODEL = "gpt-6.2-astra"
 # Max is the highest effort the API accepts.
@@ -76,18 +75,36 @@ SCHEMA = {
 }
 
 
-def findings_valid(state, state_path):
+class Paths:
+    """The files one caller's reviews keep under .notes, named after that caller.
+
+    Each caller has its own state, lock, and attempts, so one caller's review never replaces another's.
+    """
+
+    def __init__(self, notes, namespace):
+        self.notes = notes
+        self.state = notes / f"{namespace}-codex-review-state.json"
+        self.lock = notes / f"{namespace}-codex-review.lock"
+        self.attempts = f"{namespace}-codex-reviews"
+
+
+def findings_valid(state, paths):
     return attempt_file_valid(
-        state, state_path, ATTEMPTS, "findings.json", "findings_file", "findings_sha256"
+        state,
+        paths.state,
+        paths.attempts,
+        "findings.json",
+        "findings_file",
+        "findings_sha256",
     )
 
 
-def mark_stale(state, root, current, state_path):
+def mark_stale(state, root, current, paths):
     """Adds `stale` to a reviewed state: true once HEAD, the branch, or the findings changed.
 
     The parent's own uncommitted fixes do not make the review stale.
     """
-    state["artifact_valid"] = findings_valid(state, state_path)
+    state["artifact_valid"] = findings_valid(state, paths)
     state["stale"] = (
         state.get("worktree") != str(root)
         or state.get("branch") != current["branch"]
@@ -97,13 +114,13 @@ def mark_stale(state, root, current, state_path):
     return state
 
 
-def status(root, state_path, lock_path):
-    state = read_state(state_path)
+def status(root, paths):
+    state = read_state(paths.state)
     if state["phase"] == "running":
-        if not locked(lock_path) and not process_exists(state.get("child_pid")):
+        if not locked(paths.lock) and not process_exists(state.get("child_pid")):
             state["phase"] = "interrupted"
     elif state["phase"] == "reviewed":
-        mark_stale(state, root, snapshot(root), state_path)
+        mark_stale(state, root, snapshot(root), paths)
     return state
 
 
@@ -141,7 +158,7 @@ def check_codex(environment):
     if not shutil.which("codex", path=environment.get("PATH")):
         raise ValueError(
             "The codex CLI is not installed or is not on PATH. "
-            "go reviews run only on Codex: install Codex and run `codex login`, then run go again"
+            "This review runs only on Codex: install Codex and run `codex login`, then run the review again"
         )
     try:
         result = subprocess.run(
@@ -159,7 +176,7 @@ def check_codex(environment):
         detail = (result.stdout + result.stderr).strip() or f"exit {result.returncode}"
         raise ValueError(
             f"codex is not signed in ({detail}). "
-            "go reviews run only on Codex: run `codex login`, then run go again"
+            "This review runs only on Codex: run `codex login`, then run the review again"
         )
 
 
@@ -241,14 +258,15 @@ def resolve_base(root, base, head):
     return sha
 
 
-def run(args, root, notes, state_path, lock_path):
+def run(args, root, paths):
+    notes = paths.notes
     notes.mkdir(exist_ok=True)
-    with open_lock(notes, lock_path.name) as lock:
+    with open_lock(notes, paths.lock.name) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("A review is already running in this worktree")
-        previous = read_state(state_path)
+        previous = read_state(paths.state)
         if previous["phase"] == "running" and process_exists(previous.get("child_pid")):
             raise ValueError("The previous review process is still running")
         before = snapshot(root)
@@ -258,23 +276,25 @@ def run(args, root, notes, state_path, lock_path):
             and not before["dirty"]
             and previous.get("pr_url") == args.pr_url
             and previous.get("base_sha") == base_sha
-            and not mark_stale(previous, root, before, state_path)["stale"]
+            and not mark_stale(previous, root, before, paths)["stale"]
         ):
             return previous
         if before["dirty"]:
             raise ValueError(
                 "Review requires a clean checkout; inspect and commit any partial fixes before retrying"
             )
-        if not before["branch"]:
+        if not before["branch"] and not args.allow_detached:
             raise ValueError("Review requires a branch, not a detached HEAD")
         if args.intent and not Path(args.intent).expanduser().is_file():
             raise ValueError(f"--intent {args.intent} is not a file")
-        return review_attempt(args, root, notes, state_path, lock, before, base_sha)
+        return review_attempt(args, root, paths, lock, before, base_sha)
 
 
-def review_attempt(args, root, notes, state_path, lock, before, base_sha):
+def review_attempt(args, root, paths, lock, before, base_sha):
+    notes = paths.notes
+    state_path = paths.state
     run_id = str(uuid.uuid4())
-    attempt = notes / ATTEMPTS / run_id
+    attempt = notes / paths.attempts / run_id
     attempt.mkdir(parents=True)
     notes_descriptor = open_directory(notes)
     attempts_descriptor = open_directory(attempt.parent)
@@ -371,14 +391,27 @@ def review_attempt(args, root, notes, state_path, lock, before, base_sha):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--namespace",
+        default="go",
+        help="the prefix of the state, lock, and attempts names under .notes",
+    )
     commands = parser.add_subparsers(dest="action", required=True)
-    runner = commands.add_parser("run")
+    runner = commands.add_parser("run", parents=[common])
     runner.add_argument("--pr-url", required=True)
     runner.add_argument("--base", required=True)
     runner.add_argument("--intent")
     runner.add_argument("--timeout", type=float, default=5400)
-    commands.add_parser("status")
+    runner.add_argument(
+        "--allow-detached",
+        action="store_true",
+        help="review a detached HEAD, as an agent harness checks out a pull request",
+    )
+    commands.add_parser("status", parents=[common])
     args = parser.parse_args()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.namespace):
+        parser.error("--namespace must be lowercase letters, digits, and hyphens")
     if args.action == "run":
         if not re.fullmatch(
             r"https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*",
@@ -394,13 +427,12 @@ def main():
         notes = root / ".notes"
         if notes.is_symlink():
             raise ValueError("The review notes directory must not be a symlink")
-        state_path = notes / "go-codex-review-state.json"
-        lock_path = notes / "go-codex-review.lock"
+        paths = Paths(notes, args.namespace)
         if args.action == "status":
-            result = status(root, state_path, lock_path)
+            result = status(root, paths)
         else:
             signal.signal(signal.SIGTERM, interrupt)
-            result = run(args, root, notes, state_path, lock_path)
+            result = run(args, root, paths)
         print(json.dumps(result))
         return 1 if args.action == "run" and result["phase"] != "reviewed" else 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:
