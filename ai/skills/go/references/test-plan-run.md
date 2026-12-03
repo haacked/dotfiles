@@ -2,7 +2,7 @@
 
 This file continues the Test plan step of the `go` skill's `SKILL.md`. "The position table" means the table in that file's Determine position step. `GO_SKILL_DIR` is the skill directory that `SKILL.md` defines.
 
-In this file, `<sha>` is `git rev-parse --short HEAD`, `<full sha>` is `git rev-parse HEAD`, and `<dir>` is `.notes/go-test-plan/<sha>`. `/go` keeps `.notes/` out of Git, so nothing here makes the tree dirty.
+In this file, `<sha>` is `git rev-parse --short HEAD`, `<full sha>` is `git rev-parse HEAD`, and `<dir>` is `.notes/go-test-plan/<sha>`. `/go` keeps `.notes/` out of Git, so nothing here makes the tree dirty. The step never creates or deletes a devbox. It stops a box only when it started that box, and it never touches the user's main box.
 
 ## Time limits
 
