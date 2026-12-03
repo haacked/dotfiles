@@ -10,7 +10,12 @@ In every repository, the gate refuses when:
     branch other than the repository's default branch;
   - GitHub does not report it MERGEABLE after one 30-second retry of UNKNOWN;
   - a check, deduplicated the way ci-monitor's checks-rollup.jq does, is not passing
-    or skipped;
+    or skipped. With --allow-pending-checks, a check that is still running also
+    passes when its state is QUEUED, IN_PROGRESS, WAITING, PENDING, REQUESTED, or
+    EXPECTED. checks-rollup.jq puts every unrecognized state, such as STARTUP_FAILURE
+    or STALE, in the pending bucket, so the gate reads the state and refuses those.
+    checks-rollup.jq also keeps only the newest run of a check, so a running check
+    still refuses when its newest finished run at the head did not pass or skip;
   - the review decision is REVIEW_REQUIRED or CHANGES_REQUESTED, or a reviewer's
     latest decisive review requests changes;
   - a requested bot has not reviewed yet;
@@ -77,6 +82,7 @@ COPILOT_LOGINS = set(json.loads((SKILLS_DIR / "wait-for-pr-reviews" / "scripts" 
 # GitHub shows a deleted account's reviews and comments as "ghost", or with no user.
 DELETED_LOGINS = {"", "ghost"}
 GREEN_CHECK_BUCKETS = {"pass", "skipping"}
+RUNNING_CHECK_STATES = {"QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"}
 CHECKS_ROLLUP_JQ = SKILLS_DIR / "ci-monitor" / "scripts" / "helpers" / "checks-rollup.jq"
 MERGEABILITY_RETRY_SECONDS = 30
 DECISIVE_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
@@ -164,7 +170,16 @@ def normalize(raw):
         for method, key in (("MERGE", "mergeCommitAllowed"), ("SQUASH", "squashMergeAllowed"), ("REBASE", "rebaseMergeAllowed"))
         if repo.get(key)
     ]
-    checks = [{"name": c.get("name") or "", "state": c.get("state") or "", "bucket": c.get("bucket") or ""} for c in raw["checks"]]
+    behind_failed_runs = checks_behind_a_failed_run(pr.get("statusCheckRollup"))
+    checks = [
+        {
+            "name": c.get("name") or "",
+            "state": c.get("state") or "",
+            "bucket": c.get("bucket") or "",
+            "after_failed_run": (c.get("name") or "", c.get("workflow") or "") in behind_failed_runs,
+        }
+        for c in raw["checks"]
+    ]
     # gh pr view --json reviewRequests omits Bot reviewers, so requests come from GraphQL.
     first_page = raw["threads"][0]["data"]["repository"]["pullRequest"] if raw["threads"] else {}
     requests = []
@@ -365,7 +380,11 @@ def merge_method(repo):
     return next((m for m in MERGE_METHOD_ORDER if m in allowed), None)
 
 
-def decide(data, head_sha, addressed_at, reviewhog_required):
+def is_running(check):
+    return check["bucket"] == "pending" and check["state"] in RUNNING_CHECK_STATES and not check["after_failed_run"]
+
+
+def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_checks=False):
     repo, pr = data["repo"], data["pr"]
     author = lower(pr["author"])
     owner = lower(repo["owner"])
@@ -385,8 +404,9 @@ def decide(data, head_sha, addressed_at, reviewhog_required):
     if pr["mergeable"] != "MERGEABLE":
         reasons.append(f"GitHub reports the PR as {pr['mergeable'] or 'UNKNOWN'}, not MERGEABLE")
     for check in pr["checks"]:
-        if check["bucket"] not in GREEN_CHECK_BUCKETS:
-            reasons.append(f"check {check['name']} is {check['state'] or 'UNKNOWN'}")
+        if check["bucket"] not in GREEN_CHECK_BUCKETS and not (allow_pending_checks and is_running(check)):
+            earlier = ", and its last finished run at this head did not pass" if check["after_failed_run"] else ""
+            reasons.append(f"check {check['name']} is {check['state'] or 'UNKNOWN'}{earlier}")
     for request in pr["review_requests"]:
         if is_bot(request) or policy == "haacked":
             reasons.append(f"the review requested from {request['login']} has not arrived")
@@ -477,6 +497,40 @@ def checks_rollup(rollup):
     return json.loads(result.stdout)
 
 
+def dedup_key(run):
+    """Return the key that checks-rollup.jq's dedup_key gives a rollup node."""
+    if run.get("__typename") == "StatusContext":
+        return "s:" + (run.get("context") or "")
+    return "c:" + (run.get("name") or "") + "/" + (run.get("workflowName") or "")
+
+
+def checks_behind_a_failed_run(rollup):
+    """Return the (name, workflow) of each check whose newest run is still running and whose newest finished run did not pass or skip.
+
+    checks_rollup keeps only each check's newest run, so this reads every run.
+    """
+    if not rollup:
+        return set()
+    # jq runs the filter once per input, so a one-run array per line skips its deduplication.
+    lines = "\n".join(json.dumps([run]) for run in rollup)
+    result = subprocess.run(["jq", "-c", "-f", str(CHECKS_ROLLUP_JQ)], input=lines, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise GateError(f"{CHECKS_ROLLUP_JQ.name} failed: {result.stderr.strip()}")
+    # A check name can hold U+2028, which str.splitlines() treats as a line break.
+    outputs = [json.loads(line) for line in result.stdout.split("\n") if line]
+    groups = {}
+    for index, (node, output) in enumerate(zip(rollup, outputs)):
+        # jq sorts by startedAt and keeps the later input of a tie.
+        groups.setdefault(dedup_key(node), []).append(((node.get("startedAt") or "", index), output[0]))
+    behind = set()
+    for runs in groups.values():
+        newest = max(runs, key=lambda run: run[0])[1]
+        finished = [run for run in runs if run[1]["state"] not in RUNNING_CHECK_STATES]
+        if newest["state"] in RUNNING_CHECK_STATES and finished and max(finished, key=lambda run: run[0])[1]["bucket"] not in GREEN_CHECK_BUCKETS:
+            behind.add((newest["name"], newest["workflow"]))
+    return behind
+
+
 def gh_pages(path):
     return [item for page in gh_json("api", "--paginate", "--slurp", path) for item in page]
 
@@ -534,6 +588,7 @@ def main(argv=None):
     parser.add_argument("--head", required=True, help="full SHA the approval must apply to")
     parser.add_argument("--addressed-at", help="UTC time (YYYY-MM-DDTHH:MM:SSZ) when the last address-pr-reviews pass started reading comments")
     parser.add_argument("--no-reviewhog", action="store_true", help="do not require a finished ReviewHog round")
+    parser.add_argument("--allow-pending-checks", action="store_true", help="let a check that is still running pass; a failed or unrecognized check still refuses")
     args = parser.parse_args(argv)
     if args.addressed_at is not None and not ISO_UTC.match(args.addressed_at):
         parser.error("--addressed-at must look like 2026-11-04T17:05:00Z")
@@ -542,7 +597,7 @@ def main(argv=None):
         if data["pr"]["state"] == "OPEN" and data["pr"]["mergeable"] == "UNKNOWN":
             time.sleep(MERGEABILITY_RETRY_SECONDS)
             data = normalize(fetch(args.pr))
-        verdict = decide(data, args.head, args.addressed_at, not args.no_reviewhog)
+        verdict = decide(data, args.head, args.addressed_at, not args.no_reviewhog, args.allow_pending_checks)
     except (GateError, json.JSONDecodeError, KeyError, TypeError) as error:
         print(json.dumps({"merge": False, "error": str(error)}))
         return 1
