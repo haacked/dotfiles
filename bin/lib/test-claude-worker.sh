@@ -280,14 +280,12 @@ dm_step_has_line() { # dm-step expected-line
 automation_dm_step=$(init_then_dm_step automation-worker "$SIGNED_IN_AUTOMATION") || true
 assert "an automation run's DM footer resumes under the automation account" \
     dm_step_has_line "$automation_dm_step" "CLAUDE_CONFIG_DIR='$SIGNED_IN_AUTOMATION' claude --resume $FIXED_SESSION"
-assert "claude_worker_init records the automation account's config directory" \
-    test "$(cat "$TESTTMP/home/.local/state/automation-worker/last-session-config-dir" 2>/dev/null)" = "$SIGNED_IN_AUTOMATION"
+assert "claude_worker_init records no session before claude starts" \
+    test ! -e "$TESTTMP/home/.local/state/automation-worker/last-session-id"
 
 default_dm_step=$(init_then_dm_step default-worker "$TESTTMP/missing-automation") || true
 assert "a default-login run's DM footer resumes with a plain claude --resume" \
     dm_step_has_line "$default_dm_step" "claude --resume $FIXED_SESSION"
-assert "claude_worker_init records an empty config directory for the default login" \
-    test "$(cat "$TESTTMP/home/.local/state/default-worker/last-session-config-dir" 2>/dev/null || echo missing)" = ""
 
 # ── claude_worker_run setup ───────────────────────────────────────────────
 
@@ -297,6 +295,8 @@ MAX_BUDGET_USD=1
 RUN_TIMEOUT_SECONDS=30
 RUN_KILL_AFTER_SECONDS=5
 WORKER_STATE_NAME="test-worker"
+STATE_DIR="$TESTTMP/run-state"
+mkdir -p "$STATE_DIR"
 
 # ── Test: a run with no knobs uses bypassPermissions and nothing else ─────
 
@@ -354,11 +354,13 @@ assert "an allowlist run with agents passes them through --agents" \
 # ── Test: a missing agent file stops the run before claude starts ─────────
 
 WORKER_AGENTS=(missing-agent)
+rm -f "$STATE_DIR/last-session-id"
 run_worker
 unset WORKER_AGENTS
 
 assert "a missing agent file fails the run" test "$RUN_STATUS" -ne 0
 assert "a missing agent file keeps claude from starting" test ! -f "$CLAUDE_ARGS_FILE"
+assert "a run that stops before claude starts records no session" test ! -e "$STATE_DIR/last-session-id"
 
 # ── Test: an undelivered DM logs the resume command for the run's account ─
 
@@ -366,6 +368,9 @@ export CLAUDE_STUB_STDOUT="$WORKER_DM_FAILED_SENTINEL"
 export CLAUDE_CONFIG_DIR="$SIGNED_IN_AUTOMATION"
 run_worker
 assert "an automation run with an undelivered DM exits 3" test "$RUN_STATUS" -eq 3
+assert "claude_worker_run records the automation account's config directory" \
+    test "$(cat "$STATE_DIR/last-session-config-dir")" = "$SIGNED_IN_AUTOMATION"
+assert "claude_worker_run records the session" test "$(cat "$STATE_DIR/last-session-id")" = "$SESSION_ID"
 assert "claude_worker_run keeps the exported CLAUDE_CONFIG_DIR for claude" \
     test "$(cat "$CLAUDE_ENV_FILE")" = "$SIGNED_IN_AUTOMATION"
 assert "an automation run's undelivered-DM error resumes under the automation account" \
@@ -374,6 +379,8 @@ assert "an automation run's undelivered-DM error resumes under the automation ac
 unset CLAUDE_CONFIG_DIR
 run_worker
 unset CLAUDE_STUB_STDOUT
+assert "claude_worker_run records an empty config directory for the default login" \
+    test "$(cat "$STATE_DIR/last-session-config-dir")" = ""
 assert "a default-login run with an undelivered DM exits 3" test "$RUN_STATUS" -eq 3
 assert "a default-login run's undelivered-DM error resumes with a plain claude --resume" \
     grep -qF "Resume: claude --resume $SESSION_ID" "$RUN_LOG"

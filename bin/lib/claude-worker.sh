@@ -35,6 +35,10 @@
 #                           loads no settings files, so it finds no user
 #                           agents on its own.
 #   WORKER_MODEL            optional model for the run, passed with --model.
+#   WORKER_FAILURE_DM_TITLE optional name of the job, such as "Flags Platform
+#                           daily ops report". When set, a failed run DMs its
+#                           reason through send_failure_dm, so a run that
+#                           cannot send its own message still reaches the user.
 
 source "$(dirname "${BASH_SOURCE[0]}")/automation-account.sh"
 
@@ -53,9 +57,9 @@ WORKER_DM_FAILED_SENTINEL="<<<WORKER_DM_DELIVERY_FAILED>>>"
 # Sets WORKING_DIR (the repo root, auto-detected so the worker runs correctly
 # whether invoked from ~/.dotfiles or from a worktree), cds into it, creates
 # ~/.local/state/<state-name>, picks the Claude account, and pre-generates
-# SESSION_ID. record_last_session writes the session and its account to the
-# state directory so the prompt can embed them in a DM footer and the service
-# script's `resume` command can find them.
+# SESSION_ID so the prompt can embed it in a DM footer. claude_worker_run
+# records the session for the service script's `resume` command when claude
+# starts, so a worker that stops before then leaves the previous record.
 claude_worker_init() {
   require_timeout
   WORKER_STATE_NAME="$1"
@@ -64,7 +68,6 @@ claude_worker_init() {
   mkdir -p "$STATE_DIR"
   use_automation_account
   SESSION_ID=$(uuidgen | tr '[:upper:]' '[:lower:]')
-  record_last_session "$STATE_DIR" "$SESSION_ID"
   cd "$WORKING_DIR"
   # launchd's login shell does not read .zshrc, which is where ~/.dotfiles/bin
   # joins PATH. Without this, the run's Bash tool cannot find bin/ helpers.
@@ -163,6 +166,57 @@ ${step}. Post ${content} to Slack channel ${channel_id} using
 EOF
 }
 
+# send_failure_dm <text>
+# DMs <text> to SLACK_DM_USER_ID through a short claude run that may use only
+# ToolSearch and the Slack send tool. It tries the account in CLAUDE_CONFIG_DIR
+# first and then the default login, because a usage limit on one account does
+# not block the other. Returns non-zero when no attempt delivered the DM.
+send_failure_dm() {
+  local text="$1" prompt
+  prompt=$(cat <<EOF
+Send the message between the BEGIN and END lines below as a Slack DM, verbatim,
+using mcp__claude_ai_Slack__slack_send_message with channel_id
+${SLACK_DM_USER_ID}. Do nothing else. Retry a failed send once. If both
+attempts fail, print this marker on a line by itself:
+${WORKER_DM_FAILED_SENTINEL}
+
+BEGIN
+${text}
+END
+EOF
+)
+  # Arguments are env options, such as -u CLAUDE_CONFIG_DIR.
+  failure_dm_attempt() {
+    local out
+    out=$(env "$@" timeout --kill-after=10 300 claude --print \
+      --permission-mode default \
+      --setting-sources "" \
+      --allowedTools ToolSearch mcp__claude_ai_Slack__slack_send_message \
+      --model haiku \
+      --max-budget-usd 1 \
+      --output-format text \
+      "$prompt" 2>&1) && [[ "$out" != *"$WORKER_DM_FAILED_SENTINEL"* ]]
+  }
+  if failure_dm_attempt || { [[ -n "${CLAUDE_CONFIG_DIR-}" ]] && failure_dm_attempt -u CLAUDE_CONFIG_DIR; }; then
+    log_info "Sent the failure DM to $SLACK_DM_USER_ID"
+    return 0
+  fi
+  log_error "Could not send the failure DM. Its text is: $text"
+  return 1
+}
+
+# worker_failed <exit-code> <reason>
+# Logs the reason, DMs it when WORKER_FAILURE_DM_TITLE is set, and exits with
+# <exit-code>.
+worker_failed() {
+  log_error "${WORKER_STATE_NAME} failed: $2"
+  if [[ -n "${WORKER_FAILURE_DM_TITLE:-}" ]]; then
+    send_failure_dm "The ${WORKER_FAILURE_DM_TITLE} run failed. $2
+Log: ${STATE_DIR}/launchd.log" || true
+  fi
+  exit "$1"
+}
+
 # claude_worker_run <heartbeat-label> <prompt>
 # Runs claude headless with the standard guards and logs the outcome.
 # caffeinate -i blocks idle sleep so the timeout measures real wall-clock
@@ -195,6 +249,7 @@ claude_worker_run() {
     claude_args+=(--model "$WORKER_MODEL")
   fi
 
+  record_last_session "$STATE_DIR" "$SESSION_ID"
   log_info "Invoking claude --print"
   # Capture stdout via tee so we can both stream it to the log and scan it for
   # the DM-failure sentinel; PIPESTATUS[0] gives claude's exit, not tee's.
@@ -209,29 +264,34 @@ claude_worker_run() {
       "${claude_args[@]}" \
       --max-budget-usd "$MAX_BUDGET_USD" \
       --output-format text \
-      "$prompt" | tee "$out_file"
+      "$prompt" 2>&1 | tee "$out_file"
   local exit_code=${PIPESTATUS[0]}
   set -e
   stop_heartbeat
 
-  local dm_failed=0
+  local dm_failed=0 last_output
   if grep -qF "$WORKER_DM_FAILED_SENTINEL" "$out_file"; then
     dm_failed=1
   fi
+  last_output=$(tail -n 5 "$out_file")
   rm -f "$out_file"
 
+  local reason
   if [[ $exit_code -eq 124 ]]; then
-    log_error "${WORKER_STATE_NAME} timed out after ${RUN_TIMEOUT_SECONDS}s"
+    reason="claude timed out after ${RUN_TIMEOUT_SECONDS}s."
   elif [[ $exit_code -ne 0 ]]; then
-    log_error "${WORKER_STATE_NAME} failed with exit code $exit_code"
+    reason="claude exited with status ${exit_code}."
   elif [[ $dm_failed -eq 1 ]]; then
-    # Output was produced but Slack delivery failed; the body is in the log
-    # above. Surface as a non-zero exit so the run isn't logged as success.
-    log_error "${WORKER_STATE_NAME} produced output but could not deliver the Slack DM (write path down); undelivered body is in the log above. Resume: $(claude_resume_command "${CLAUDE_CONFIG_DIR-}" "$SESSION_ID")"
+    # The run exited 0, but its Slack message was not delivered. Exit 3 keeps
+    # the run from being logged as a success.
+    reason="claude could not deliver its Slack message (write path down). The undelivered body is in the log above."
     exit_code=3
   else
     log_success "${WORKER_STATE_NAME} finished (session $SESSION_ID)"
+    exit 0
   fi
 
-  exit "$exit_code"
+  worker_failed "$exit_code" "${reason} Its last output:
+${last_output}
+Resume: $(claude_resume_command "${CLAUDE_CONFIG_DIR-}" "$SESSION_ID")"
 }

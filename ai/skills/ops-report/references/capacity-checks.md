@@ -4,17 +4,17 @@ Capacity metrics that indicate approaching limits. The service's entry in `servi
 
 ## Feature Flag Count Capacity
 
-Query the number of feature flags per team to identify teams nearing the maximum allowed count:
+The `compute_feature_flag_metrics` Celery task pushes the flag count of the teams with the most flags to the Pushgateway (instant query):
 
-- Total flag count per team/organization
-- Teams approaching the configured maximum (e.g., >80% of the limit)
-- Recent growth rate in flag creation
+```promql
+topk(5, max by (team_id, team_name) (posthog_feature_flag_team_flag_count))
+```
 
-If a direct metric isn't available, check whether the dashboard panels show this data. Flag as an action item if any team is above 80% of the maximum.
+No metric exposes a per-team maximum, so report these counts as information. Run the same query at `{window_start}` too, and raise an action item when a team's count grew by more than 20% across the window.
 
 ## Scheduled Task Performance
 
-Scheduled Celery task duration and verification fix counts from the cache dashboard. These tasks run periodically to maintain cache consistency.
+Scheduled Celery task duration and verification fix counts. These tasks run periodically to maintain cache consistency.
 
 **Task duration** (range query; compute min/max/avg per `task_name`; convert to human-readable, e.g. `~690s (11.5 min)`; replace `$__rate_interval` per the window mapping):
 
@@ -96,25 +96,26 @@ changes(posthog_celery_sync_feature_flag_last_called_duration_seconds[{window_ho
 
 ## HPA Scaling Efficiency
 
-Three metrics to assess whether the HPA is tuned correctly.
+Three metrics to assess whether the HPAs are tuned correctly. The `feature-flags` namespace runs one HPA per zone, so each query keeps the `horizontalpodautoscaler` label.
 
-**% time at max replicas:**
+**% time at max replicas** (the `or` branch turns a zone that never reached its maximum into 0 instead of no series):
 
 ```promql
-count_over_time((kube_horizontalpodautoscaler_status_desired_replicas{horizontalpodautoscaler="posthog-feature-flags"} >= kube_horizontalpodautoscaler_spec_max_replicas{horizontalpodautoscaler="posthog-feature-flags"})[{window_hours}h:5m])
-/ count_over_time(kube_horizontalpodautoscaler_status_desired_replicas{horizontalpodautoscaler="posthog-feature-flags"}[{window_hours}h:5m])
+(count_over_time((max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_desired_replicas{namespace="feature-flags"}) >= max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_max_replicas{namespace="feature-flags"}))[{window_hours}h:5m])
+  or max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_max_replicas{namespace="feature-flags"}) * 0)
+/ count_over_time(max by (horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_desired_replicas{namespace="feature-flags"})[{window_hours}h:5m])
 ```
 
-**CPU headroom ratio** (range query; how close the hottest pod is to the HPA target):
+**CPU headroom ratio** (range query; how close the hottest pod is to the 70% CPU target that `kube_horizontalpodautoscaler_spec_target_metric` reports):
 
 ```promql
-max(sum by (pod)(rate(container_cpu_usage_seconds_total{namespace="posthog", container="posthog-feature-flags"}[5m])) / on(pod) sum by (pod)(kube_pod_container_resource_requests{resource="cpu", namespace="posthog", container="posthog-feature-flags"})) / 0.70
+max(sum by (pod)(rate(container_cpu_usage_seconds_total{namespace="feature-flags", container="feature-flags"}[5m])) / on(pod) sum by (pod)(kube_pod_container_resource_requests{resource="cpu", namespace="feature-flags", container="feature-flags"})) / 0.70
 ```
 
 **Scaling events** (HPA replica changes in the window):
 
 ```promql
-changes(kube_horizontalpodautoscaler_status_desired_replicas{horizontalpodautoscaler="posthog-feature-flags"}[{window_hours}h])
+max by (horizontalpodautoscaler) (changes(kube_horizontalpodautoscaler_status_desired_replicas{namespace="feature-flags"}[{window_hours}h]))
 ```
 
 **Interpretation thresholds:**
@@ -122,8 +123,6 @@ changes(kube_horizontalpodautoscaler_status_desired_replicas{horizontalpodautosc
 - % at max > 20% → action item (raise maxPods or lower CPU target)
 - Headroom ratio peak > 0.9 → HPA being pushed close to scaling
 - Headroom ratio peak < 0.5 → CPU target may be too conservative
-
-**Fallback:** if any of these metrics return no data, omit the HPA Scaling Efficiency section from the report.
 
 ## Billing Aggregator
 

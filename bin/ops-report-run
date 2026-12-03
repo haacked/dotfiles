@@ -4,7 +4,9 @@
 # Runs the /ops-report skill for each configured service, combines the results
 # into a single Slack-friendly report, and posts it to the team channel. The
 # recipient gets a DM with the message permalink and a session-resume footer;
-# if the channel post fails, the DM carries the full report instead.
+# if the channel post fails, the DM carries the full report instead. When no
+# service produces a report, or claude cannot run at all, the run posts nothing
+# to the channel and DMs the reason.
 #
 # The window argument selects the report shape:
 #   day  (default) - exception report: status matrix + only what needs attention
@@ -19,9 +21,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/logging.sh"
-source "${SCRIPT_DIR}/lib/automation-account.sh"
+source "${SCRIPT_DIR}/lib/claude-worker.sh"
 
-require_timeout
 
 # Window selects the report shape and the /ops-report lookback. The case sets
 # every per-window value at once: the human "kind" (used for state dirs, labels,
@@ -49,51 +50,57 @@ esac
 RUN_KILL_AFTER_SECONDS="${OPS_REPORT_KILL_AFTER_SECONDS:-60}"
 
 # Services covered by the report. Edit this list to add or remove services.
-# Each entry must be a kebab-case slug with an entry in
-# ai/skills/ops-report/references/services.md, which maps it to its Grafana
-# dashboards, metric selectors, and Loki labels.
+# Each slug must match a "## <slug>" heading in
+# ai/skills/ops-report/references/services.md, which holds the service's
+# queries and log labels. The run stops before it starts claude when a slug
+# has no heading there.
 SERVICES=(
   "feature-flags-rust"
   "flag-definitions"
 )
-
-# Slack DM recipient. Resolved to a channel ID at runtime via slack_search_users.
-SLACK_DM_EMAIL="phil.h@posthog.com"
 
 # Channel where both report windows are posted.
 # #team-feature-flags: https://posthog.slack.com/archives/C07Q2U4BH4L
 SLACK_TARGET_CHANNEL="#team-feature-flags"
 SLACK_TARGET_CHANNEL_ID="${OPS_REPORT_CHANNEL_ID:-C07Q2U4BH4L}"
 
-# Working dir for the Claude session. Resumption requires the same cwd.
-# Auto-detected from script location so the worker runs correctly whether
-# invoked from ~/.dotfiles (installed) or from a worktree (testing).
-WORKING_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
-# Per-kind state so daily and weekly sessions never clobber each other's
-# last-session-id (a shared file would break `resume`).
-STATE_DIR="${HOME}/.local/state/ops-report-${REPORT_KIND}"
-mkdir -p "$STATE_DIR"
+WORKER_FAILURE_DM_TITLE="$REPORT_TITLE"
 
 log_section "ops-report-${REPORT_KIND}"
 
-# use_automation_account runs before the prompt is built, because the DM
-# footer's resume command names the account.
-use_automation_account
+# The state directory is per kind, so the daily and weekly sessions never
+# overwrite each other's last-session-id. claude_worker_init also picks the
+# account before the service check, because a failure DM uses that account
+# first.
+claude_worker_init "ops-report-${REPORT_KIND}"
 
-# Pre-generate the session UUID so the prompt can embed it in the DM footer.
-SESSION_ID=$(uuidgen | tr '[:upper:]' '[:lower:]')
-record_last_session "$STATE_DIR" "$SESSION_ID"
+SERVICES_FILE="${WORKING_DIR}/ai/skills/ops-report/references/services.md"
+unregistered=()
+for service in "${SERVICES[@]}"; do
+  grep -qxF "## ${service}" "$SERVICES_FILE" || unregistered+=("$service")
+done
+if (( ${#unregistered[@]} )); then
+  worker_failed 65 "It stopped before it posted anything to ${SLACK_TARGET_CHANNEL}. These services have no \"## <service>\" heading in ai/skills/ops-report/references/services.md: ${unregistered[*]}."
+fi
+
+# The Grafana MCP servers resolve only over Tailscale. curl exits 0 for any
+# HTTP response and non-zero when the host does not resolve or answer.
+grafana_urls=$(grep -o 'https://grafana-mcp[^"]*' "${WORKING_DIR}/ai/agents/ops-reporter.md" || true)
+grafana_reachable=0
+for url in $grafana_urls; do
+  curl -s -o /dev/null --max-time 10 "$url" && grafana_reachable=1
+done
+if (( ! grafana_reachable )); then
+  worker_failed 69 "It stopped before it posted anything to ${SLACK_TARGET_CHANNEL}. No Grafana MCP server in ai/agents/ops-reporter.md answered, so Tailscale is probably down."
+fi
 
 log_info "Window:       $WINDOW"
 log_info "Session ID:   $SESSION_ID"
 log_info "Services:     ${SERVICES[*]}"
-log_info "DM to:        $SLACK_DM_EMAIL"
+log_info "DM to:        $SLACK_DM_USER_ID"
 log_info "Target chan:  $SLACK_TARGET_CHANNEL"
 log_info "Budget cap:   \$${MAX_BUDGET_USD}"
 log_info "Working dir:  $WORKING_DIR"
-
-cd "$WORKING_DIR"
 
 # Build a bullet list of services for the prompt.
 SERVICE_LIST=$(printf -- '- %s\n' "${SERVICES[@]}")
@@ -203,14 +210,17 @@ Do these steps in order.
    across both regions ("/ops-report <service> --window ${WINDOW}"). Run the
    services sequentially (not in parallel, to keep memory usage bounded). Each
    run saves its markdown report to a file and replies with the path. Read that
-   file for the full report.
+   file for the full report. A service whose run wrote no file, or whose report
+   has NO DATA for every metric in both regions, produced no report.
 
 ${SERVICE_LIST}
 
 ${COMBINE_INSTRUCTIONS}
 
-3. Post the report to the ${SLACK_TARGET_CHANNEL} Slack channel:
-   a. Use mcp__plugin_slack_slack__slack_send_message with channel
+3. Post the report to the ${SLACK_TARGET_CHANNEL} Slack channel. If step 1
+   produced no report for any service, skip this step and post nothing to the
+   channel.
+   a. Use mcp__claude_ai_Slack__slack_send_message with channel
       ${SLACK_TARGET_CHANNEL_ID}. The message body is the combined report from
       step 2 and nothing else: no footer, no session or resume instructions.
    b. Build the message permalink from the send response: it is
@@ -219,59 +229,27 @@ ${COMBINE_INSTRUCTIONS}
       (1754496000.123456 becomes 1754496000123456). If the response carries no
       timestamp, use the channel URL (drop the /p{ts} part) instead.
    c. If the send fails, retry it inline a few times (up to 4 attempts total).
-      If every attempt fails, include the full report in the step 4 DM instead,
+      If every attempt fails, include the full report in the step 5 DM instead,
       with a note that posting to ${SLACK_TARGET_CHANNEL} failed and why.
 
-4. Send a Slack DM to ${SLACK_DM_EMAIL}:
-   a. Use mcp__plugin_slack_slack__slack_search_users with the email to find
-      the user's Slack ID.
-   b. Use mcp__plugin_slack_slack__slack_send_message to DM them. The channel
-      argument is the user ID (Slack opens the DM channel automatically).
-   c. The DM body has two parts, in this order:
-      i.  One line: "Posted the ${REPORT_TITLE} to ${SLACK_TARGET_CHANNEL}:
-          {permalink from step 3}"
-      ii. A footer block in a fenced code block, verbatim:
+4. Write the DM line. It is "Posted the ${REPORT_TITLE} to
+   ${SLACK_TARGET_CHANNEL}: {permalink from step 3}". When step 3 was skipped,
+   it is instead "The ${REPORT_TITLE} did not run, so nothing was posted to
+   ${SLACK_TARGET_CHANNEL}." followed by each service's reason.
 
-           To iterate, from a terminal:
-             cd ${WORKING_DIR}
-             $(claude_resume_command "${CLAUDE_CONFIG_DIR-}" "$SESSION_ID")
+$(slack_dm_instructions 5 "the DM line from step 4" "To iterate, from a terminal:")
 
-5. After both messages are sent, print a one-line summary to stdout: services
+6. After the messages are sent, print a one-line summary to stdout: services
    covered, total anomaly count across services, and the message permalink.
 
 Hard constraints:
 - The report body goes ONLY to ${SLACK_TARGET_CHANNEL} (${SLACK_TARGET_CHANNEL_ID}). The DM
-  carries only the link line and footer, plus the report only when step 3 failed.
+  carries only the DM line and footer, plus the report only when step 3 failed.
 - Do NOT modify any files in the repo.
-- If /ops-report fails for one service, still deliver a partial report covering
+- If /ops-report fails for some services, still post a partial report covering
   the services that succeeded, with a note about which service failed and why.
+  If it fails for every service, post nothing to the channel.
 EOF
 )
 
-log_info "Invoking claude --print"
-
-# caffeinate -i blocks idle sleep so the timeout measures real wall-clock time.
-# timeout --kill-after fires SIGKILL if claude ignores SIGTERM.
-start_heartbeat 60 "Generating ${REPORT_KIND} ops report"
-set +e
-caffeinate -i timeout --kill-after="$RUN_KILL_AFTER_SECONDS" \
-  "$RUN_TIMEOUT_SECONDS" \
-  claude --print \
-    --session-id "$SESSION_ID" \
-    --permission-mode bypassPermissions \
-    --max-budget-usd "$MAX_BUDGET_USD" \
-    --output-format text \
-    "$PROMPT"
-exit_code=$?
-set -e
-stop_heartbeat
-
-if [[ $exit_code -eq 0 ]]; then
-  log_success "ops-report-${REPORT_KIND} finished (session $SESSION_ID)"
-elif [[ $exit_code -eq 124 ]]; then
-  log_error "ops-report-${REPORT_KIND} timed out after ${RUN_TIMEOUT_SECONDS}s"
-else
-  log_error "ops-report-${REPORT_KIND} failed with exit code $exit_code"
-fi
-
-exit "$exit_code"
+claude_worker_run "Generating ${REPORT_KIND} ops report" "$PROMPT"
