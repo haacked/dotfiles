@@ -466,14 +466,14 @@ Record that the review step finished, so a later `/go` in a fresh session can te
 
 ### Address reviews
 
-When `UNATTENDED` is true, pass `--unattended` to every `address-pr-reviews` and `wait-for-pr-reviews` call in this step. They then apply every legit fix, post replies to dismissed bot comments, resolve those bot threads, and push without asking. When `MERGE_PR` is true, add a flagged call tagged `merge-blocker` for each fix those calls made for a comment from a person other than the PR author. Nobody reviewed that change, and the person can delete their comment afterward, so the gate would no longer see it.
+Pass `--no-correctness-review` to every `address-pr-reviews` and `wait-for-pr-reviews` call in this step. Correctness review reads every commit those calls make, so a review inside each call would read the same commits twice. When `UNATTENDED` is true, also pass `--unattended` to every `address-pr-reviews` and `wait-for-pr-reviews` call in this step. They then apply every legit fix, post replies to dismissed bot comments, resolve those bot threads, and push without asking. When `MERGE_PR` is true, add a flagged call tagged `merge-blocker` for each fix those calls made for a comment from a person other than the PR author. Nobody reviewed that change, and the person can delete their comment afterward, so the gate would no longer see it.
 
-If `SKIP_REVIEWHOG` is true, invoke `Skill("address-pr-reviews")` once. A resumed PR can carry human or other-bot feedback, and the skill handles the no-comments case itself. Skip the wait and gap logging because there is no ReviewHog round to compare against. Run the test suite if it made fixes. Record `- reviews-addressed: <short HEAD sha>` either way, with `reviews-addressed-at` as described at the end of this step, and go to Final simplify.
+If `SKIP_REVIEWHOG` is true, invoke `Skill("address-pr-reviews", args: "--no-correctness-review")` once. A resumed PR can carry human or other-bot feedback, and the skill handles the no-comments case itself. Skip the wait and gap logging because there is no ReviewHog round to compare against. Run the test suite if it made fixes. Record `- reviews-addressed: <short HEAD sha>` either way, with `reviews-addressed-at` as described at the end of this step, and go to Final simplify.
 
 Otherwise hand the wait and the comment processing to the skill built for it:
 
 ```text
-Skill("wait-for-pr-reviews")
+Skill("wait-for-pr-reviews", args: "--no-correctness-review")
 ```
 
 It detects the in-flight ReviewHog round (and any other pending reviewers), runs `address-pr-reviews` on comments that already exist while waiting, re-runs it when the round lands, and pushes once at the end. Replies to human reviewers surface for approval per that skill's own rules — never auto-posted, even under `--unattended`.

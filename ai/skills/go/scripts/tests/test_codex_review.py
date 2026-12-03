@@ -40,6 +40,24 @@ if name == "gh":
         sys.exit(1)
     print(json.dumps({"title": os.environ["REVIEW_TEST_PR_TITLE"], "body": os.environ["REVIEW_TEST_PR_BODY"]}))
     sys.exit(0)
+if name == "claude":
+    if args[:2] == ["auth", "status"]:
+        print(json.dumps({"loggedIn": mode != "signed_out"}))
+        sys.exit(0)
+    prompt = sys.stdin.read()
+    with open(os.environ["REVIEW_TEST_PROMPTS"], "a") as prompts:
+        prompts.write(json.dumps({"prompt": prompt, "args": args}) + "\n")
+    if mode == "edit":
+        (Path.cwd() / "app.txt").write_text("review edit\n")
+    if mode == "failure":
+        sys.exit(7)
+    print(json.dumps({
+        "type": "result",
+        "subtype": "error_during_execution" if mode == "turn_failed" else "success",
+        "is_error": mode == "turn_failed",
+        "structured_output": json.loads(os.environ["REVIEW_TEST_RESULT"]),
+    }))
+    sys.exit(0)
 if name != "codex":
     sys.exit(9)
 if args[:2] == ["login", "status"]:
@@ -130,7 +148,7 @@ class CodexReviewTests(unittest.TestCase):
                 ),
             }
         )
-        for tool in ("codex", "gh"):
+        for tool in ("codex", "claude", "gh"):
             self.add_shim(tool)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Fixture")
@@ -386,6 +404,71 @@ class CodexReviewTests(unittest.TestCase):
         (self.repo / "app.txt").write_text("uncommitted\n")
 
         self.assert_refused(self.run_review(), "clean checkout")
+
+    def test_claude_reviews_read_only_on_fable_without_skills(self):
+        state = self.assert_success(self.run_review("--reviewer", "claude"))
+
+        self.assertEqual(state["reviewer"], "claude")
+        self.assertEqual(state["model"], "fable")
+        self.assertEqual(state["findings_count"], 1)
+        self.assertEqual(
+            [call["tool"] for call in self.calls() if call["tool"] == "codex"], []
+        )
+        [review] = self.reviews()
+        args = review["args"]
+        self.assertEqual(args[:1], ["-p"])
+        self.assertEqual(args[args.index("--model") + 1], "fable")
+        self.assertEqual(args[args.index("--effort") + 1], "max")
+        self.assertEqual(args[args.index("--permission-prompts") + 1], "none")
+        for flag in (
+            "--restricted",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+        ):
+            self.assertIn(flag, args)
+        self.assertEqual(args[args.index("--tools") + 1], "Read,Grep,Glob")
+        self.assertEqual(args[args.index("--allowed-tools") + 1], "Read,Grep,Glob")
+        self.assertFalse(any("Bash" in arg for arg in args))
+        prompt = review["prompt"]
+        self.assertIn("You cannot run commands", prompt)
+        self.assertIn("Change the value", prompt)
+        self.assertIn("-original\n+changed", prompt)
+        self.assertNotIn("{{", prompt)
+
+    def test_claude_failures_fail_the_review(self):
+        for name, mode, message in (
+            ("signed out", "signed_out", "claude is not signed in"),
+            ("nonzero exit", "failure", "claude exited with status 7"),
+            (
+                "failed turn",
+                "turn_failed",
+                "Claude did not report a successful review turn",
+            ),
+            ("edit", "edit", "changed the checkout"),
+        ):
+            with self.subTest(name):
+                self.git("checkout", "-q", "--", "app.txt")
+                self.state_path.unlink(missing_ok=True)
+
+                self.assert_failed(
+                    self.run_review("--reviewer", "claude", mode=mode), message
+                )
+
+    def test_missing_claude_names_the_claude_cli(self):
+        (self.shims / "claude").unlink()
+
+        self.assert_failed(
+            self.run_review("--reviewer", "claude"), "claude CLI is not installed"
+        )
+
+    def test_a_review_by_one_reviewer_is_not_reused_for_the_other(self):
+        first = self.assert_success(self.run_review())
+
+        second = self.assert_success(self.run_review("--reviewer", "claude"))
+
+        self.assertNotEqual(second["run_id"], first["run_id"])
+        self.assertEqual(len(self.reviews()), 2)
 
     def test_detached_head_is_refused_unless_allowed(self):
         self.git("checkout", "-q", "--detach")

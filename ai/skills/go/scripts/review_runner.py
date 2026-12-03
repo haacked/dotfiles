@@ -183,6 +183,17 @@ def interrupt(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def claude_result(attempt):
+    """Reads a `claude -p --output-format json` run's result object, or None when stdout holds none."""
+    try:
+        output = json.loads((attempt / "stdout.jsonl").read_text())
+    except (OSError, ValueError):
+        return None
+    if isinstance(output, dict) and output.get("type") == "result":
+        return output
+    return None
+
+
 def codex_result(attempt):
     """Reads a `codex exec --json` run's final message from result.json once its events show a completed turn."""
     completed = False

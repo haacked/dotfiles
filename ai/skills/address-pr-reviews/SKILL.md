@@ -1,7 +1,7 @@
 ---
 name: address-pr-reviews
 description: Evaluate a PR's unresolved inline review comments from bots and humans, plus the asks in review bodies and conversation comments from people other than the author; fix legitimate issues, reply to and resolve bot threads, and draft replies to human reviewers for the user to post.
-argument-hint: "[<pr-url>|<pr-number>] [--no-commit] [--no-push] [--unattended]"
+argument-hint: "[<pr-url>|<pr-number>] [--no-commit] [--no-push] [--no-correctness-review] [--unattended]"
 model: sonnet
 metadata:
   execution-tier: balanced
@@ -13,7 +13,7 @@ Evaluate a pull request's review feedback interactively: its unresolved inline r
 
 This skill never requests a review from anyone, and never waits for one. It only evaluates comments that already exist on the PR — waiting for in-flight reviews and re-consolidating afterwards belongs to the `wait-for-pr-reviews` skill, which chains this one before and after the wait.
 
-Requires Bash 4+, Git, jq, authenticated `gh` 2.53+, Python 3.10 or later, and a signed-in `codex` CLI for the correctness review. Resolve `scripts/` and `references/` paths against this skill's directory. PR detection, comment fetching, thread resolution, and both prose passes carry what they need, so they work when only this skill folder is copied into a sandbox.
+Requires Bash 4+, Git, jq, authenticated `gh` 2.53+, and Python 3.10 or later. The correctness review in Step 5 also needs a signed-in `codex` CLI, or a signed-in `claude` CLI when Codex runs this skill, and it skips itself without one. Resolve `scripts/` and `references/` paths against this skill's directory. PR detection, comment fetching, thread resolution, and both prose passes carry what they need, so they work when only this skill folder is copied into a sandbox.
 
 `references/plain-writing/` and `references/comment-cleanup/` hold copies of those two skills. Step 3 and Step 5 read the copy rather than invoking the skill, so each pass runs by the same rules whether or not the harness has that skill installed. A relative path written inside a copy resolves against that copy's own directory. The bundled prose rules end with a python3 lint, so a sandbox without python3 leaves that lint unrun: say so in the summary and apply the rules on their own. The step record in Steps 2 and 5 skips itself when no clone is present.
 
@@ -25,6 +25,7 @@ Requires Bash 4+, Git, jq, authenticated `gh` 2.53+, Python 3.10 or later, and a
 - `--no-commit`: stage the fixes but don't commit them, so the invoker owns the commit. It also skips the push, because the run adds nothing to push.
 - `--no-push`: commit fixes as usual but never push — the invoker owns the push (`wait-for-pr-reviews` passes this while reviews are in flight)
 - `--fixed-file <path>`: under `--no-push`, append each fixed bot comment to this file, so the invoker can reply after its push (`wait-for-pr-reviews` passes this)
+- `--no-correctness-review`: skip the correctness review in Step 5, because the invoker reviews these commits itself later. `go` passes it.
 - `--unattended`: nobody is watching this run, so treat this skill's approval gates as approved and never ask. `babysit-prs` passes it on every dispatch. Each gate below states the default it takes.
 
 Example invocations:
@@ -44,7 +45,7 @@ Under `--unattended`, do not ask at all. Take the default each gate names.
 
 ### Step 1: Detect PR
 
-Remember and strip `--no-commit`, `--no-push`, `--fixed-file <path>`, and `--unattended` — the detection script treats any non-flag token as the PR argument. Then run it with what remains, or with no argument at all when nothing remains:
+Remember and strip `--no-commit`, `--no-push`, `--fixed-file <path>`, `--no-correctness-review`, and `--unattended` — the detection script treats any non-flag token as the PR argument. Then run it with what remains, or with no argument at all when nothing remains:
 
 ```bash
 scripts/detect-pr.sh --json "<remaining args>"
@@ -145,15 +146,15 @@ Write every reply as the user. Never mention an AI, an agent, or this skill.
 
 Run this step only after the Step 3 confirmation. If the user stops there, post nothing and change nothing.
 
-When at least one fix is to be applied, first run `git status --porcelain -- . ':(exclude).notes'`. When it lists anything, the checkout carries changes this run did not make, and the correctness review in Step 5 cannot run over them, because Codex reads files from disk. Stop the run before changing anything: post nothing, name those files, and say that the run can go ahead once they are committed or moved aside. Under `--unattended`, put that report in the summary as blocked.
-
 **For legit comments:**
+
+- Before this run first edits a file, run `git status --porcelain -- <file>`. When it lists the file, the file carries changes this run did not make, and the fix commit would carry them too, because git stages a whole file. Leave the comments on that file unfixed, and name the file and its comments in the summary.
 
 - When the comment reports a bug that the code can exercise, first write a test that builds the comment's input, runs it through the real code, and fails. For a guard or a transformation, run every input shape from Step 3 through the same test. Fix the code until the test passes. If the checkout cannot run tests, say so in the summary.
 - Edit the file to address the issue
 - Stage each changed file, including the test, with `git add <file>`
 
-Make every reply file with `mktemp`, outside the checkout. A new file in the checkout makes the correctness review in Step 5 refuse to run.
+Make every reply file with `mktemp`, outside the checkout. A new file in the checkout makes the correctness review in Step 5 skip itself.
 
 **For not-legit asks from a `review_body` or `pr_comment` item:** post nothing. Neither kind has a thread to reply in or resolve. Draft one reply per item that answers its dismissed asks, write it to a file, and hold it for the user to post (see Step 5).
 
@@ -174,7 +175,7 @@ Make every reply file with `mktemp`, outside the checkout. A new file in the che
    - Body: omit it for a single fix. For two or more fixes, write one line per fix in the form `- <path>: <what the code does now>`.
    - Never use `Address PR review feedback` or any other subject that names the review instead of the change. Describe the code as it is now. Don't name reviewers or quote review comments.
    - Match the style `git log --oneline -10` shows, and keep any trailer the harness requires.
-   - Pass the message on stdin so a multi-line body survives quoting, and name each fixed file. Step 4 started from a clean checkout, so those files hold only this run's changes:
+   - Pass the message on stdin so a multi-line body survives quoting, and name each fixed file so the commit excludes already-staged work in files this run didn't touch. Git stages a whole file, not individual hunks, so this doesn't isolate a fixed file that already carried unrelated staged or unstaged changes before this run edited it; Step 1's abort on an unexpected `HEAD` assumes that isn't the case:
 
      ```bash
      git commit -F - -- <each fixed file> <<'EOF'
@@ -184,7 +185,7 @@ Make every reply file with `mktemp`, outside the checkout. A new file in the che
 
    - Save the commit's short hash with `FIX_SHA=$(git rev-parse --short HEAD)`. Substep 8 cites it, because the correctness review can add a commit above it.
 
-5. If substep 4 committed fixes, or staged them under `--no-commit`, run the Codex correctness review over them as **Correctness review** below describes. It runs whenever this run changed code, under every flag, and nothing skips it. When it stops the run, skip every substep after this one.
+5. If substep 4 committed fixes, or staged them under `--no-commit`, run the correctness review over them as **Correctness review** below describes. It runs whenever this run changed code, unless that section's skip rules apply.
 6. For each comment that the substep 3 pass or the correctness review's cleanup pass left for the user's call, append this block to `.notes/review-skipped.md`:
 
    ```markdown
@@ -231,26 +232,33 @@ Skip it only if you stopped early without working the comments, which is exactly
 
 ### Correctness review
 
-Codex reviews the commits this run made, `$HEAD_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the Codex agent checks and how far past the diff it reads. This review never asks the user anything, attended or not.
+A second model reviews the commits this run made, `$HEAD_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer is the model that is not running this skill: set `REVIEWER` to `claude` when Codex runs this skill, and to `codex` in every other harness. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
 
-`scripts/codex-review.py` is a copy of the `go` skill's Codex runner. It runs `codex exec` in a fresh, ephemeral session on the strongest Codex model, which the runner names, at max reasoning effort, in Codex's read-only sandbox with skills and plugins turned off. It fails the review when Codex edits the checkout or returns findings that do not match the schema.
+`scripts/codex-review.py` is a copy of the `go` skill's correctness review runner. It starts the reviewer in a fresh session on that CLI's strongest model, which the runner names, at max reasoning effort, with skills and plugins turned off. Codex runs in its read-only sandbox. Claude gets only the read and search tools, with the commit log and the diff in its prompt, so it cannot run commands or tests. The runner fails the review when the reviewer edits the checkout or returns findings that do not match the schema.
 
-1. **Commit what Codex reads.** The runner reviews commits, and it refuses a checkout with uncommitted changes outside `.notes/`. Run `git status --porcelain -- . ':(exclude).notes'`. When it lists a file that is not one of this run's staged fixes, such as a file a test run left behind, stop the run as substep 2 describes for a failure, and name that file. Then, under `--no-commit` only, commit the staged fixes with `git commit --no-verify -m 'Fixes under review' -- <each fixed file>`. That commit exists only for the review, and substep 3 removes it.
+**Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. Under `--no-commit`, run substep 3 below first. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Skip the review in exactly these cases:
+
+- The invoker passed `--no-correctness-review`. The reason is `the invoker reviews these commits`.
+- The checkout carries changes this run did not make. Substep 1 finds them.
+- The runner's `error` says the reviewer's CLI is missing or signed out. Never switch to the other CLI, a subagent, or a review by the harness running this skill instead.
+- The runner failed twice. The reason is the second `error`.
+
+1. **Commit what the reviewer reads.** The runner reviews commits, and it refuses a checkout with uncommitted changes outside `.notes/`, because the reviewer reads files from disk. Run `git status --porcelain -- . ':(exclude).notes'`. When it lists a file that is not one of this run's staged fixes, skip the review and name that file in the reason. Otherwise, under `--no-commit` only, commit the staged fixes with `git commit --no-verify -m 'Fixes under review' -- <each fixed file>`. That commit exists only for the review, and substep 3 removes it.
 
 2. **Run the review.** From the checkout, resolving the script against this skill's directory:
 
    ```bash
-   python3 scripts/codex-review.py run --namespace address-pr-reviews --allow-detached \
+   python3 scripts/codex-review.py run --reviewer "$REVIEWER" --namespace address-pr-reviews --allow-detached \
      --pr-url "https://github.com/$REPO/pull/$PR_NUMBER" --base "$HEAD_SHA"
    ```
 
-   `--namespace` keeps this review's state in `.notes/address-pr-reviews-codex-review-state.json`, so it never replaces the state of a `go` correctness review in the same checkout. `--allow-detached` accepts the detached checkout an agent harness makes. Start the command with the harness's background or yielding execution support and poll it. A review at max effort can take over 20 minutes, and the runner's default timeout is 90 minutes. In Codex, request host execution approval for the command, because the nested `codex exec` needs the network and its own `~/.codex`. Running the command again at the same HEAD and base with a clean checkout reuses a finished review.
+   `--namespace` keeps this review's state in `.notes/address-pr-reviews-codex-review-state.json`, so it never replaces the state of a `go` correctness review in the same checkout. `--allow-detached` accepts the detached checkout an agent harness makes. Start the command with the harness's background or yielding execution support and poll it. A review at max effort can take over 20 minutes, and the runner's default timeout is 90 minutes. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, and base and a clean checkout reuses a finished review.
 
-   Go on only when the runner prints `phase: reviewed` without `stale: true`. When the `codex` CLI is missing or signed out, the runner's `error` says so. Never fall back to a review by a subagent or by the harness running this skill, and never skip the review. Stop the run: report the error and the command above, so the user can run the review once Codex is installed and signed in, and say that the fix commit stays unpushed. End the report with the line `correctness review: blocked`, which tells an invoker such as `wait-for-pr-reviews` not to push the commit. Under `--unattended`, put that report in the summary as blocked. For any other failure, read `error` and `error_log`, then retry once. A second failure stops the run the same way. A stopped run skips every later substep of Step 5, including the push, the replies, and the step record, so `go` and `ran` do not count the pass as finished.
+   Go on only when the runner prints `phase: reviewed` without `stale: true`. When its `error` names a missing or signed-out CLI, skip the review. For any other failure, read `error` and `error_log`, then retry once. A second failure skips the review.
 
-3. **Remove the review commit.** Under `--no-commit`, run `git reset --soft "$HEAD_SHA"` once the last runner attempt exits, whatever its outcome, and before a stop ends the run. HEAD is then the PR head again, and the fixes stay staged for the invoker.
+3. **Remove the review commit.** Under `--no-commit`, run `git reset --soft "$HEAD_SHA"` once the last runner attempt exits, whatever its outcome. HEAD is then the PR head again, and the fixes stay staged for the invoker.
 
-4. **Verify and fix.** The parent, not Codex, applies the fixes. Read the runner's `findings_file`. For each finding, read the cited code and enough of its callers to confirm the breaking input, and run that input when it is cheap. Sort it as one of:
+4. **Verify and fix.** The parent, not the reviewer, applies the fixes. Read the runner's `findings_file`. For each finding, read the cited code and enough of its callers to confirm the breaking input, and run that input when it is cheap. Sort it as one of:
 
    - `confirmed`: the input breaks the code as the finding says.
    - `dismissed`: the input does not break it. Give the reason, such as the guard that catches it or the caller that never passes it.
@@ -258,9 +266,9 @@ Codex reviews the commits this run made, `$HEAD_SHA..HEAD`, for correctness, and
 
    Fix every confirmed finding without asking, the way Step 4 fixes a legit comment: a failing test first when the code can exercise the bug, then the fix, then `git add` for each changed file. A finding that shows one breaking input stands for every input that reaches the same code, so fix and test them together.
 
-5. **Commit the fixes.** When the fixes changed files, apply the `comment-cleanup` rules over them as substep 3 does, `git add` each one again, and run the tests that cover them. Fix failures the fixes introduced. Then commit them by substep 4's rules, which set the message and name each file, or leave them staged under `--no-commit`. Codex does not review these fixes again.
+5. **Commit the fixes.** When the fixes changed files, apply the `comment-cleanup` rules over them as substep 3 does, `git add` each one again, and run the tests that cover them. Fix failures the fixes introduced. Then commit them by substep 4's rules, which set the message and name each file, or leave them staged under `--no-commit`. The reviewer does not review these fixes again.
 
-Add the review to the summary: the count of findings for each verdict, what each fix changed, the reason for each dismissed or deferred finding, and the files whose fixes no reviewer read.
+Add the review to the summary: which reviewer ran, the count of findings for each verdict, what each fix changed, the reason for each dismissed or deferred finding, and the files whose fixes no reviewer read.
 
 ## Security Note
 

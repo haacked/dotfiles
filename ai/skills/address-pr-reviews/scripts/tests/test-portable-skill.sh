@@ -189,7 +189,18 @@ done
 echo '{"status":"completed","summary":"Correct.","findings":[]}' >"$result"
 echo '{"type":"turn.completed"}'
 MOCK
-chmod +x "$review_bin/gh" "$review_bin/codex"
+cat >"$review_bin/claude" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1 $2" == 'auth status' ]]; then
+  echo '{"loggedIn":true}'
+  exit 0
+fi
+[[ "$1" == -p ]] || exit 1
+cat >/dev/null
+echo '{"type":"result","subtype":"success","is_error":false,"structured_output":{"status":"completed","summary":"Correct.","findings":[]}}'
+MOCK
+chmod +x "$review_bin/gh" "$review_bin/codex" "$review_bin/claude"
 review_git() {
   env -i PATH="$PATH" HOME="$sandbox/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
     "$real_git" -C "$review_repo" -c user.name=Fixture -c user.email=fixture@example.com \
@@ -208,6 +219,13 @@ review_git checkout -q --detach
 assert_run 'review a detached fix commit through the bundled Codex runner' 0 \
   '{phase, findings_count, branch}' '{"phase":"reviewed","findings_count":0,"branch":""}' \
   bash -c 'cd "$4" && PATH="$1:/usr/bin:/bin" "$2" "$3/codex-review.py" run --namespace address-pr-reviews \
+    --allow-detached --pr-url https://github.com/PostHog/posthog/pull/98865 --base "$5"' \
+  bash "$review_bin" "$python" "$scripts" "$review_repo" "$review_base"
+
+# shellcheck disable=SC2016
+assert_run 'review the same commit with Claude when Codex runs the skill' 0 \
+  '{phase, reviewer, model}' '{"phase":"reviewed","reviewer":"claude","model":"fable"}' \
+  bash -c 'cd "$4" && PATH="$1:/usr/bin:/bin" "$2" "$3/codex-review.py" run --reviewer claude --namespace address-pr-reviews \
     --allow-detached --pr-url https://github.com/PostHog/posthog/pull/98865 --base "$5"' \
   bash "$review_bin" "$python" "$scripts" "$review_repo" "$review_base"
 

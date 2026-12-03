@@ -26,6 +26,7 @@ from claude_usage_limit import usage_limit_message  # noqa: E402
 from review_runner import (  # noqa: E402
     PARENT_SESSION_VARIABLES,
     attempt_file_valid,
+    claude_result,
     codex_result,
     current_branch,
     git,
@@ -468,16 +469,6 @@ def check_review_support(harness, environment, review_root):
     if result.returncode or Path(result.stdout.strip()) != review_root:
         raise ValueError(message)
     return skill_dir
-
-
-def claude_result(attempt):
-    try:
-        output = json.loads((attempt / "stdout.jsonl").read_text())
-    except (OSError, ValueError):
-        return None
-    if isinstance(output, dict) and output.get("type") == "result":
-        return output
-    return None
 
 
 def check_usage_limit(attempt, claude_config_dir):
