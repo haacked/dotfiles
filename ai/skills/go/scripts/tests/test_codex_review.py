@@ -436,6 +436,19 @@ class CodexReviewTests(unittest.TestCase):
         self.assertIn("-original\n+changed", prompt)
         self.assertNotIn("{{", prompt)
 
+    def test_claude_prompt_leaves_out_a_diff_too_large_to_fit(self):
+        (self.repo / "big.txt").write_text("x\n" * 200_000)
+        self.git("add", "big.txt")
+        self.git("commit", "-qm", "Add a large file")
+
+        self.assert_success(self.run_review("--reviewer", "claude"))
+
+        prompt = self.reviews()[0]["prompt"]
+        self.assertIn("-original\n+changed", prompt)
+        self.assertIn("leaves out these files", prompt)
+        self.assertIn("a/big.txt b/big.txt", prompt)
+        self.assertLess(len(prompt), 320_000)
+
     def test_claude_failures_fail_the_review(self):
         for name, mode, message in (
             ("signed out", "signed_out", "claude is not signed in"),
