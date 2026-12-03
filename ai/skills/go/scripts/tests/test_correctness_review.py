@@ -11,7 +11,7 @@ import time
 import unittest
 
 
-RUNNER = Path(__file__).resolve().parents[1] / "codex-review.py"
+RUNNER = Path(__file__).resolve().parents[1] / "correctness-review.py"
 PR_URL = "https://github.com/org/repo/pull/123"
 FINDING = {
     "file": "app.txt",
@@ -107,7 +107,7 @@ result_path.write_text("{invalid JSON" if mode == "malformed" else json.dumps(re
 """
 
 
-class CodexReviewTests(unittest.TestCase):
+class CorrectnessReviewTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="go-review-tests-")
         self.addCleanup(self.temp.cleanup)
@@ -122,7 +122,7 @@ class CodexReviewTests(unittest.TestCase):
         self.shims.mkdir()
         self.calls_file = self.root / "calls.jsonl"
         self.prompts_file = self.root / "prompts.jsonl"
-        self.state_path = self.repo / ".notes/go-codex-review-state.json"
+        self.state_path = self.repo / ".notes/go-correctness-review-state.json"
         self.env = {
             key: value
             for key, value in os.environ.items()
@@ -296,7 +296,7 @@ class CodexReviewTests(unittest.TestCase):
     def test_findings_are_saved_with_the_reviewed_range(self):
         state = self.assert_success(self.run_review())
 
-        attempt = self.repo / ".notes/go-codex-reviews" / state["run_id"]
+        attempt = self.repo / ".notes/go-correctness-reviews" / state["run_id"]
         self.assertEqual(state["findings_file"], str(attempt / "findings.json"))
         self.assertEqual(state["findings_count"], 1)
         self.assertEqual(state["base_sha"], self.base)
@@ -637,7 +637,7 @@ class CodexReviewTests(unittest.TestCase):
         notes = self.repo / ".notes"
         self.assertEqual(
             json.loads(
-                (notes / "address-pr-reviews-codex-review-state.json").read_text()
+                (notes / "address-pr-reviews-correctness-review-state.json").read_text()
             )["run_id"],
             other["run_id"],
         )
@@ -645,7 +645,7 @@ class CodexReviewTests(unittest.TestCase):
             other["findings_file"],
             str(
                 notes
-                / "address-pr-reviews-codex-reviews"
+                / "address-pr-reviews-correctness-reviews"
                 / other["run_id"]
                 / "findings.json"
             ),
@@ -725,12 +725,104 @@ class CodexReviewTests(unittest.TestCase):
         self.assertFalse(self.descendant_alive())
 
     def test_lock_prevents_overlapping_reviews(self):
-        lock_path = self.repo / ".notes/go-codex-review.lock"
+        lock_path = self.repo / ".notes/go-correctness-review.lock"
         lock_path.parent.mkdir()
         with lock_path.open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
             self.assert_refused(self.run_review(), "already running")
+
+    def make_legacy(self, state):
+        """Moves a finished review to the names the runner used before the rename."""
+        notes = self.repo / ".notes"
+        current, legacy = "go-correctness-review", "go-codex-review"
+        (notes / f"{current}s").rename(notes / f"{legacy}s")
+        (notes / f"{current}.lock").rename(notes / f"{legacy}.lock")
+        attempt = notes / f"{legacy}s" / state["run_id"]
+
+        def moved(value):
+            for key in ("findings_file", "error_log"):
+                value[key] = value[key].replace(f"/{current}s/", f"/{legacy}s/")
+            return value
+
+        (notes / f"{legacy}-state.json").write_text(json.dumps(moved(self.state())))
+        self.state_path.unlink()
+        (attempt / "state.json").write_text(
+            json.dumps(moved(json.loads((attempt / "state.json").read_text())))
+        )
+        return notes / f"{legacy}-state.json"
+
+    def test_a_review_under_the_legacy_names_stays_fresh_and_is_reused(self):
+        reviewed = self.assert_success(self.run_review())
+        self.make_legacy(reviewed)
+
+        state = self.output(self.invoke("status"))
+        again = self.assert_success(self.run_review())
+
+        self.assertEqual(state["phase"], "reviewed")
+        self.assertFalse(state["stale"])
+        self.assertTrue(state["artifact_valid"])
+        self.assertIn("/go-codex-reviews/", state["findings_file"])
+        self.assertEqual(again["run_id"], reviewed["run_id"])
+        self.assertEqual(len(self.reviews()), 1)
+        self.assertFalse(self.state_path.exists())
+
+    def test_a_new_review_after_a_legacy_one_writes_the_new_names(self):
+        reviewed = self.assert_success(self.run_review())
+        legacy_state = self.make_legacy(reviewed)
+        self.commit("fixed\n", "Fix the value")
+
+        state = self.assert_success(self.run_review())
+
+        self.assertNotEqual(state["run_id"], reviewed["run_id"])
+        self.assertIn("/go-correctness-reviews/", state["findings_file"])
+        self.assertEqual(self.state()["run_id"], state["run_id"])
+        self.assertEqual(
+            json.loads(legacy_state.read_text())["run_id"], reviewed["run_id"]
+        )
+        status = self.output(self.invoke("status"))
+        self.assertEqual(status["run_id"], state["run_id"])
+        self.assertFalse(status["stale"])
+
+    def test_a_running_legacy_review_blocks_a_new_one(self):
+        notes = self.repo / ".notes"
+        notes.mkdir()
+        legacy_state = notes / "go-codex-review-state.json"
+        legacy_state.write_text(json.dumps({"phase": "running", "child_pid": 999999}))
+        legacy_lock = notes / "go-codex-review.lock"
+        with legacy_lock.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            self.assertEqual(self.output(self.invoke("status"))["phase"], "running")
+            self.assert_refused(self.run_review(), "already running")
+
+        legacy_state.write_text(
+            json.dumps({"phase": "running", "child_pid": os.getpid()})
+        )
+        self.assert_refused(self.run_review(), "still running")
+
+    def test_status_finds_an_attempt_by_run_id_under_either_name(self):
+        legacy = self.assert_success(self.run_review())
+        self.make_legacy(legacy)
+        self.commit("fixed\n", "Fix the value")
+        current = self.assert_success(self.run_review())
+
+        for state in (legacy, current):
+            with self.subTest(state["run_id"]):
+                found = self.output(self.invoke("status", "--run", state["run_id"]))
+
+                self.assertEqual(found["run_id"], state["run_id"])
+                self.assertEqual(found["input_sha"], state["input_sha"])
+        for run_id, message in (
+            ("00000000-0000-4000-8000-000000000000", "No review attempt"),
+            ("../escape", "not a review run id"),
+            ("", "not a review run id"),
+        ):
+            with self.subTest(run_id):
+                result = self.invoke("status", "--run", run_id)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
 
     def test_notes_symlink_is_refused(self):
         target = self.root / "elsewhere"

@@ -236,9 +236,9 @@ Skip it only if you stopped early without working the comments, which is exactly
 
 ### Correctness review
 
-A second model reviews the commits this run made, `$START_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer is the model that is not running this skill: set `HARNESS` to `codex` when Codex runs this skill and to `claude` in every other harness, and set `REVIEWER` to the other one. When the reviewer's CLI is missing or signed out, the runner reviews on `HARNESS`'s own CLI instead and returns a `warning`. `SESSION_MODEL` is the model this session runs on, such as `claude-sonnet-5-5`, and the runner picks a different model from it. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
+A second model reviews the commits this run made, `$START_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer is the model that is not running this skill: set `HARNESS` to `codex` when Codex runs this skill and to `claude` in every other harness, and set `REVIEWER` to the other one. When the reviewer's CLI is missing or signed out, the runner reviews on `HARNESS`'s own CLI instead and returns a `warning`. `SESSION_MODEL` is the model this session runs on, such as `claude-sonnet-5-5`, and the runner picks a different model from it. [scripts/correctness-review-prompt.md](scripts/correctness-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
 
-`scripts/codex-review.py` is a copy of the `go` skill's correctness review runner. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. A Claude reviewer cannot run commands or tests, so substep 4 below runs a finding's breaking input before trusting it.
+`scripts/correctness-review.py` is a copy of the `go` skill's correctness review runner. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. A Claude reviewer cannot run commands or tests, so substep 4 below runs a finding's breaking input before trusting it.
 
 **Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. Under `--no-commit`, run substep 3 below first when substep 1 made the review commit. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Under `--no-commit`, add that the command reviews the fixes only once they are committed. Skip the review in exactly these cases:
 
@@ -252,7 +252,7 @@ A second model reviews the commits this run made, `$START_SHA..HEAD`, for correc
 2. **Run the review.** From the checkout, resolving the script against this skill's directory:
 
    ```bash
-   python3 scripts/codex-review.py run --reviewer "$REVIEWER" --fallback-reviewer "$HARNESS" \
+   python3 scripts/correctness-review.py run --reviewer "$REVIEWER" --fallback-reviewer "$HARNESS" \
      --session-model "$SESSION_MODEL" --effort high --namespace address-pr-reviews --allow-detached \
      --pr-url "https://github.com/$REPO/pull/$PR_NUMBER" --base "$START_SHA"
    ```

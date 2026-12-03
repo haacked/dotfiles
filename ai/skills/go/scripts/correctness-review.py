@@ -37,7 +37,7 @@ from review_runner import (  # noqa: E402
 )
 
 
-PROMPT_FILE = Path(__file__).resolve().parent / "codex-review-prompt.md"
+PROMPT_FILE = Path(__file__).resolve().parent / "correctness-review-prompt.md"
 # Each reviewer's models, strongest first. The review uses the first one that the asking session
 # does not run on. It ignores the model that the CLI's config names.
 # Claude's next such model answers when the chosen one is busy or unavailable.
@@ -87,17 +87,48 @@ SCHEMA = {
 }
 
 
+# The runner wrote its files under this name before it ran reviewers other than Codex.
+LEGACY_PREFIX = "codex-review"
+
+
 class Paths:
     """The files one caller's reviews keep under .notes, named after that caller.
 
     Each caller has its own state, lock, and attempts, so one caller's review never replaces another's.
     """
 
-    def __init__(self, notes, namespace):
+    def __init__(self, notes, namespace, prefix="correctness-review"):
         self.notes = notes
-        self.state = notes / f"{namespace}-codex-review-state.json"
-        self.lock = notes / f"{namespace}-codex-review.lock"
-        self.attempts = f"{namespace}-codex-reviews"
+        self.state = notes / f"{namespace}-{prefix}-state.json"
+        self.lock = notes / f"{namespace}-{prefix}.lock"
+        self.attempts = f"{namespace}-{prefix}s"
+
+
+def review_paths(notes, namespace):
+    """The paths a new review writes, and the paths the last review wrote.
+
+    The last review used the legacy names when only a legacy state file exists.
+    Its state records absolute paths under those names, so its files stay where they are.
+    """
+    current = Paths(notes, namespace)
+    legacy = Paths(notes, namespace, LEGACY_PREFIX)
+    if not current.state.exists() and legacy.state.exists():
+        return current, legacy
+    return current, current
+
+
+def attempt_state(paths, run_id):
+    """The state of one review attempt, looked up by its run id under either name."""
+    try:
+        if str(uuid.UUID(run_id)) != run_id:
+            raise ValueError
+    except ValueError:
+        raise ValueError(f"--run {run_id} is not a review run id")
+    for candidate in paths:
+        path = candidate.notes / candidate.attempts / run_id / "state.json"
+        if path.is_file():
+            return read_state(path)
+    raise ValueError(f"No review attempt has run id {run_id}")
 
 
 def findings_valid(state, paths):
@@ -417,14 +448,16 @@ def resolve_base(root, base, head):
     return sha
 
 
-def run(args, root, paths):
+def run(args, root, paths, recorded):
     paths.notes.mkdir(exist_ok=True)
     with open_lock(paths.notes, paths.lock.name) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("A review is already running in this worktree")
-        previous = read_state(paths.state)
+        if recorded is not paths and locked(recorded.lock):
+            raise ValueError("A review is already running in this worktree")
+        previous = read_state(recorded.state)
         if previous["phase"] == "running" and process_exists(previous.get("child_pid")):
             raise ValueError("The previous review process is still running")
         before = snapshot(root)
@@ -440,7 +473,7 @@ def run(args, root, paths):
             and previous.get("session_model") == args.session_model
             and previous.get("effort", "max") == args.effort
             and previous.get("base_sha") == base_sha
-            and not mark_stale(previous, root, before, paths)["stale"]
+            and not mark_stale(previous, root, before, recorded)["stale"]
         ):
             return previous
         if before["dirty"]:
@@ -596,7 +629,11 @@ def main():
         action="store_true",
         help="review a detached HEAD, as an agent harness checks out a pull request",
     )
-    commands.add_parser("status", parents=[common])
+    reporter = commands.add_parser("status", parents=[common])
+    reporter.add_argument(
+        "--run",
+        help="report the state of the review attempt with this run id instead of the latest review",
+    )
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.namespace):
         parser.error("--namespace must be lowercase letters, digits, and hyphens")
@@ -615,12 +652,16 @@ def main():
         notes = root / ".notes"
         if notes.is_symlink():
             raise ValueError("The review notes directory must not be a symlink")
-        paths = Paths(notes, args.namespace)
-        if args.action == "status":
-            result = status(root, paths)
+        paths, recorded = review_paths(notes, args.namespace)
+        if args.action == "status" and args.run is not None:
+            result = attempt_state(
+                (paths, Paths(notes, args.namespace, LEGACY_PREFIX)), args.run
+            )
+        elif args.action == "status":
+            result = status(root, recorded)
         else:
             signal.signal(signal.SIGTERM, interrupt)
-            result = run(args, root, paths)
+            result = run(args, root, paths, recorded)
         print(json.dumps(result))
         return 1 if args.action == "run" and result["phase"] != "reviewed" else 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:

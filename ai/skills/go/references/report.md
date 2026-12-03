@@ -58,7 +58,7 @@ A `failed` result also appears among the `merge-blocker` flagged calls that lead
 Then report the rest:
 
 - Commits added during the run: `git log <loop base>..HEAD --oneline` when the branch has a stage 1 commit, otherwise `git log <simplify-commit sha>^..HEAD --oneline` using the state file's first recorded sha (everything is pushed by now, so `@{u}..HEAD` comes back empty)
-- The commits that landed after the last review read the branch, listed separately with their files: `git log --name-only --format='%h %s' <input_sha>..HEAD`, where `<input_sha>` is the value `codex-review.py status` reports, or `run-review.py status` when no correctness review ran, or the `simplify-commit` sha when neither reports one. No reviewer read those changes, so the user may want to look at them. This list holds Correctness fix review's fixes, or Correctness review's fixes when the fix review was skipped.
+- The commits that landed after the last review read the branch, listed separately with their files: `git log --name-only --format='%h %s' <input_sha>..HEAD`, where `<input_sha>` is the value `correctness-review.py status` reports, or `run-review.py status` when no correctness review ran, or the `simplify-commit` sha when neither reports one. No reviewer read those changes, so the user may want to look at them. This list holds Correctness fix review's fixes, or Correctness review's fixes when the fix review was skipped.
 - The PR URL (`gh pr view --json url -q .url`)
 - Gap entries logged this run (misses and false positives, with the `reviewhog-gaps.md` path), or that ReviewHog was skipped/timed out
 - Any drafted replies to human reviewers awaiting approval; these are never posted automatically

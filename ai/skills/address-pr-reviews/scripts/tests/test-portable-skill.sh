@@ -218,14 +218,14 @@ review_git checkout -q --detach
 # shellcheck disable=SC2016
 assert_run 'review a detached fix commit through the bundled Codex runner' 0 \
   '{phase, findings_count, branch}' '{"phase":"reviewed","findings_count":0,"branch":""}' \
-  bash -c 'cd "$4" && PATH="$1:/usr/bin:/bin" "$2" "$3/codex-review.py" run --namespace address-pr-reviews \
+  bash -c 'cd "$4" && PATH="$1:/usr/bin:/bin" "$2" "$3/correctness-review.py" run --namespace address-pr-reviews \
     --allow-detached --pr-url https://github.com/PostHog/posthog/pull/98865 --base "$5"' \
   bash "$review_bin" "$python" "$scripts" "$review_repo" "$review_base"
 
 # shellcheck disable=SC2016
 assert_run 'review the same commit with Claude when Codex runs the skill' 0 \
   '{phase, reviewer, model}' '{"phase":"reviewed","reviewer":"claude","model":"fable"}' \
-  bash -c 'cd "$4" && PATH="$1:/usr/bin:/bin" "$2" "$3/codex-review.py" run --reviewer claude --namespace address-pr-reviews \
+  bash -c 'cd "$4" && PATH="$1:/usr/bin:/bin" "$2" "$3/correctness-review.py" run --reviewer claude --namespace address-pr-reviews \
     --allow-detached --pr-url https://github.com/PostHog/posthog/pull/98865 --base "$5"' \
   bash "$review_bin" "$python" "$scripts" "$review_repo" "$review_base"
 
