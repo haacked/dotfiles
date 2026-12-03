@@ -40,12 +40,23 @@ If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync
 
 The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets the commit count above which it picks squash.
 
-- `STRATEGY` and `REASON`: the automatic choice. It is `merge` when a human other than the PR author reviewed the PR (`REVIEWERS`) or the branch has commits from other humans (`OTHER_AUTHORS`), `squash` when the branch has more than `SQUASH_THRESHOLD` commits, and `rebase` otherwise. Bots never count as reviewers or authors. A branch with no open PR has no reviewers.
+- `STRATEGY` and `REASON`: the automatic choice. It is `merge` when someone other than the PR author reviewed the PR (`REVIEWERS`) or the branch has commits from other people (`OTHER_AUTHORS`), `squash` when the branch has more than `SQUASH_THRESHOLD` commits, and `rebase` otherwise. Bots never count as reviewers or authors. A branch with no open PR has no reviewers.
+- `ORG` and `UNKNOWN`: `~/.dotfiles/bin/lib/github-accounts.sh` decides whether each reviewer and author in `ORG` is a bot. It counts a member of one of the org's teams as human, and it reads every other account from `~/.dotfiles/ai/config/github-accounts.tsv`. `UNKNOWN` lists the accounts it could not classify, and the script counts them as humans.
 - `BEHIND`: base commits the branch lacks.
 - `REMOTE_SHA`: the remote branch's sha at the time of this read, empty when the branch was never pushed. The force push uses it as its lease.
 - `UNCLEAR`: facts the script could not settle, such as a failed GitHub lookup or an author who shares the user's name under another email.
 
-### 2. Choose and Announce
+### 2. Classify Unknown Accounts
+
+Skip this step when `strategy_arg` is set or `UNKNOWN` is empty. Otherwise ask the user whether each account in `UNKNOWN` is a bot or a human, and record each answer:
+
+```bash
+bash ~/.dotfiles/bin/lib/github-accounts.sh record "$ORG" <account> bot   # or human
+```
+
+Then run Step 1 again. If `ORG` is empty, or the user leaves an account unclassified, it stays a human. Tell the user when a recorded answer adds an uncommitted change to `~/.dotfiles`.
+
+### 3. Choose and Announce
 
 The strategy is `strategy_arg` when given, otherwise `STRATEGY`. Before acting, tell the user which strategy runs and why: quote `REASON`, or say the argument chose it. When the argument differs from `STRATEGY`, also state `REASON` so the user sees what the facts say.
 
@@ -59,7 +70,7 @@ Ask the user before running squash or rebase when any of these hold, and stop un
 
 For merge, report a non-empty `UNCLEAR` and continue, because a merge rewrites no history.
 
-### 3. Update the Branch
+### 4. Update the Branch
 
 **squash**: invoke the `squash` skill with `--parent $REF`. If it reports nothing to squash, continue. If it stops for any other reason, report that and **stop**. Then run the rebase below.
 
@@ -84,7 +95,7 @@ git merge-base --is-ancestor "$REF" HEAD
 
 If either check fails, or `resolve-conflicts` could not resolve a conflict, **stop** without pushing. Report which files still conflict and that `/resolve-conflicts --abort` returns the branch to where it started.
 
-### 4. Push
+### 5. Push
 
 Confirm `git branch --show-current` still prints `$BRANCH`. Never pass `--force` or `-f`, and never push to `$BASE` or `$DEFAULT`.
 
@@ -97,7 +108,7 @@ The lease names `REMOTE_SHA` instead of relying on `origin/$BRANCH`, because any
 
 If the push is rejected, report git's message and **stop**. Do not retry with a stronger force.
 
-### 5. Report
+### 6. Report
 
 ```bash
 git log --oneline "$REF"..HEAD

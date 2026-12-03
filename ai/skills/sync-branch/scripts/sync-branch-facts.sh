@@ -11,8 +11,11 @@
 #   BRANCH          current branch
 #   PR              open PR number for the branch, empty when there is none
 #   PR_AUTHOR       login of the PR author
-#   REVIEWERS       comma-separated human reviewers other than the PR author
-#   OTHER_AUTHORS   comma-separated human commit author emails other than user.email
+#   ORG             owner of the GitHub repo, empty when gh could not find it
+#   REVIEWERS       comma-separated reviewers other than the PR author who are not bots
+#   OTHER_AUTHORS   comma-separated commit author emails other than user.email that are not bots
+#   UNKNOWN         comma-separated REVIEWERS and OTHER_AUTHORS that github-accounts.sh
+#                   could not classify. They count as humans until someone records them.
 #   COMMITS         non-merge commits on the branch over the base
 #   BEHIND          base commits the branch does not have
 #   REMOTE_SHA      sha of origin/<branch> on the remote, empty when it has none
@@ -27,6 +30,9 @@
 set -euo pipefail
 
 SQUASH_THRESHOLD=3
+
+# shellcheck source=bin/lib/github-accounts.sh
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../../bin/lib/github-accounts.sh"
 
 ref="${1:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
 base="${2:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
@@ -57,6 +63,18 @@ join_lines() {
     sort -u | paste -sd, - | sed 's/,/, /g'
 }
 
+unknown=""
+# Fails when <account> is a bot. Adds an account that nobody has classified to unknown.
+not_a_bot() {
+    local kind
+    kind=$(github_account_kind "$org" "$1")
+    [[ "$kind" == unknown ]] && unknown+="$1"$'\n'
+    [[ "$kind" != bot ]]
+}
+
+org=$(GH_PROMPT_DISABLED=1 gh repo view --json owner --jq .owner.login 2>/dev/null) || org=""
+[[ -n "$org" ]] || note "could not find the repo's owner on GitHub, so no reviewer or author can be classified"
+
 pr="" pr_author="" reviewers=""
 if pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$branch" --state open --json number,author 2>/dev/null); then
     pr=$(jq -r '.[0].number // empty' <<<"$pr_json")
@@ -67,12 +85,16 @@ fi
 if [[ -n "$pr" ]]; then
     # This reads reviews over REST because only REST reports a reviewer's type.
     # GraphQL returns some bot logins, such as stamphog, without a [bot] suffix.
-    if reviews_json=$(GH_PROMPT_DISABLED=1 gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews" 2>/dev/null); then
-        reviewers=$(jq -r --arg author "$pr_author" '.[]
+    if reviews_json=$(GH_PROMPT_DISABLED=1 gh api --paginate "repos/{owner}/{repo}/pulls/$pr/reviews" 2>/dev/null) &&
+        review_logins=$(jq -r --arg author "$pr_author" '.[]
             | select(.state != "PENDING")
             | .user
-            | select(.type != "Bot" and (.login | endswith("[bot]") | not) and .login != $author)
-            | .login' <<<"$reviews_json" | join_lines)
+            | select(.type != "Bot" and .login != $author)
+            | .login' <<<"$reviews_json" | sort -u); then
+        while read -r login; do
+            [[ -n "$login" ]] && not_a_bot "$login" && reviewers+="$login"$'\n'
+        done <<<"$review_logins"
+        reviewers=$(printf '%s' "$reviewers" | join_lines)
     else
         note "could not read the reviews of PR #$pr"
     fi
@@ -82,13 +104,15 @@ my_email=$(git config user.email || true)
 my_name=$(git config user.name || true)
 other_authors=""
 while IFS=$'\t' read -r email name; do
-    [[ -z "$email" || "$email" == *"[bot]"* || "$email" == "$my_email" ]] && continue
+    [[ -z "$email" || "$email" == "$my_email" ]] && continue
+    not_a_bot "$email" || continue
     other_authors+="$email"$'\n'
     if [[ -n "$my_name" && "$name" == "$my_name" ]]; then
         note "$email shares your name ($my_name); it may be you under another email"
     fi
-done < <(git log --no-merges --format='%ae%x09%an' "$ref..HEAD")
+done < <(git log --no-merges --format='%ae%x09%an' "$ref..HEAD" | sort -u)
 other_authors=$(printf '%s' "$other_authors" | join_lines)
+unknown=$(printf '%s' "$unknown" | join_lines)
 
 commits=$(git rev-list --count --no-merges "$ref..HEAD")
 behind=$(git rev-list --count "HEAD..$ref")
@@ -128,10 +152,12 @@ else
 fi
 
 printf 'BRANCH=%q\n' "$branch"
+printf 'ORG=%q\n' "$org"
 printf 'PR=%q\n' "$pr"
 printf 'PR_AUTHOR=%q\n' "$pr_author"
 printf 'REVIEWERS=%q\n' "$reviewers"
 printf 'OTHER_AUTHORS=%q\n' "$other_authors"
+printf 'UNKNOWN=%q\n' "$unknown"
 printf 'COMMITS=%q\n' "$commits"
 printf 'BEHIND=%q\n' "$behind"
 printf 'REMOTE_SHA=%q\n' "$remote_sha"

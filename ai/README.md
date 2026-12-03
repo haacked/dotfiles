@@ -35,6 +35,7 @@ Run `/login` with the automation account and confirm it with `/status`. The jobs
 - `codex/skills/` is linked into `~/.agents/skills/` only. It holds skills that exist because Claude bundles its own workflow under that name, so shipping ours to Claude would override the bundled one. Both roots land in the same destination directory, so a name may appear in only one of them.
 - `agents/` contains the canonical Markdown agent definitions. Claude consumes them directly and `bin/render-codex-agents.py` converts them to Codex TOML.
 - `mcp-servers.sh` defines the MCP inventory once while each installer uses its platform's registration command.
+- `config/github-accounts.tsv` records, per GitHub org, which accounts are bots and which are humans when `bin/lib/github-accounts.sh` can't tell on its own. That helper treats a `[bot]` login as a bot and a member of one of the org's teams as a human. `/sync-branch` asks about any other account and adds the answer here.
 
 ## Portable skills
 

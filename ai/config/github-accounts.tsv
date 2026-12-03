@@ -1,0 +1,5 @@
+# GitHub accounts that bin/lib/github-accounts.sh cannot classify on its own.
+# Each line is org<TAB>login-or-email<TAB>bot|human.
+# Logins that end in [bot], and humans on one of the org's teams, need no line.
+posthog	parameterai	bot
+posthog	posthog-bot	bot
