@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""Compute where a /go run resumes, from .notes/go-state.md, git, both review runners, and GitHub.
+
+The script is read-only. It reads --merge-pr and --skip-ci from the header's
+merge-pr and skip-ci fields, which Determine position writes before it runs. It prints one JSON object and exits 0 when it computed a
+position, 1 when an input could not be read, and 2 on a usage error:
+
+  next      the heading of the step to resume at, "Final status", "stop" when the
+            PR is closed or merged, or null when the state file is missing or
+            names another branch
+  substep   where to enter a step that stopped partway, or null for its start
+  reason    why
+  actions   writes to make before entering the step
+  handback  judgments the script leaves to the caller
+  steps     one row per step for the position report: done, stale, missing, or
+            next, with the recorded value and why
+
+The rules apply in this order. The first one that matches decides.
+
+ 1. Completion: ci-started, ci (unless --skip-ci), test-plan (any outcome but
+    not-run), stamphog (skipped, or at HEAD without ci-pending), and report are at
+    HEAD, merge passes the Merge row under merge-pr, and the tree is clean.
+ 2. run-review.py reports a running review: wait for it.
+ 3. active-stage is final-simplify and HEAD is the reviews-addressed commit or one
+    "Simplify review fixes" commit on top of it: a dirty tree resumes at the commit,
+    a clean tree on the simplify commit at the bookkeeping, and a clean tree at
+    reviews-addressed at the start.
+ 4. active-stage is correctness-review or correctness-fix-review: a running review
+    waits; in the fix review, a runner that holds the run correctness-run names
+    starts the step over; a reviewed result that is not stale resumes at verify and
+    fix; a clean tree whose HEAD is the step's commit with the runner's input_sha
+    as its parent resumes at the bookkeeping; a failed or interrupted run needs
+    inspection; anything else starts the step over.
+ 5. active-stage is wait-for-ci, next-action is watch-ci, the tree is clean, and
+    ci-started is a strict ancestor of HEAD: run Wait for CI's Repairs move HEAD
+    bookkeeping, then this script again.
+ 6. review-code is not at HEAD, and either active-stage is review-code with a
+    review next-action or the runner holds a reviewed result that is not stale:
+    matching validation evidence resumes at the commit, a reviewed result that is
+    not stale at validation, and a stale, failed, or interrupted result needs
+    inspection.
+ 7. Otherwise the position table: the first step in pipeline order that is missing
+    or stale.
+
+   Step (state key)                       Done when
+   Plan (plan)                            plan recorded and not pending, or implement recorded
+   Implement (implement)                  entry present
+   Quality passes (simplify-commit)       entry present and the tree is clean, or the dirty
+                                          tree is a reviewed review run's saved fixes
+   Open the PR (pr)                       the recorded PR, or an open PR on the branch, is open;
+                                          a closed or merged PR stops the run
+   Request ReviewHog (reviewhog-requested) skipped, at HEAD, or a ReviewHog round in flight
+   Review (review-code)                   at HEAD
+   Address reviews (reviews-addressed)    at HEAD
+   Final simplify (final-simplify)        at HEAD
+   Correctness review (correctness-review) at HEAD
+   Correctness fix review (correctness-fix-review) at HEAD
+   CI (ci-started)                        at HEAD
+   Test plan (test-plan)                  at HEAD with any outcome but not-run
+   Request stamphog (stamphog)            skipped, or at HEAD with any suffix
+   Report (report)                        at HEAD
+   Wait for CI (ci)                       --skip-ci, or at HEAD while stamphog does not end in ci-pending
+   Merge (merge)                          no --merge-pr; merged at HEAD; or enqueued at HEAD and
+                                          the PR merged, sits in GitHub's merge queue, or
+                                          ci-queue-status.sh reports landed, testing, or blocked
+                                          with blocked_reason waiting
+
+--after <step> skips the rules above and returns the first step after <step> that
+the table finds missing or stale, or "Final status" when none is.
+
+A recorded sha counts as at HEAD only when it resolves to HEAD's commit, so a sha
+that a rebase removed is stale. GitHub is read only when a rule needs it, and a
+failed read exits 1 rather than count as "no PR" or "no round in flight".
+"""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+# python3 -I leaves the script's own directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from review_runner import PATHSPEC, current_branch, git  # noqa: E402
+
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+SKILLS_DIR = SCRIPTS_DIR.parents[1]
+CHECK_PENDING_REVIEWS = SKILLS_DIR / "wait-for-pr-reviews" / "scripts" / "check-pending-reviews.sh"
+CI_QUEUE_STATUS = SKILLS_DIR / "ci-monitor" / "scripts" / "ci-queue-status.sh"
+
+STEPS = [
+    ("Plan", "plan"),
+    ("Implement", "implement"),
+    ("Quality passes", "simplify-commit"),
+    ("Open the PR", "pr"),
+    ("Request ReviewHog", "reviewhog-requested"),
+    ("Review", "review-code"),
+    ("Address reviews", "reviews-addressed"),
+    ("Final simplify", "final-simplify"),
+    ("Correctness review", "correctness-review"),
+    ("Correctness fix review", "correctness-fix-review"),
+    ("CI", "ci-started"),
+    ("Test plan", "test-plan"),
+    ("Request stamphog", "stamphog"),
+    ("Report", "report"),
+    ("Wait for CI", "ci"),
+    ("Merge", "merge"),
+]
+SLUGS = [re.sub(r"[^a-z0-9]+", "-", heading.lower()) for heading, _ in STEPS]
+HEADINGS = {key: heading for heading, key in STEPS}
+INDEX = {key: index for index, (_, key) in enumerate(STEPS)}
+AFTER_REPORT = {"Wait for CI", "Merge", "Final status"}
+REVIEW_NEXT_ACTIONS = {"run-review", "validate-review-fixes", "commit-review-fixes"}
+CORRECTNESS_COMMITS = {
+    "correctness-review": "Address correctness review findings",
+    "correctness-fix-review": "Address findings in correctness fixes",
+}
+SIMPLIFY_COMMIT = "Simplify review fixes"
+QUEUED_STATES = {"landed", "testing"}
+
+
+class InputError(Exception):
+    pass
+
+
+def parse_state(text):
+    """Reads the header fields and step entries above the first "## " section.
+
+    An older state file records ci without ci-started. Its ci sha stands in for
+    ci-started, and migrated tells the caller to record it.
+    """
+    header, entries = {}, {}
+    for line in text.splitlines():
+        if line.startswith("## "):
+            break
+        if line.startswith("# ") or not line.strip():
+            continue
+        target = header
+        if line.startswith("- "):
+            target, line = entries, line[2:]
+        key, separator, value = line.partition(":")
+        if separator:
+            target[key.strip()] = value.strip()
+    migrated = "ci" in entries and "ci-started" not in entries
+    if migrated:
+        entries["ci-started"] = entries["ci"]
+    return {"header": header, "entries": entries, "migrated": migrated}
+
+
+def sha_token(value):
+    return (value or "").split(" ", 1)[0]
+
+
+def suffix(value):
+    parts = (value or "").split(" ", 1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+class Position:
+    def __init__(self, facts, github):
+        self.facts = facts
+        self.github = github
+        state = facts["state"]
+        self.header = dict(state["header"]) if state else {}
+        self.merge_pr = self.header.get("merge-pr") == "true"
+        # Parse arguments ignores --skip-ci without --merge-pr.
+        self.skip_ci = self.merge_pr and self.header.get("skip-ci") == "true"
+        self.entries = dict(state["entries"]) if state else {}
+        self.actions = []
+        self.handback = []
+        self.decided_rows = {}
+        self.tree_owner = None
+        if state and state.get("migrated"):
+            self.actions.append(f"record - ci-started: {self.entries['ci']}, because this older state file records ci without it")
+
+    def resolves_to_head(self, value):
+        token = sha_token(value)
+        return bool(token) and self.facts["resolved"].get(token) == self.facts["head"]
+
+    def at_head(self, key):
+        return key in self.entries and self.resolves_to_head(self.entries[key])
+
+    def head_short(self):
+        return self.facts["head"][:7]
+
+    def by_head(self, key):
+        """Returns (state, why) for a row that is done when its sha equals HEAD."""
+        if key not in self.entries:
+            return "missing", "not recorded"
+        if self.at_head(key):
+            return "done", ""
+        if self.facts["resolved"].get(sha_token(self.entries[key])) is None:
+            return "stale", f"{sha_token(self.entries[key])} no longer resolves to a commit"
+        return "stale", f"HEAD moved to {self.head_short()}"
+
+    def row(self, index, remote):
+        """Evaluates one table row. remote=False reports without reading GitHub."""
+        heading, key = STEPS[index]
+        value = self.entries.get(key)
+        if key == "plan":
+            plan = self.header.get("plan", "")
+            if (plan and plan != "pending") or "implement" in self.entries:
+                return "done", ""
+            return "missing", "no plan recorded"
+        if key == "implement":
+            return ("done", "") if value is not None else ("missing", "not recorded")
+        if key == "simplify-commit":
+            if value is None:
+                return "missing", "not recorded"
+            if self.facts["dirty"] and not self.review_fixes_in_tree() and self.tree_owner is None:
+                return "stale", "the tree is dirty"
+            return "done", ""
+        if key == "pr":
+            if not remote:
+                return ("done", "") if value else ("missing", "not recorded")
+            pr = self.github.pr(value)
+            if pr is None:
+                return "missing", "no open PR on the branch"
+            if pr["state"] != "OPEN":
+                return "stop", f"PR #{pr['number']} is {pr['state'].lower()}; this branch is finished"
+            if not value:
+                self.actions.append(f"record - pr: {pr['number']}")
+            return "done", ""
+        if key == "reviewhog-requested":
+            if value == "skipped" or self.at_head(key):
+                return "done", ""
+            state, why = self.by_head(key)
+            if remote and self.github.reviewhog_in_flight(self.entries.get("pr")):
+                return "done", "a ReviewHog round is in flight"
+            return state, why
+        if key == "test-plan":
+            state, why = self.by_head(key)
+            if state == "done" and suffix(value) == "not-run":
+                return "stale", "the test plan did not run"
+            return state, why
+        if key == "stamphog":
+            if value == "skipped":
+                return "done", ""
+            return self.by_head(key)
+        if key == "ci":
+            if self.skip_ci:
+                return "done", "--skip-ci"
+            state, why = self.by_head(key)
+            if state == "done" and suffix(self.entries.get("stamphog")) == "ci-pending":
+                return "stale", "stamphog ends in ci-pending"
+            return state, why
+        if key == "merge":
+            return self.merge_row(remote)
+        return self.by_head(key)
+
+    def merge_row(self, remote):
+        if not self.merge_pr:
+            return "done", "no --merge-pr"
+        state, why = self.by_head("merge")
+        if state != "done":
+            return state, why
+        outcome = suffix(self.entries["merge"])
+        if outcome == "merged":
+            return "done", ""
+        if outcome != "enqueued":
+            return "stale", f"the merge was {outcome or 'not recorded'}; an approval may have arrived since"
+        if not remote:
+            return "done", "enqueued"
+        if self.github.merged_or_queued(self.entries.get("pr")):
+            return "done", "merged or still queued"
+        return "stale", "the PR left the merge queue without merging"
+
+    def review_fixes_in_tree(self):
+        return fresh(self.facts["review"])
+
+    def table(self, start=0):
+        """Returns (index of the first row that is not done, its state, why), or None."""
+        for index in range(start, len(STEPS)):
+            state, why = self.row(index, remote=True)
+            self.decided_rows[index] = (state, why)
+            if state != "done":
+                return index, state, why
+        return None
+
+    def checklist(self, resume_index):
+        """Renders the position report: ✓ done with its value, → the resume point, · the rest."""
+        if self.facts["state"] is None:
+            return []
+        lines = []
+        for index, (heading, key) in enumerate(STEPS):
+            if index == resume_index:
+                lines.append(f"→ {heading}")
+                continue
+            state, why = self.decided_rows.get(index) or self.row(index, remote=False)
+            value = self.header.get("plan") if key == "plan" else self.entries.get(key)
+            if state == "done":
+                lines.append(f"✓ {heading}" + (f": {value}" if value else "") + (f" ({why})" if why else ""))
+            else:
+                lines.append(f"· {heading} ({state}: {why})")
+        return lines
+
+    def result(self, next_step, substep, reason):
+        resume_index = next((index for index, (heading, _) in enumerate(STEPS) if heading == next_step), None)
+        if substep:
+            # The uncommitted edits belong to the step that stopped partway. They do not make Quality passes stale.
+            self.tree_owner = next_step
+        if next_step in AFTER_REPORT and self.at_head("report"):
+            self.handback.append("report is recorded at HEAD: run Report again if open items were added since it ran")
+        return {
+            "next": next_step,
+            "substep": substep,
+            "reason": reason,
+            "actions": self.actions,
+            "handback": self.handback,
+            "steps": self.checklist(resume_index),
+        }
+
+    def complete(self):
+        """Checks the rows from CI on, plus a stamphog verdict that is not ci-pending even under --skip-ci."""
+        if self.facts["dirty"] or suffix(self.entries.get("stamphog")) == "ci-pending":
+            return False
+        return all(self.row(index, remote=True)[0] == "done" for index in range(INDEX["ci-started"], len(STEPS)))
+
+    def decide(self, after=None):
+        if self.facts["state"] is None:
+            self.handback.append("no state file records this branch: infer one as Resuming without a state file describes, then run this script again")
+            return self.result(None, None, "no state file for this branch")
+        if after is not None:
+            found = self.table(SLUGS.index(after) + 1)
+            return self.found(found)
+        if self.complete():
+            stamphog = self.entries.get("stamphog")
+            if suffix(stamphog) == "codeowners":
+                self.actions.append("run code-owners.py and read reviewDecision once, and report the code owners' review in place of the saved outcome when it differs")
+            elif stamphog != "skipped":
+                self.actions.append("read the newest stamphog[bot] review at HEAD once, and report it in place of the saved outcome when it differs")
+            return self.result("Final status", None, f"every step is recorded at HEAD {self.head_short()}")
+        decided = (
+            self.running_review()
+            or self.final_simplify()
+            or self.correctness()
+            or self.ci_repairs()
+            or self.review_substep()
+        )
+        if decided:
+            return decided
+        return self.found(self.table())
+
+    def found(self, found):
+        if found is None:
+            return self.result("Final status", None, "no later step is missing or stale")
+        index, state, why = found
+        if state == "stop":
+            return self.result("stop", None, why)
+        return self.result(STEPS[index][0], None, f"{STEPS[index][1]} is {state}: {why}")
+
+    def running_review(self):
+        if self.facts["review"].get("phase") == "running":
+            return self.result("Review", "wait", "run-review.py reports a running review; wait for it before editing or launching another review")
+        return None
+
+    def final_simplify(self):
+        if self.header.get("active-stage") != "final-simplify":
+            return None
+        addressed = self.facts["resolved"].get(sha_token(self.entries.get("reviews-addressed")))
+        head = self.facts["head"]
+        on_simplify_commit = (
+            self.facts["head_subject"] == SIMPLIFY_COMMIT
+            and self.facts["head_parents"] == [addressed]
+        )
+        if addressed is None or not (head == addressed or on_simplify_commit):
+            return None
+        if self.facts["dirty"]:
+            return self.result("Final simplify", "commit", "the dirty tree holds Final simplify's uncommitted fixes: run comment cleanup, the tests, and the commit, then the bookkeeping")
+        if on_simplify_commit:
+            return self.result("Final simplify", "bookkeeping", "the Simplify review fixes commit landed but the bookkeeping did not; do not run simplify again")
+        return self.result("Final simplify", None, "Final simplify stopped before it changed anything")
+
+    def correctness(self):
+        stage = self.header.get("active-stage")
+        if stage not in CORRECTNESS_COMMITS:
+            return None
+        heading = HEADINGS[stage]
+        review = self.facts["correctness"]
+        phase = review.get("phase")
+        if phase == "running":
+            return self.result(heading, "wait", "codex-review.py reports a running review; wait for it")
+        run_id = review.get("run_id")
+        if stage == "correctness-fix-review" and run_id and run_id == self.header.get("correctness-run"):
+            return self.result(heading, None, "the runner still holds Correctness review's run, so the fix review never launched")
+        if fresh(review):
+            if stage == "correctness-review" and self.header.get("correctness-run") != run_id:
+                self.actions.append(f"record correctness-run: {run_id}")
+            return self.result(heading, "verify-and-fix", "the review finished and is not stale; ## Correctness findings says which findings already have a verdict")
+        if (
+            not self.facts["dirty"]
+            and review.get("input_sha")
+            and self.facts["head_subject"] == CORRECTNESS_COMMITS[stage]
+            and self.facts["head_parents"] == [review["input_sha"]]
+        ):
+            self.actions.append("run ~/.dotfiles/ai/bin/log-step-done.sh correctness-review")
+            return self.result(heading, "bookkeeping", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the bookkeeping did not")
+        if phase in {"failed", "interrupted"}:
+            return self.result(heading, "inspect-failure", f"the review is {phase}: inspect its error, its error_log, and any partial fixes")
+        return self.result(heading, None, "the step stopped before its review launched")
+
+    def ci_repairs(self):
+        if not (
+            self.header.get("active-stage") == "wait-for-ci"
+            and self.header.get("next-action") == "watch-ci"
+            and not self.facts["dirty"]
+            and "ci-started" in self.entries
+            and not self.at_head("ci-started")
+            and self.facts["ci_started_is_ancestor"]
+        ):
+            return None
+        self.actions.append("run this script again after the bookkeeping")
+        return self.result("Wait for CI", "repairs-bookkeeping", "HEAD moved past ci-started while Wait for CI watched CI, so the route may have committed a repair")
+
+    def review_substep(self):
+        if self.at_head("review-code"):
+            return None
+        review = self.facts["review"]
+        reviewed = review.get("phase") == "reviewed"
+        in_review = self.header.get("active-stage") == "review-code" and self.header.get("next-action") in REVIEW_NEXT_ACTIONS
+        if not (in_review or self.review_fixes_in_tree()):
+            return None
+        evidence = {
+            "review-run": review.get("run_id"),
+            "review-validated-sha": review.get("current_sha"),
+            "review-validated-branch": review.get("current_branch"),
+            "review-validated-fingerprint": review.get("current_fingerprint"),
+        }
+        if (
+            reviewed
+            and review.get("artifact_valid") is True
+            and all(value and self.header.get(key) == value for key, value in evidence.items())
+        ):
+            return self.result("Review", "commit-review-fixes", "the saved validation evidence matches the runner and the tree")
+        if fresh(review):
+            return self.result("Review", "validate-review-fixes", "the review finished and is not stale")
+        if (reviewed and review.get("stale")) or review.get("phase") in {"failed", "interrupted"}:
+            state = "stale" if reviewed else review["phase"]
+            return self.result("Review", "inspect-failure", f"the review result is {state}: inspect its diagnostics and partial edits, preserve them, and leave Review incomplete until the failure is resolved")
+        return None
+
+
+def fresh(status):
+    """A runner status whose finished review still describes the checkout."""
+    return status.get("phase") == "reviewed" and status.get("stale") is False
+
+
+class GitHub:
+    def __init__(self, root, branch):
+        self.root = root
+        self.branch = branch
+        self._pr = None
+        self._merged_or_queued = None
+
+    def run(self, command, what):
+        result = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise InputError(f"could not read {what}: {(result.stderr or result.stdout).strip()}")
+        try:
+            return json.loads(result.stdout) if result.stdout.strip() else None
+        except ValueError as error:
+            raise InputError(f"could not parse {what}: {error}") from error
+
+    def pr(self, number=None):
+        if self._pr is None:
+            if number:
+                self._pr = self.run(["gh", "pr", "view", number, "--json", "number,state,url"], f"PR #{number}")
+            else:
+                found = self.run(["gh", "pr", "list", "--head", self.branch, "--state", "open", "--json", "number,state,url"], "the branch's open PRs")
+                self._pr = found[0] if found else {}
+        return self._pr or None
+
+    def repo(self, number):
+        pr = self.pr(number)
+        if pr is None:
+            raise InputError("no PR to read")
+        match = re.match(r"^https://[^/]+/([^/]+/[^/]+)/pull/\d+$", pr.get("url", ""))
+        if not match:
+            raise InputError(f"could not read the repository from the PR URL {pr.get('url')!r}")
+        return match.group(1), str(pr["number"])
+
+    def reviewhog_in_flight(self, number):
+        repo, number = self.repo(number)
+        pending = self.run(["bash", str(CHECK_PENDING_REVIEWS), repo, number], "pending reviews")
+        return any(item.get("reviewer") == "reviewhog" for item in (pending or {}).get("pending", []))
+
+    def merged_or_queued(self, number):
+        if self._merged_or_queued is None:
+            self._merged_or_queued = self.read_merged_or_queued(number)
+        return self._merged_or_queued
+
+    def read_merged_or_queued(self, number):
+        repo, number = self.repo(number)
+        owner, name = repo.split("/")
+        query = f'query{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{number}){{state isInMergeQueue}}}}}}'
+        data = self.run(["gh", "api", "graphql", "-f", f"query={query}"], "the PR's merge state")
+        pr = data["data"]["repository"]["pullRequest"]
+        if pr["state"] == "MERGED" or pr["isInMergeQueue"]:
+            return True
+        queue = self.run(["bash", str(CI_QUEUE_STATUS), number, repo], "the merge queue")
+        # ci-queue-status.sh reports some failures as {"error": ...} with exit 0.
+        if not isinstance(queue, dict) or "error" in queue or not queue.get("state"):
+            raise InputError(f"could not read the merge queue: {(queue or {}).get('error', 'no state')}")
+        return queue.get("state") in QUEUED_STATES or (queue.get("state") == "blocked" and queue.get("blocked_reason") == "waiting")
+
+
+def resolve(root, tokens):
+    """Maps each sha prefix to its full commit, or None when it names no single commit."""
+    tokens = sorted(tokens)
+    if not tokens:
+        return {}
+    output = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "--batch-check=%(objectname)"],
+        input="".join(f"{token}^{{commit}}\n" for token in tokens),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    return {token: line if re.fullmatch(r"[0-9a-f]{40,64}", line) else None for token, line in zip(tokens, output)}
+
+
+def runner_status(root, script):
+    return subprocess.Popen([sys.executable, str(SCRIPTS_DIR / script), "status"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def read_status(process, script):
+    stdout, stderr = process.communicate()
+    if process.returncode != 0:
+        raise InputError(f"{script} status failed: {stderr.strip()}")
+    return json.loads(stdout)
+
+
+def gather(root):
+    state_path = root / ".notes" / "go-state.md"
+    state = parse_state(state_path.read_text()) if state_path.exists() else None
+    branch = current_branch(root)
+    if state and state["header"].get("branch") != branch:
+        state = None
+    head = git(root, "rev-parse", "HEAD").decode().strip()
+    status = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", *PATHSPEC)
+    facts = {"state": state, "branch": branch, "head": head, "dirty": bool(status), "resolved": {}, "ci_started_is_ancestor": False}
+    if state is None:
+        return facts
+    stage = state["header"].get("active-stage")
+    processes = {"review": ("run-review.py", runner_status(root, "run-review.py"))}
+    if stage in CORRECTNESS_COMMITS:
+        processes["correctness"] = ("codex-review.py", runner_status(root, "codex-review.py"))
+    entries = state["entries"]
+    parents, _, subject = git(root, "log", "-1", "--format=%P%x00%s", head).decode().rstrip("\n").partition("\0")
+    facts["head_parents"] = parents.split()
+    facts["head_subject"] = subject
+    facts["resolved"] = resolve(root, {sha_token(value) for value in entries.values() if re.fullmatch(r"[0-9a-f]{4,40}", sha_token(value))})
+    ci_started = facts["resolved"].get(sha_token(entries.get("ci-started")))
+    if stage == "wait-for-ci" and ci_started:
+        facts["ci_started_is_ancestor"] = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ci_started, head]).returncode == 0
+    facts["correctness"] = {"phase": "pending"}
+    for name, (script, process) in processes.items():
+        facts[name] = read_status(process, script)
+    return facts
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--after", choices=SLUGS, help="return the first step after this one that is missing or stale")
+    args = parser.parse_args(argv)
+    try:
+        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip()).resolve()
+        facts = gather(root)
+        position = Position(facts, GitHub(root, facts["branch"]))
+        print(json.dumps(position.decide(after=args.after), indent=2))
+        return 0
+    except (InputError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(json.dumps({"error": str(error)}))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,559 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "go-position.py"
+sys.path.insert(0, str(SCRIPT.parent))
+SPEC = importlib.util.spec_from_file_location("go_position", SCRIPT)
+go_position = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(go_position)
+
+HEAD = "a" * 40
+OLD = "b" * 40
+PARENT = "c" * 40
+H, O, P, GONE = "aaaaaaa", "bbbbbbb", "ccccccc", "ddddddd"
+RESOLVED = {H: HEAD, "aaaaaaaaa": HEAD, O: OLD, P: PARENT, GONE: None}
+RUN = "0b6e4c2a-5d1f-4e8b-9a3c-7f2d1e6b8a40"
+OTHER_RUN = "11111111-2222-4333-8444-555555555555"
+
+
+def done_entries(**changes):
+    entries = {
+        "implement": "done",
+        "simplify-commit": H,
+        "pr": "7",
+        "reviewhog-requested": H,
+        "review-code": H,
+        "reviews-addressed": H,
+        "final-simplify": H,
+        "correctness-review": H,
+        "correctness-fix-review": H,
+        "ci-started": H,
+        "test-plan": f"{H} passed",
+        "stamphog": H,
+        "report": H,
+        "ci": H,
+    }
+    for key, value in changes.items():
+        key = key.replace("_", "-")
+        if value is None:
+            entries.pop(key, None)
+        else:
+            entries[key] = value
+    return entries
+
+
+ORDER = [key for _, key in go_position.STEPS if key != "plan"]
+
+
+def entries_before(key, **changes):
+    """Records every step before key at HEAD, then applies changes."""
+    kept = ORDER[: ORDER.index(key)]
+    return {name: value for name, value in done_entries(**changes).items() if name in kept or name.replace("-", "_") in changes}
+
+
+def facts(entries=None, header=None, dirty=False, review=None, correctness=None, subject="Some commit", parents=None, ancestor=False, state=True):
+    return {
+        "state": {"header": {"branch": "feature", "plan": "brief", **(header or {})}, "entries": done_entries() if entries is None else entries} if state else None,
+        "branch": "feature",
+        "head": HEAD,
+        "dirty": dirty,
+        "resolved": dict(RESOLVED),
+        "head_subject": subject,
+        "head_parents": [PARENT] if parents is None else parents,
+        "ci_started_is_ancestor": ancestor,
+        "review": review or {"phase": "pending"},
+        "correctness": correctness or {"phase": "pending"},
+    }
+
+
+class FakeGitHub:
+    def __init__(self, state="OPEN", number=7, in_flight=False, queued=False, error=None):
+        self.state = state
+        self.number = number
+        self.in_flight = in_flight
+        self.queued = queued
+        self.error = error
+        self.calls = []
+
+    def call(self, name, value):
+        self.calls.append(name)
+        if self.error:
+            raise go_position.InputError(self.error)
+        return value
+
+    def pr(self, number=None):
+        found = {"number": self.number, "state": self.state, "url": "https://github.com/o/r/pull/7"} if self.number else None
+        return self.call("pr", found)
+
+    def reviewhog_in_flight(self, number):
+        return self.call("reviewhog_in_flight", self.in_flight)
+
+    def merged_or_queued(self, number):
+        return self.call("merged_or_queued", self.queued)
+
+
+def decide(data, github=None, after=None, merge_pr=False, skip_ci=False):
+    github = github or FakeGitHub()
+    if data["state"]:
+        data["state"]["header"].update({"merge-pr": str(merge_pr).lower(), "skip-ci": str(skip_ci).lower()})
+    return go_position.Position(data, github).decide(after=after), github
+
+
+class PositionTest(unittest.TestCase):
+    def assert_next(self, data, step, substep=None, **kwargs):
+        result, github = decide(data, **kwargs)
+        self.assertEqual((result["next"], result["substep"]), (step, substep), result)
+        return result, github
+
+    def test_parser_ignores_bullets_under_sections(self):
+        parsed = go_position.parse_state(textwrap.dedent(
+            """\
+            # /go state
+            branch: feature
+            active-stage: review-code
+
+            - implement: done
+            - pr: 7
+
+            ## Correctness findings
+            - review-code: 0b6e4c2a#1 confirmed a.py:3 bug
+            """
+        ))
+        self.assertEqual(parsed["header"], {"branch": "feature", "active-stage": "review-code"})
+        self.assertEqual(parsed["entries"], {"implement": "done", "pr": "7"})
+
+    def test_missing_state_file_hands_back(self):
+        result, github = self.assert_next(facts(state=False), None)
+        self.assertIn("Resuming without a state file", result["handback"][0])
+        self.assertEqual(result["steps"], [])
+        self.assertEqual(github.calls, [])
+
+    def test_complete_reaches_final_status_without_github(self):
+        result, github = self.assert_next(facts(), "Final status")
+        self.assertIn("stamphog[bot]", result["actions"][0])
+        self.assertEqual(github.calls, [])
+
+    def test_completion_needs_each_entry_at_head(self):
+        for key in ("ci-started", "ci", "test-plan", "stamphog", "report"):
+            with self.subTest(key=key):
+                result, _ = decide(facts(done_entries(**{key: O})))
+                self.assertNotEqual(result["next"], "Final status")
+
+    def test_completion_needs_a_clean_tree(self):
+        result, _ = decide(facts(dirty=True))
+        self.assertEqual(result["next"], "Quality passes")
+
+    def test_skip_ci_completes_without_ci(self):
+        self.assert_next(facts(done_entries(ci=None, merge=f"{H} merged")), "Final status", skip_ci=True, merge_pr=True)
+        self.assert_next(facts(done_entries(ci=None)), "Wait for CI")
+
+    def test_not_run_test_plan_blocks_completion_and_is_stale(self):
+        result, _ = self.assert_next(facts(done_entries(test_plan=f"{H} not-run")), "Test plan")
+        self.assertIn("did not run", result["reason"])
+
+    def test_ci_pending_stamphog_blocks_completion(self):
+        self.assert_next(facts(done_entries(stamphog=f"{H} ci-pending")), "Wait for CI")
+
+    def test_skipped_stamphog_never_goes_stale_and_needs_no_refresh(self):
+        result, _ = self.assert_next(facts(done_entries(stamphog="skipped")), "Final status")
+        self.assertEqual(result["actions"], [])
+
+    def test_codeowners_stamphog_counts_and_refreshes_through_code_owners(self):
+        result, _ = self.assert_next(facts(done_entries(stamphog=f"{H} codeowners")), "Final status")
+        self.assertIn("code-owners.py", result["actions"][0])
+
+    def test_report_at_head_hands_back_new_open_items(self):
+        result, _ = decide(facts())
+        self.assertIn("Run Report again", result["handback"][0].replace("run Report", "Run Report"))
+
+    def test_checklist_marks_done_and_resume_rows(self):
+        result, _ = decide(facts(entries_before("reviews-addressed", review_code=O)))
+        self.assertIn("✓ Plan: brief", result["steps"])
+        self.assertIn("→ Review", result["steps"])
+        self.assertIn("✓ Open the PR: 7", result["steps"])
+
+    def test_running_review_waits_before_anything_else(self):
+        header = {"active-stage": "final-simplify"}
+        self.assert_next(facts(entries_before("final-simplify"), header=header, review={"phase": "running"}), "Review", "wait")
+
+    def final_simplify(self, **kwargs):
+        return facts(entries_before("final-simplify", reviews_addressed=kwargs.pop("addressed", H)), header={"active-stage": "final-simplify"}, **kwargs)
+
+    def test_final_simplify_dirty_resumes_at_commit(self):
+        self.assert_next(self.final_simplify(dirty=True), "Final simplify", "commit")
+
+    def test_final_simplify_clean_on_its_commit_resumes_at_bookkeeping(self):
+        self.assert_next(self.final_simplify(addressed=P, subject="Simplify review fixes"), "Final simplify", "bookkeeping")
+
+    def test_final_simplify_clean_at_reviews_addressed_starts_over(self):
+        self.assert_next(self.final_simplify(), "Final simplify")
+
+    def test_final_simplify_ignores_active_stage_when_head_is_elsewhere(self):
+        result, _ = decide(self.final_simplify(addressed=O, dirty=True))
+        self.assertEqual(result["next"], "Quality passes")
+
+    def test_final_simplify_ignores_two_commits_on_top(self):
+        result, _ = decide(self.final_simplify(addressed=O, subject="Simplify review fixes"))
+        self.assertEqual((result["next"], result["substep"]), ("Address reviews", None))
+
+    def test_final_simplify_ignores_a_commit_with_another_subject(self):
+        result, _ = decide(self.final_simplify(addressed=P, subject="Something else"))
+        self.assertEqual((result["next"], result["substep"]), ("Address reviews", None))
+
+    def correctness(self, stage="correctness-review", run=None, **kwargs):
+        header = {"active-stage": stage}
+        if run:
+            header["correctness-run"] = run
+        entries = entries_before(stage)
+        return facts(entries, header=header, **kwargs)
+
+    def test_correctness_running_waits(self):
+        for stage, heading in (("correctness-review", "Correctness review"), ("correctness-fix-review", "Correctness fix review")):
+            with self.subTest(stage=stage):
+                self.assert_next(self.correctness(stage, correctness={"phase": "running", "run_id": RUN}), heading, "wait")
+
+    def test_correctness_reviewed_resumes_at_verify_even_when_dirty(self):
+        reviewed = {"phase": "reviewed", "stale": False, "run_id": RUN}
+        result, _ = self.assert_next(self.correctness(correctness=reviewed, dirty=True), "Correctness review", "verify-and-fix")
+        self.assertIn(f"record correctness-run: {RUN}", result["actions"])
+
+    def test_correctness_run_is_not_recorded_again(self):
+        reviewed = {"phase": "reviewed", "stale": False, "run_id": RUN}
+        result, _ = self.assert_next(self.correctness(run=RUN, correctness=reviewed), "Correctness review", "verify-and-fix")
+        self.assertEqual(result["actions"], [])
+
+    def test_fix_review_reviewed_records_no_run(self):
+        reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN}
+        result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, correctness=reviewed), "Correctness fix review", "verify-and-fix")
+        self.assertEqual(result["actions"], [])
+
+    def test_fix_review_holding_the_first_run_starts_over(self):
+        reviewed = {"phase": "reviewed", "stale": False, "run_id": RUN}
+        self.assert_next(self.correctness("correctness-fix-review", run=RUN, correctness=reviewed), "Correctness fix review")
+
+    def test_correctness_commit_landed_resumes_at_bookkeeping(self):
+        for stage, heading, subject in (
+            ("correctness-review", "Correctness review", "Address correctness review findings"),
+            ("correctness-fix-review", "Correctness fix review", "Address findings in correctness fixes"),
+        ):
+            with self.subTest(stage=stage):
+                stale = {"phase": "reviewed", "stale": True, "run_id": OTHER_RUN, "input_sha": PARENT}
+                result, _ = self.assert_next(self.correctness(stage, run=RUN, correctness=stale, subject=subject), heading, "bookkeeping")
+                self.assertIn("log-step-done.sh correctness-review", result["actions"][0])
+
+    def test_correctness_commit_landed_needs_subject_parent_and_clean_tree(self):
+        stale = {"phase": "reviewed", "stale": True, "run_id": RUN, "input_sha": PARENT}
+        for kwargs in ({"subject": "Address findings in correctness fixes"}, {"subject": "Address correctness review findings", "parents": [OLD]}, {"subject": "Address correctness review findings", "dirty": True}):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                self.assert_next(self.correctness(correctness=stale, **kwargs), "Correctness review")
+
+    def test_correctness_failed_or_interrupted_needs_inspection(self):
+        for phase in ("failed", "interrupted"):
+            with self.subTest(phase=phase):
+                self.assert_next(self.correctness(correctness={"phase": phase, "run_id": RUN}), "Correctness review", "inspect-failure")
+
+    def test_correctness_without_a_run_starts_over(self):
+        self.assert_next(self.correctness(), "Correctness review")
+
+    def ci_repairs(self, **kwargs):
+        header = {"active-stage": "wait-for-ci", "next-action": "watch-ci", **kwargs.pop("header", {})}
+        entries = done_entries(ci_started=O, ci=None, test_plan=f"{O} passed", stamphog=O, report=O, **{k: v for k, v in kwargs.pop("entries", {}).items()})
+        return facts(entries, header=header, ancestor=kwargs.pop("ancestor", True), **kwargs)
+
+    def test_ci_repairs_run_bookkeeping_first(self):
+        result, _ = self.assert_next(self.ci_repairs(), "Wait for CI", "repairs-bookkeeping")
+        self.assertIn("again", result["actions"][0])
+
+    def test_ci_repairs_need_every_condition(self):
+        for kwargs in ({"header": {"active-stage": "report"}}, {"header": {"next-action": "address-reviews"}}, {"dirty": True}, {"ancestor": False}, {"entries": {"ci-started": H}}):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                result, _ = decide(self.ci_repairs(**kwargs))
+                self.assertNotEqual(result["substep"], "repairs-bookkeeping")
+
+    def test_ci_repairs_fall_through_after_bookkeeping(self):
+        data = self.ci_repairs(header={"next-action": ""})
+        self.assert_next(data, "CI")
+
+    def review(self, next_action="validate-review-fixes", **kwargs):
+        header = {"active-stage": "review-code", "next-action": next_action, **kwargs.pop("header", {})}
+        return facts(entries_before("review-code"), header=header, **kwargs)
+
+    REVIEWED = {"phase": "reviewed", "stale": False, "run_id": RUN, "artifact_valid": True, "current_sha": HEAD, "current_branch": "feature", "current_fingerprint": "f1"}
+    EVIDENCE = {"review-run": RUN, "review-validated-sha": HEAD, "review-validated-branch": "feature", "review-validated-fingerprint": "f1"}
+
+    def test_review_matching_evidence_resumes_at_commit(self):
+        self.assert_next(self.review("commit-review-fixes", header=self.EVIDENCE, review=dict(self.REVIEWED, stale=True), dirty=True), "Review", "commit-review-fixes")
+
+    def test_review_evidence_mismatch_falls_back(self):
+        for key, value in (("review-run", OTHER_RUN), ("review-validated-sha", OLD), ("review-validated-branch", "other"), ("review-validated-fingerprint", "f2")):
+            with self.subTest(key=key):
+                self.assert_next(self.review("commit-review-fixes", header=dict(self.EVIDENCE, **{key: value}), review=self.REVIEWED), "Review", "validate-review-fixes")
+
+    def test_review_invalid_artifact_does_not_commit(self):
+        self.assert_next(self.review("commit-review-fixes", header=self.EVIDENCE, review=dict(self.REVIEWED, artifact_valid=False, stale=True)), "Review", "inspect-failure")
+
+    def test_review_missing_evidence_resumes_at_validation(self):
+        self.assert_next(self.review("commit-review-fixes", review=self.REVIEWED, dirty=True), "Review", "validate-review-fixes")
+
+    def test_review_stale_failed_or_interrupted_needs_inspection(self):
+        for review in (dict(self.REVIEWED, stale=True), {"phase": "failed"}, {"phase": "interrupted"}):
+            with self.subTest(phase=review["phase"]):
+                self.assert_next(self.review(review=review), "Review", "inspect-failure")
+
+    def test_review_reviewed_result_resumes_without_active_stage(self):
+        data = self.review(header={"active-stage": "", "next-action": ""}, review=self.REVIEWED, dirty=True)
+        self.assert_next(data, "Review", "validate-review-fixes")
+
+    def test_review_substeps_skip_after_address_reviews_moved_head(self):
+        entries = entries_before("reviews-addressed", review_code=O)
+        data = facts(entries, header={"active-stage": "review-code", "next-action": "address-reviews"}, review=dict(self.REVIEWED, stale=True))
+        self.assert_next(data, "Review")
+
+    def test_review_substeps_skip_when_review_code_is_at_head(self):
+        data = facts(entries_before("reviews-addressed"), header={"active-stage": "review-code", "next-action": "validate-review-fixes"}, review=self.REVIEWED)
+        self.assert_next(data, "Address reviews")
+
+    def test_plan_done_by_plan_or_implement(self):
+        self.assert_next(facts({}, header={"plan": "pending"}), "Plan")
+        self.assert_next(facts({}, header={"plan": "~/plans/x.md"}), "Implement")
+        self.assert_next(facts({"implement": "done"}, header={"plan": ""}), "Quality passes")
+
+    def test_quality_passes_stale_on_dirty_tree(self):
+        result, _ = self.assert_next(facts(done_entries(review_code=O), dirty=True), "Quality passes")
+        self.assertIn("dirty", result["reason"])
+
+    def test_open_pr_found_records_it(self):
+        result, _ = self.assert_next(facts(entries_before("reviewhog-requested", pr=None)), "Request ReviewHog")
+        self.assertIn("record - pr: 7", result["actions"])
+
+    def test_open_pr_missing(self):
+        self.assert_next(facts(entries_before("pr")), "Open the PR", github=FakeGitHub(number=None))
+
+    def test_closed_or_merged_pr_stops(self):
+        for state in ("CLOSED", "MERGED"):
+            with self.subTest(state=state):
+                result, _ = self.assert_next(facts(entries_before("reviewhog-requested")), "stop", github=FakeGitHub(state=state))
+                self.assertIn(state.lower(), result["reason"])
+
+    def test_reviewhog_rows(self):
+        self.assert_next(facts(entries_before("review-code", reviewhog_requested="skipped")), "Review")
+        self.assert_next(facts(entries_before("review-code", reviewhog_requested=O)), "Request ReviewHog")
+        result, github = self.assert_next(facts(entries_before("review-code", reviewhog_requested=O)), "Review", github=FakeGitHub(in_flight=True))
+        self.assertIn("reviewhog_in_flight", github.calls)
+        self.assert_next(facts(entries_before("reviewhog-requested")), "Review", github=FakeGitHub(in_flight=True))
+
+    def test_reviewhog_at_head_does_not_read_pending_reviews(self):
+        _, github = decide(facts(entries_before("review-code")))
+        self.assertNotIn("reviewhog_in_flight", github.calls)
+
+    def test_github_failure_raises(self):
+        with self.assertRaises(go_position.InputError):
+            decide(facts(entries_before("review-code", reviewhog_requested=O)), github=FakeGitHub(error="boom"))
+
+    def test_rows_compared_against_head(self):
+        for key, heading in (("review-code", "Review"), ("reviews-addressed", "Address reviews"), ("final-simplify", "Final simplify"), ("correctness-review", "Correctness review"), ("correctness-fix-review", "Correctness fix review"), ("ci-started", "CI"), ("report", "Report")):
+            for value, state in ((O, "stale"), (GONE, "stale"), (None, "missing")):
+                with self.subTest(key=key, value=value):
+                    result, _ = self.assert_next(facts(entries_before(ORDER[ORDER.index(key) + 1], **{key.replace("-", "_"): value})), heading)
+                    self.assertIn(state, result["reason"])
+
+    def test_short_shas_of_any_length_match_head(self):
+        self.assert_next(facts(done_entries(review_code="aaaaaaaaa")), "Final status")
+
+    def test_wait_for_ci_rows(self):
+        self.assert_next(facts(done_entries(ci=O)), "Wait for CI")
+        self.assert_next(facts(done_entries(ci=O, merge=f"{H} merged")), "Final status", skip_ci=True, merge_pr=True)
+        self.assert_next(facts(done_entries(ci=O)), "Wait for CI", skip_ci=True)
+
+    def test_older_state_file_without_ci_started(self):
+        parsed = go_position.parse_state(f"branch: feature\n\n- ci: {H}\n")
+        self.assertEqual(parsed["entries"]["ci-started"], H)
+        data = facts(done_entries())
+        data["state"]["migrated"] = True
+        result, _ = self.assert_next(data, "Final status")
+        self.assertIn(f"record - ci-started: {H}", result["actions"][0])
+
+    def test_checklist_shows_the_decided_row(self):
+        result, _ = self.assert_next(facts(entries_before("review-code", reviewhog_requested=O)), "Review", github=FakeGitHub(in_flight=True))
+        self.assertIn("✓ Request ReviewHog: bbbbbbb (a ReviewHog round is in flight)", result["steps"])
+
+    def test_skip_ci_with_ci_pending_stamphog_is_not_complete(self):
+        result, _ = decide(facts(done_entries(ci=None, stamphog=f"{H} ci-pending", merge=f"{H} merged")), skip_ci=True, merge_pr=True)
+        self.assertEqual(result["actions"], [])
+
+    def test_merge_queue_error_raises(self):
+        github = go_position.GitHub(Path("."), "feature")
+        github.pr = lambda number=None: {"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}
+        answers = iter([{"data": {"repository": {"pullRequest": {"state": "OPEN", "isInMergeQueue": False}}}}, {"error": "Could not fetch PR #7"}])
+        github.run = lambda command, what: next(answers)
+        with self.assertRaises(go_position.InputError):
+            decide(facts(done_entries(merge=f"{H} enqueued")), github=github, merge_pr=True)
+
+    def test_partway_step_keeps_quality_passes_done(self):
+        result, _ = self.assert_next(self.final_simplify(dirty=True), "Final simplify", "commit")
+        self.assertIn("✓ Quality passes: aaaaaaa", result["steps"])
+
+    def test_merge_state_is_read_once(self):
+        github = go_position.GitHub(Path("."), "feature")
+        reads = []
+        github.pr = lambda number=None: {"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}
+        github.read_merged_or_queued = lambda number: reads.append(number) or False
+        decide(facts(done_entries(merge=f"{H} enqueued")), github=github, merge_pr=True)
+        self.assertEqual(reads, ["7"])
+
+    def test_merge_rows(self):
+        cases = (
+            (None, {}, "Merge"),
+            (f"{H} merged", {}, "Final status"),
+            (f"{H} refused", {}, "Merge"),
+            (f"{O} merged", {}, "Merge"),
+            (f"{H} enqueued", {"queued": True}, "Final status"),
+            (f"{H} enqueued", {"queued": False}, "Merge"),
+        )
+        for value, github, step in cases:
+            with self.subTest(value=value, **github):
+                self.assert_next(facts(done_entries(merge=value)), step, merge_pr=True, github=FakeGitHub(**github))
+
+    def test_merge_row_done_without_merge_pr(self):
+        self.assert_next(facts(), "Final status")
+
+    def test_after_returns_the_first_later_step_missing_or_stale(self):
+        data = facts(done_entries(stamphog=O, report=None, test_plan=f"{H} not-run"))
+        result, _ = decide(data, after="test-plan")
+        self.assertEqual(result["next"], "Request stamphog")
+        result, _ = decide(data, after="wait-for-ci")
+        self.assertEqual(result["next"], "Final status")
+        result, _ = decide(data, after="wait-for-ci", merge_pr=True)
+        self.assertEqual(result["next"], "Merge")
+
+
+GH_SHIM = """\
+import json, os, sys
+with open(os.environ["GH_CALLS"], "a") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\\n")
+mode = os.environ.get("GH_MODE", "ok")
+if mode == "fail":
+    sys.exit(1)
+if sys.argv[1:3] == ["pr", "view"]:
+    print(json.dumps({"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}))
+"""
+
+
+class EndToEndTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="go-position-tests-")
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name).resolve()
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        shims = root / "bin"
+        shims.mkdir()
+        gh = shims / "gh"
+        gh.write_text(f"#!{sys.executable}\n" + GH_SHIM)
+        gh.chmod(0o755)
+        self.calls = root / "calls.jsonl"
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.env.update({"PATH": f"{shims}:/usr/bin:/bin", "GH_CALLS": str(self.calls), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.com")
+        self.git("config", "commit.gpgsign", "false")
+        (self.repo / ".git/info/exclude").write_text(".notes/\n")
+        self.git("checkout", "-qb", "feature")
+        self.old = self.commit("one")
+        self.head = self.commit("two")
+        (self.repo / ".notes").mkdir()
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, text):
+        (self.repo / "app.txt").write_text(text)
+        self.git("add", "app.txt")
+        self.git("commit", "-qm", text)
+        return self.git("rev-parse", "HEAD")
+
+    def write_state(self, entries, branch="feature", header=()):
+        lines = ["# /go state", f"branch: {branch}", "plan: brief", *header, ""]
+        lines += [f"- {key}: {value}" for key, value in entries.items()]
+        lines += ["", "## Correctness findings", f"- review-code: {self.head[:7]}"]
+        (self.repo / ".notes/go-state.md").write_text("\n".join(lines) + "\n")
+
+    def run_script(self, *args, mode="ok"):
+        result = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo, env=dict(self.env, GH_MODE=mode), capture_output=True, text=True)
+        return result.returncode, json.loads(result.stdout)
+
+    def gh_calls(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def test_missing_state_file_hands_back(self):
+        code, result = self.run_script()
+        self.assertEqual((code, result["next"]), (0, None))
+
+    def test_other_branch_state_file_hands_back(self):
+        self.write_state({"implement": "done"}, branch="other")
+        code, result = self.run_script()
+        self.assertEqual((code, result["next"]), (0, None))
+
+    def test_completed_run_reads_no_github(self):
+        short = self.head[:9]
+        self.write_state({"implement": "done", "simplify-commit": short, "pr": "7", "ci-started": self.head[:7], "ci": short, "test-plan": f"{short} skipped", "stamphog": "skipped", "report": self.head[:12]})
+        code, result = self.run_script()
+        self.assertEqual((code, result["next"]), (0, "Final status"), result)
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_section_bullet_does_not_count_as_an_entry(self):
+        self.write_state({"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "reviewhog-requested": "skipped"})
+        code, result = self.run_script()
+        self.assertEqual((code, result["next"]), (0, "Review"), result)
+        self.assertIn("missing", result["reason"])
+
+    def test_rebased_away_sha_is_stale(self):
+        self.write_state({"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "reviewhog-requested": "skipped", "review-code": "1234567"})
+        code, result = self.run_script()
+        self.assertEqual((code, result["next"]), (0, "Review"), result)
+        self.assertIn("no longer resolves", result["reason"])
+
+    def test_pending_reviews_failure_exits_1(self):
+        self.write_state({"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "reviewhog-requested": self.old[:7]})
+        code, result = self.run_script(mode="fail")
+        self.assertEqual(code, 1)
+        self.assertIn("error", result)
+
+    def done(self):
+        short = self.head[:7]
+        return {"implement": "done", "simplify-commit": short, "pr": "7", "reviewhog-requested": "skipped", "review-code": short, "reviews-addressed": short, "final-simplify": short, "correctness-review": short, "correctness-fix-review": short, "ci-started": short, "test-plan": f"{short} skipped", "stamphog": "skipped", "report": short}
+
+    def test_after_reads_merge_pr_from_the_header(self):
+        self.write_state(dict(self.done(), ci=self.head[:7]), header=["merge-pr: true"])
+        code, result = self.run_script("--after", "wait-for-ci")
+        self.assertEqual((code, result["next"]), (0, "Merge"), result)
+
+    def test_after_reads_skip_ci_from_the_header(self):
+        self.write_state(self.done(), header=["merge-pr: true", "skip-ci: true"])
+        code, result = self.run_script("--after", "test-plan")
+        self.assertEqual((code, result["next"]), (0, "Merge"), result)
+
+    def test_skip_ci_without_merge_pr_is_ignored(self):
+        self.write_state(self.done(), header=["skip-ci: true"])
+        code, result = self.run_script("--after", "test-plan")
+        self.assertEqual((code, result["next"]), (0, "Wait for CI"), result)
+
+    def test_ci_repair_ancestry_is_read_from_git(self):
+        self.write_state({"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "ci-started": self.old[:7]})
+        state = (self.repo / ".notes/go-state.md").read_text().replace("plan: brief", "plan: brief\nactive-stage: wait-for-ci\nnext-action: watch-ci")
+        (self.repo / ".notes/go-state.md").write_text(state)
+        code, result = self.run_script()
+        self.assertEqual((code, result["substep"]), (0, "repairs-bookkeeping"), result)
+
+
+if __name__ == "__main__":
+    unittest.main()
