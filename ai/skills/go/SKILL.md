@@ -73,6 +73,8 @@ active-stage: review-code
 next-action: validate-review-fixes
 review-state: .notes/go-review-state.json
 correctness-run: 0b6e4c2a-5d1f-4e8b-9a3c-7f2d1e6b8a40
+reviewhog-depth: standard 7e8f9a0..a1b2c3d (212 lines)
+correctness-tier: deep 7e8f9a0..9c1d2e3 (risky-auth: app/auth/session.py)
 correctness-fix-tier: skip 9c1d2e3..f4a5b6c (14 lines)
 reviews-addressed-at: 2026-11-04T17:05:00Z
 
@@ -403,13 +405,17 @@ ReviewHog is PostHog-internal, and as of 2026-08 its allowlist covers only `post
 
 On a resume, run `~/.dotfiles/ai/skills/wait-for-pr-reviews/scripts/check-pending-reviews.sh <owner/repo> <pr>` first. When it reports `reviewhog` pending, a round is already running: go to Review without posting and without changing `reviewhog-requested`. A resume never stacks a second request onto a running round, and once that round finishes, a HEAD past the recorded sha still gets a fresh request.
 
-The plan's `**Review depth**` line picks the round. `REVIEW_DEPTH` is `standard` when that line's value is `standard`, and `deep` otherwise: a `deep` plan, a brief, and a plan with no such line (such as one from Plan Mode, or one written before the planner added the line) all get a Deep round. A Deep round takes about 14 minutes and runs the custom review skills and perspectives. A Standard round takes about 3 minutes and does not run them.
+`scripts/review-tier.py --purpose review-depth` picks the round, the same decision that sets the Correctness review's effort. It returns `deep` for a risky path (such as a migration, auth, a public API, infra, or a dependency file), an uncertain change (such as a rename or a deleted file), an added data-deletion line in a code file, or more than 300 changed code lines, and `standard` otherwise. A failed diff also returns `deep`. `PLAN_DEPTH` is the value of the plan's `**Review depth**` line, `deep` or `standard`, and `none` for a brief or a plan with no such line, such as one from Plan Mode. The plan line can only raise the depth: `deep` forces a Deep round, and `standard` or `none` lets the diff decide. An empty `REF` leaves the base empty, and the script then returns `deep`. A Deep round takes about 14 minutes and runs the custom review skills and perspectives. A Standard round takes about 3 minutes and does not run them.
 
 Push any unpushed commits first so ReviewHog reviews the branch's current state. If the push fails, resolve it before posting the trigger comment, or the round reviews a stale head. Then post the trigger comment. Draft PRs are fine, because ReviewHog reviews drafts. A Standard request still posts `--deep` when the PR already has a Deep review, or when that check fails, because ReviewHog refuses a Standard request once a PR has a Deep review and the wait would run to its timeout:
 
 ```bash
-REVIEW_DEPTH=deep  # standard when the plan's **Review depth** line says standard
+PLAN_DEPTH=none  # deep or standard when the plan's **Review depth** line says so
 git push
+eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
+DEPTH_JSON=$(python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose review-depth \
+  --base "$(git merge-base "$REF" HEAD)" --plan-depth "$PLAN_DEPTH")
+REVIEW_DEPTH=$(jq -r .tier <<<"$DEPTH_JSON")
 PR_NUMBER=$(gh pr view --json number -q .number)
 TRIGGER="@posthog review --deep"
 if [[ "$REVIEW_DEPTH" == standard ]] \
@@ -420,7 +426,7 @@ fi
 gh pr comment "$PR_NUMBER" --body "$TRIGGER"
 ```
 
-A request at a head that already has a published review in that mode starts no run, and the pending check and the merge gate count that earlier review as the finished round. Tell the user which trigger you posted and why.
+A request at a head that already has a published review in that mode starts no run, and the pending check and the merge gate count that earlier review as the finished round. Record `reviewhog-depth: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` in the header from `DEPTH_JSON`, replacing an earlier entry, so the Report step can name the decision. Tell the user which trigger you posted and why.
 
 If the comment fails to post, tell the user, set `SKIP_REVIEWHOG=true`, and record `- reviewhog-requested: skipped`. Otherwise record `- reviewhog-requested: <short HEAD sha>`. Either way, continue immediately — ReviewHog works in the background while the Review step runs.
 
@@ -522,20 +528,28 @@ Otherwise run `simplify` over those commits, recording declined findings and hel
 
 The reviewer that `REVIEWER` names reviews the whole branch for correctness after every other review and Final simplify, so it reads the code as it will merge. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the reviewer checks and how far past the diff it reads.
 
-`scripts/codex-review.py` runs the reviewer in a fresh session at max reasoning effort with skills and plugins turned off. With `--reviewer codex`, it runs `codex exec` on the GPT-6.2-Astra model in Codex's read-only sandbox with subagents turned off. With `--reviewer claude`, it runs `claude -p` on Fable, with Opus as its fallback, with only the read and search tools and the commit log and diff in its prompt, so it cannot run commands or tests. It fails the review when the reviewer edits the checkout or returns findings that do not match the schema. A missing or signed-out reviewer CLI fails the runner with an error that says so. Stop the run there with that error, under `--unattended` as a `## Blocked` entry, and never fall back to `review-code` or a subagent review.
+`scripts/codex-review.py` runs the reviewer in a fresh session at the reasoning effort go passes, with skills and plugins turned off. With `--reviewer codex`, it runs `codex exec` on the GPT-6.2-Astra model in Codex's read-only sandbox with subagents turned off. With `--reviewer claude`, it runs `claude -p` on Fable, with Opus as its fallback, with only the read and search tools and the commit log and diff in its prompt, so it cannot run commands or tests. It fails the review when the reviewer edits the checkout or returns findings that do not match the schema. A missing or signed-out reviewer CLI fails the runner with an error that says so. Stop the run there with that error, under `--unattended` as a `## Blocked` entry, and never fall back to `review-code` or a subagent review.
 
-Save `active-stage: correctness-review` and `next-action: run-review`. Pass the intent path that Judgment calls defines as `--intent`. The base is where the branch leaves the PR's base branch, so a stacked PR reviews only its own commits:
+Save `active-stage: correctness-review` and `next-action: run-review`. Pass the intent path that Judgment calls defines as `--intent`. The base is where the branch leaves the PR's base branch, so a stacked PR reviews only its own commits. `PLAN_DEPTH` is the plan line's value as Request ReviewHog defines it, read again from the plan here, because that step does not run on every repo or resume:
 
 ```bash
+PLAN_DEPTH=none  # deep or standard when the plan's **Review depth** line says so
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
 echo "REF=$REF NOTES=$NOTES"
-python3 "$GO_SKILL_DIR/scripts/codex-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
-  --pr-url "$(gh pr view --json url -q .url)" --base "$(git merge-base "$REF" HEAD)" --intent "<intent path>"
+python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose review-depth --base "$(git merge-base "$REF" HEAD)" --plan-depth "$PLAN_DEPTH"
 ```
 
 If `REF` comes back empty, say so and stop rather than guess, as Quality passes does.
 
-Start it with the harness's background or yielding execution support and poll it, as the Review step does. A review at max effort can take over 20 minutes. The default timeout is 90 minutes, adjustable with `--timeout <seconds>`. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, and base and a clean tree reuses a finished review.
+Record `correctness-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` in the header, replacing an earlier entry. `EFFORT` is `max` for `deep` and `high` for `standard`. This is the only place go turns a depth into a reasoning effort, and Correctness fix review uses it too. The script gives the same answer for the same base and HEAD, so a resumed run asks for the same effort and the runner reuses its finished review. Then run the review:
+
+```bash
+EFFORT=high  # max when correctness-tier is deep
+eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
+python3 "$GO_SKILL_DIR/scripts/codex-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" --pr-url "$(gh pr view --json url -q .url)" --base "$(git merge-base "$REF" HEAD)" --effort "$EFFORT" --intent "<intent path>"
+```
+
+Start it with the harness's background or yielding execution support and poll it, as the Review step does. A review can take over 20 minutes at max effort, and 10 minutes or more at high. The default timeout is 90 minutes, adjustable with `--timeout <seconds>`. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, and base and a clean tree reuses a finished review.
 
 Proceed only when the runner reports `phase: reviewed` without `stale: true`. Record `correctness-run: <run_id>` in the header and `next-action: verify-findings`. A failure that does not name the CLI or its sign-in leaves the step incomplete: inspect `error` and `error_log`, and retry once. A second failure stops the run. A refusal before launch, such as a dirty checkout or a bad `--base`, prints only to stderr and leaves the earlier run's status in place.
 
@@ -578,9 +592,16 @@ Decide whether the fixes need a review. The script gives the same answer for the
 python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose fix-review --base "$CORRECTNESS_INPUT_SHA"
 ```
 
-It prints JSON with `tier`, `reasons`, and `stats`. Record `correctness-fix-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for skip>)` in the header, replacing an earlier entry, so the Report step can name the decision. `skip`, which the script returns only for small changes to docs or tests, goes to the bookkeeping below without a review. `full` runs the review. A small code change still gets the review, because a small change can carry a large bug.
+It prints JSON with `tier`, `reasons`, and `stats`. `skip`, which the script returns only for small changes to docs or tests, goes to the bookkeeping below without a review. `full` runs the review. A small code change still gets the review, because a small change can carry a large bug. Size a `full` review with the same decision Correctness review used, over the fixes only:
 
-Save `next-action: run-review`, then run the runner as Correctness review does, with `--base "$CORRECTNESS_INPUT_SHA"` so the reviewer reads only the fixes. Handle its result the same way, from waiting for `phase: reviewed` through verify and fix, recording verdicts under the same `## Correctness findings` section with this run's ID. Leave `correctness-run` naming the first review's run. Commit any fixes with `Skill("commit", args: "--force Address findings in correctness fixes")` and leave the push to the CI step. These fixes start no further review, so the Report step lists them as changes no reviewer read. Then run `~/.dotfiles/ai/bin/log-step-done.sh correctness-review`.
+```bash
+PLAN_DEPTH=none  # deep or standard when the plan's **Review depth** line says so
+python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose review-depth --base "$CORRECTNESS_INPUT_SHA" --plan-depth "$PLAN_DEPTH"
+```
+
+Set `EFFORT` from its tier as Correctness review does. Record `correctness-fix-tier: <skip, or the review-depth tier> <short base>..<short HEAD> (<reasons from the call that decided, or the line count>)` in the header, replacing an earlier entry, so the Report step can name the decision.
+
+Save `next-action: run-review`, then run the runner as Correctness review does, with `--base "$CORRECTNESS_INPUT_SHA"` so the reviewer reads only the fixes, and with `--effort "$EFFORT"`. Handle its result the same way, from waiting for `phase: reviewed` through verify and fix, recording verdicts under the same `## Correctness findings` section with this run's ID. Leave `correctness-run` naming the first review's run. Commit any fixes with `Skill("commit", args: "--force Address findings in correctness fixes")` and leave the push to the CI step. These fixes start no further review, so the Report step lists them as changes no reviewer read. Then run `~/.dotfiles/ai/bin/log-step-done.sh correctness-review`.
 
 **Bookkeeping.** Every exit from this step ends here. In one state-file write, move the review entries before `correctness-fix-review` to HEAD, record `- correctness-fix-review: <short HEAD sha>`, and set `active-stage: ci`.
 
@@ -724,7 +745,7 @@ Follow it with one line from `## Stamphog verdict` that says whether the PR can 
 
 When `SKIP_CI` is true, nothing waits for CI, so replace what the CI line and the stamphog line say comes next. Say that `/go` does not watch or repair CI and goes on to the Merge step. Say that the step merges while checks still run, and that it refuses when a check has failed or `stamphog` ends in `ci-pending`. For a failing CI or a `ci-pending` stamphog, say that `/go --yolo` without `--skip-ci` waits for CI, repairs it, and asks stamphog again.
 
-explain-open translates each open or skipped item, and each unanswered decision still in this conversation, into plain English, weighs both sides, and recommends a call. This is the part of the report that needs the user's judgment, so put it right after the stamphog line in a lead section labeled "Before you merge", or "Open items in the merged PR" when the state file records `merge` at HEAD as `merged` or `enqueued`. explain-open reads the saved review artifacts, not the state file, so present the `## Flagged calls`, the declined prompt suggestions, and the `## Held comments` entries yourself in that same lead section, one line each with the recorded reason. The flagged calls come first, because nobody asked the user about them. Calls tagged `merge-blocker` lead them, with the note that they keep the PR from merging until the user answers them. Within them, the `[review]` calls come first, each with the options passed over and what overturning it costs. Present the `deferred` and `dismissed` lines from `## Correctness findings` there too, one line each with its reason, because no other source carries them. Close the section with one line for each of `simplify`, `review-code`, Final simplify, Correctness review, and Correctness fix review, saying how it ended: ran, failed, or skipped by its tier. For a tier skip, give the step's commit range and the reason from its `final-simplify-tier` or `correctness-fix-tier` entry. Offer to capture any items the user wants to keep for later as `/followup` entries.
+explain-open translates each open or skipped item, and each unanswered decision still in this conversation, into plain English, weighs both sides, and recommends a call. This is the part of the report that needs the user's judgment, so put it right after the stamphog line in a lead section labeled "Before you merge", or "Open items in the merged PR" when the state file records `merge` at HEAD as `merged` or `enqueued`. explain-open reads the saved review artifacts, not the state file, so present the `## Flagged calls`, the declined prompt suggestions, and the `## Held comments` entries yourself in that same lead section, one line each with the recorded reason. The flagged calls come first, because nobody asked the user about them. Calls tagged `merge-blocker` lead them, with the note that they keep the PR from merging until the user answers them. Within them, the `[review]` calls come first, each with the options passed over and what overturning it costs. Present the `deferred` and `dismissed` lines from `## Correctness findings` there too, one line each with its reason, because no other source carries them. Close the section with one line for each of `simplify`, `review-code`, ReviewHog, Final simplify, Correctness review, and Correctness fix review, saying how it ended: ran, failed, or skipped. For ReviewHog, Correctness review, and Correctness fix review, also say how deep the review went and why: the Deep or Standard round from `reviewhog-depth`, and the reasoning effort with the reasons from `correctness-tier` and `correctness-fix-tier`. `review-code` picks its own specialists, so its line names no depth. On posthog/posthog, add a Copilot line: `create-pr` requested its review, and Copilot has no depth setting. For a tier skip, give the step's commit range and the reason from its `final-simplify-tier` or `correctness-fix-tier` entry. Offer to capture any items the user wants to keep for later as `/followup` entries.
 
 Then add the Test plan line, built from `## Test plan run` and the `test-plan-tier` entry. Here `<n>` counts the browser items, which are the items with a `pass`, `fail`, or `not-run` verdict.
 

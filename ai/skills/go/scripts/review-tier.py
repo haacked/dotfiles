@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Decide whether go's fix-commit review, Final simplify, or Test plan runs over a commit range.
+"""Decide whether go's fix-commit review, Final simplify, or Test plan runs over a commit range, and how deep go's reviews go.
 
 For the test-plan purpose, `full` means the change warrants a manual test plan.
+The review-depth purpose never skips. It returns `deep` or `standard`, and each reviewer maps that to its own setting.
 """
 
 import argparse
@@ -13,6 +14,7 @@ import sys
 
 
 FIX_REVIEW_MAX_LINES = 100
+REVIEW_DEPTH_MAX_CODE_LINES = 300
 FINAL_SIMPLIFY_MAX_LINES = 20
 TEST_PLAN_MIN_CODE_LINES = 20
 TEST_PLAN_MIN_COMPONENTS = 3
@@ -223,14 +225,29 @@ def line_counts(base, head):
 
 
 def added_lines(base, head):
+    """Yield (path, line) for each added line.
+
+    The path is None when the diff header quotes it, which git does for unusual characters.
+    """
     in_hunk = False
-    for line in git_diff("--unified=0", "--no-color", base, head).splitlines():
+    path = None
+    # Explicit prefixes keep diff.noprefix and diff.mnemonicPrefix from changing the header.
+    diff = git_diff(
+        "--unified=0", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, head
+    )
+    # str.splitlines also splits on \r, \f, and other separators inside a line, which would hide added text.
+    for line in diff.split("\n"):
         if line.startswith("diff --git "):
             in_hunk = False
+            path = None
         elif line.startswith("@@"):
             in_hunk = True
+        elif not in_hunk and line.startswith("+++ b/"):
+            # Git ends a header path that holds a space with a tab.
+            # Git quotes a path that really ends in a tab, so removing one tab is safe.
+            path = line[len("+++ b/"):].removesuffix("\t")
         elif in_hunk and line.startswith("+"):
-            yield line[1:]
+            yield path, line[1:]
 
 
 def uncertain_reasons(entry, counts):
@@ -311,19 +328,47 @@ def test_plan_tier(entries, counts):
     return "full", file_signals + [cross]
 
 
-def decide(purpose, base, head):
+def review_depth_tier(entries, counts, added, plan_depth):
+    reasons = []
+    code_lines = 0
+    for entry in entries:
+        path = entry["path"]
+        reasons += path_risks(path)
+        reasons += uncertain_reasons(entry, counts)
+        if file_class(path) == "code" and not is_snapshot(path):
+            code_lines += sum(counts.get(path) or (0, 0))
+    # Test scripts often add `rm -rf` to clean up a temp directory, which is not a risk.
+    # A line whose path the diff quoted counts, because its file class is unknown.
+    if any(
+        DATA_DELETION.search(line)
+        for path, line in added
+        if path is None or file_class(path) == "code"
+    ):
+        reasons.append("risky-data-deletion")
+    if code_lines > REVIEW_DEPTH_MAX_CODE_LINES:
+        reasons.append(
+            f"too-large: {code_lines} code lines, over {REVIEW_DEPTH_MAX_CODE_LINES}"
+        )
+    if plan_depth == "deep":
+        reasons.append("plan-depth: deep")
+    return ("deep" if reasons else "standard"), reasons
+
+
+def decide(purpose, base, head, plan_depth="none"):
     result = {"purpose": purpose, "base": base, "head": head}
     try:
         entries = raw_entries(base, head)
         counts = line_counts(base, head)
-        deletions = purpose == "fix-review" and any(
-            DATA_DELETION.search(line) for line in added_lines(base, head)
+        added = (
+            list(added_lines(base, head))
+            if purpose in ("fix-review", "review-depth")
+            else []
         )
     except (subprocess.CalledProcessError, ValueError, IndexError) as error:
         message = getattr(error, "stderr", None) or str(error).encode()
         first_line = message.decode(errors="replace").strip().partition("\n")[0]
         return result | {
-            "tier": "full",
+            "tier": "deep" if purpose == "review-depth" else "full",
             "reasons": [f"uncertain-diff-failed: {first_line}"],
             "stats": {"lines": 0, "files": 0},
         }
@@ -332,6 +377,12 @@ def decide(purpose, base, head):
     if purpose == "test-plan":
         tier, reasons = test_plan_tier(entries, counts)
         return result | {"tier": tier, "reasons": reasons}
+    if purpose == "review-depth":
+        tier, reasons = review_depth_tier(entries, counts, added, plan_depth)
+        return result | {"tier": tier, "reasons": reasons}
+    deletions = purpose == "fix-review" and any(
+        DATA_DELETION.search(line) for _, line in added
+    )
 
     uncertain = []
     risky = []
@@ -368,13 +419,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--purpose",
-        choices=["fix-review", "final-simplify", "test-plan"],
+        choices=["fix-review", "final-simplify", "test-plan", "review-depth"],
         required=True,
     )
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", default="HEAD")
+    parser.add_argument(
+        "--plan-depth",
+        choices=["deep", "standard", "none"],
+        help="review-depth only: the plan's Review depth line, which can raise the depth but never lower it",
+    )
     args = parser.parse_args()
-    print(json.dumps(decide(args.purpose, args.base, args.head)))
+    if args.plan_depth and args.purpose != "review-depth":
+        parser.error("--plan-depth applies only to --purpose review-depth")
+    print(json.dumps(decide(args.purpose, args.base, args.head, args.plan_depth or "none")))
     return 0
 
 
