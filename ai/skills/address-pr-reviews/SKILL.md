@@ -13,7 +13,7 @@ Evaluate a pull request's review feedback interactively: its unresolved inline r
 
 This skill never requests a review from anyone, and never waits for one. It only evaluates comments that already exist on the PR — waiting for in-flight reviews and re-consolidating afterwards belongs to the `wait-for-pr-reviews` skill, which chains this one before and after the wait.
 
-Requires Bash 4+, Git, jq, authenticated `gh` 2.53+, and Python 3.10 or later. The correctness review in Step 5 also needs a signed-in `codex` CLI, or a signed-in `claude` CLI when Codex runs this skill, and it skips itself without one. Resolve `scripts/` and `references/` paths against this skill's directory. PR detection, comment fetching, thread resolution, and both prose passes carry what they need, so they work when only this skill folder is copied into a sandbox.
+Requires Bash 4+, Git, jq, authenticated `gh` 2.53+, and Python 3.10 or later. The correctness review in Step 5 runs on the `codex` CLI when Claude runs this skill and on the `claude` CLI when Codex runs it. Without that CLI it warns and reviews on this harness's own CLI with a different model. Resolve `scripts/` and `references/` paths against this skill's directory. PR detection, comment fetching, thread resolution, and both prose passes carry what they need, so they work when only this skill folder is copied into a sandbox.
 
 `references/plain-writing/` and `references/comment-cleanup/` hold copies of those two skills. Step 3 and Step 5 read the copy rather than invoking the skill, so each pass runs by the same rules whether or not the harness has that skill installed. A relative path written inside a copy resolves against that copy's own directory. The bundled prose rules end with a python3 lint, so a sandbox without python3 leaves that lint unrun: say so in the summary and apply the rules on their own. The step record in Steps 2 and 5 skips itself when no clone is present.
 
@@ -55,7 +55,9 @@ This outputs `{"pr_number", "org", "repo", "head_branch", "head_sha", "error"}`.
 
 Save `PR_NUMBER`, `ORG`, `REPO` (as `<org>/<repo>`), `HEAD_BRANCH`, and `HEAD_SHA`. Resolve the PR once, here. An agent harness checks the PR head out detached, where the detection script resolves the PR from HEAD's commit; once this skill commits a fix, HEAD moves off the PR head and a second lookup finds nothing. Step 5 needs `HEAD_BRANCH` to push.
 
-Abort now if `git rev-parse HEAD` differs from `HEAD_SHA`. An invocation with an explicit PR URL or number can run from a checkout that isn't the PR head — a stale worktree, or one left on unrelated commits — and Step 5's push would then carry that unrelated `HEAD` onto the PR's branch.
+Abort now if `git rev-parse HEAD` differs from `HEAD_SHA`. An invocation with an explicit PR URL or number can run from a checkout that isn't the PR head — a stale worktree, or one left on unrelated commits — and Step 5's push would then carry that unrelated `HEAD` onto the PR's branch. Under `--no-push`, the invoker owns the push and may hold earlier commits it has not pushed, as `wait-for-pr-reviews` does on its second pass. Then abort only when `git merge-base --is-ancestor "$HEAD_SHA" HEAD` fails.
+
+Save `START_SHA=$(git rev-parse HEAD)`. Step 5's correctness review reads `$START_SHA..HEAD`, which holds only the commits this run makes, so a second pass never reviews the first pass's commits again.
 
 ### Step 2: Fetch and Filter Unaddressed Comments
 
@@ -232,15 +234,15 @@ Skip it only if you stopped early without working the comments, which is exactly
 
 ### Correctness review
 
-A second model reviews the commits this run made, `$HEAD_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer is the model that is not running this skill: set `REVIEWER` to `claude` when Codex runs this skill, and to `codex` in every other harness. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
+A second model reviews the commits this run made, `$START_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer is the model that is not running this skill: set `HARNESS` to `codex` when Codex runs this skill and to `claude` in every other harness, and set `REVIEWER` to the other one. When the reviewer's CLI is missing or signed out, the runner reviews on `HARNESS`'s own CLI instead and returns a `warning`. `SESSION_MODEL` is the model this session runs on, such as `claude-sonnet-5-5`, and the runner picks a different model from it. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
 
-`scripts/codex-review.py` is a copy of the `go` skill's correctness review runner. It starts the reviewer in a fresh session on that CLI's strongest model, which the runner names, at max reasoning effort, with skills and plugins turned off. Codex runs in its read-only sandbox. Claude gets only the read and search tools, with the commit log and the diff in its prompt, so it cannot run commands or tests. The runner fails the review when the reviewer edits the checkout or returns findings that do not match the schema.
+`scripts/codex-review.py` is a copy of the `go` skill's correctness review runner. It starts the reviewer in a fresh session on that CLI's strongest model, which the runner names, with skills and plugins turned off. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. Codex runs in its read-only sandbox. Claude gets only the read and search tools, with the commit log and the diff in its prompt, so it cannot run commands or tests. The runner fails the review when the reviewer edits the checkout or returns findings that do not match the schema.
 
 **Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. Under `--no-commit`, run substep 3 below first. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Skip the review in exactly these cases:
 
 - The invoker passed `--no-correctness-review`. The reason is `the invoker reviews these commits`.
 - The checkout carries changes this run did not make. Substep 1 finds them.
-- The runner's `error` says the reviewer's CLI is missing or signed out. Never switch to the other CLI, a subagent, or a review by the harness running this skill instead.
+- The runner's `error` says that both CLIs are missing or signed out. Never review with a subagent or in this session instead.
 - The runner failed twice. The reason is the second `error`.
 
 1. **Commit what the reviewer reads.** The runner reviews commits, and it refuses a checkout with uncommitted changes outside `.notes/`, because the reviewer reads files from disk. Run `git status --porcelain -- . ':(exclude).notes'`. When it lists a file that is not one of this run's staged fixes, skip the review and name that file in the reason. Otherwise, under `--no-commit` only, commit the staged fixes with `git commit --no-verify -m 'Fixes under review' -- <each fixed file>`. That commit exists only for the review, and substep 3 removes it.
@@ -248,15 +250,16 @@ A second model reviews the commits this run made, `$HEAD_SHA..HEAD`, for correct
 2. **Run the review.** From the checkout, resolving the script against this skill's directory:
 
    ```bash
-   python3 scripts/codex-review.py run --reviewer "$REVIEWER" --namespace address-pr-reviews --allow-detached \
-     --pr-url "https://github.com/$REPO/pull/$PR_NUMBER" --base "$HEAD_SHA"
+   python3 scripts/codex-review.py run --reviewer "$REVIEWER" --fallback-reviewer "$HARNESS" \
+     --session-model "$SESSION_MODEL" --effort high --namespace address-pr-reviews --allow-detached \
+     --pr-url "https://github.com/$REPO/pull/$PR_NUMBER" --base "$START_SHA"
    ```
 
-   `--namespace` keeps this review's state in `.notes/address-pr-reviews-codex-review-state.json`, so it never replaces the state of a `go` correctness review in the same checkout. `--allow-detached` accepts the detached checkout an agent harness makes. Start the command with the harness's background or yielding execution support and poll it. A review at max effort can take over 20 minutes, and the runner's default timeout is 90 minutes. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, and base and a clean checkout reuses a finished review.
+   `--namespace` keeps this review's state in `.notes/address-pr-reviews-codex-review-state.json`, so it never replaces the state of a `go` correctness review in the same checkout. `--allow-detached` accepts the detached checkout an agent harness makes. Start the command with the harness's background or yielding execution support and poll it. A review can take 10 minutes or more, and the runner's default timeout is 90 minutes. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, and base and a clean checkout reuses a finished review.
 
-   Go on only when the runner prints `phase: reviewed` without `stale: true`. When its `error` names a missing or signed-out CLI, skip the review. For any other failure, read `error` and `error_log`, then retry once. A second failure skips the review.
+   Go on only when the runner prints `phase: reviewed` without `stale: true`. When its `error` says the fallback also failed, skip the review. For any other failure, read `error` and `error_log`, then retry once. A second failure skips the review.
 
-3. **Remove the review commit.** Under `--no-commit`, run `git reset --soft "$HEAD_SHA"` once the last runner attempt exits, whatever its outcome. HEAD is then the PR head again, and the fixes stay staged for the invoker.
+3. **Remove the review commit.** Under `--no-commit`, run `git reset --soft "$START_SHA"` once the last runner attempt exits, whatever its outcome. HEAD is then where this run started, and the fixes stay staged for the invoker.
 
 4. **Verify and fix.** The parent, not the reviewer, applies the fixes. Read the runner's `findings_file`. For each finding, read the cited code and enough of its callers to confirm the breaking input, and run that input when it is cheap. Sort it as one of:
 
@@ -268,7 +271,9 @@ A second model reviews the commits this run made, `$HEAD_SHA..HEAD`, for correct
 
 5. **Commit the fixes.** When the fixes changed files, apply the `comment-cleanup` rules over them as substep 3 does, `git add` each one again, and run the tests that cover them. Fix failures the fixes introduced. Then commit them by substep 4's rules, which set the message and name each file, or leave them staged under `--no-commit`. The reviewer does not review these fixes again.
 
-Add the review to the summary: which reviewer ran, the count of findings for each verdict, what each fix changed, the reason for each dismissed or deferred finding, and the files whose fixes no reviewer read.
+When the runner's output has a `warning`, the requested reviewer could not run. Open the summary with that `warning` line, word for word and on a line of its own, ahead of the fixed and dismissed counts, so the user installs or signs in to the missing CLI.
+
+Add the review to the summary: which reviewer and model ran, the count of findings for each verdict, what each fix changed, the reason for each dismissed or deferred finding, and the files whose fixes no reviewer read.
 
 ## Security Note
 

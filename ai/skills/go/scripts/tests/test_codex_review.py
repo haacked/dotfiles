@@ -42,7 +42,7 @@ if name == "gh":
     sys.exit(0)
 if name == "claude":
     if args[:2] == ["auth", "status"]:
-        print(json.dumps({"loggedIn": mode != "signed_out"}))
+        print(json.dumps({"loggedIn": mode not in ("signed_out", "claude_signed_out")}))
         sys.exit(0)
     prompt = sys.stdin.read()
     with open(os.environ["REVIEW_TEST_PROMPTS"], "a") as prompts:
@@ -482,6 +482,88 @@ class CodexReviewTests(unittest.TestCase):
 
         self.assertNotEqual(second["run_id"], first["run_id"])
         self.assertEqual(len(self.reviews()), 2)
+
+    def test_effort_reaches_each_reviewer_and_a_new_effort_reviews_again(self):
+        first = self.assert_success(self.run_review("--effort", "high"))
+        second = self.assert_success(self.run_review("--effort", "high"))
+        third = self.assert_success(self.run_review())
+        self.assert_success(self.run_review("--reviewer", "claude", "--effort", "high"))
+
+        self.assertEqual(first["effort"], "high")
+        self.assertEqual(second["run_id"], first["run_id"])
+        self.assertNotEqual(third["run_id"], first["run_id"])
+        codex, codex_max, claude = (review["args"] for review in self.reviews())
+        self.assertIn('model_reasoning_effort="high"', codex)
+        self.assertIn('model_reasoning_effort="max"', codex_max)
+        self.assertEqual(claude[claude.index("--effort") + 1], "high")
+
+    def test_missing_reviewer_falls_back_with_a_warning(self):
+        (self.shims / "codex").unlink()
+
+        state = self.assert_success(self.run_review("--fallback-reviewer", "claude"))
+
+        self.assertEqual(state["reviewer"], "claude")
+        self.assertEqual(state["requested_reviewer"], "codex")
+        self.assertEqual(state["model"], "fable")
+        self.assertTrue(
+            state["warning"].startswith("WARNING: The codex CLI is not installed")
+        )
+        self.assertIn("claude reviewed in its place", state["warning"])
+        again = self.assert_success(self.run_review("--fallback-reviewer", "claude"))
+        self.assertEqual(again["run_id"], state["run_id"])
+
+    def test_signed_out_reviewer_falls_back(self):
+        state = self.assert_success(
+            self.run_review(
+                "--reviewer",
+                "claude",
+                "--fallback-reviewer",
+                "codex",
+                mode="claude_signed_out",
+            )
+        )
+
+        self.assertEqual(state["reviewer"], "codex")
+        self.assertIn("claude is not signed in", state["warning"])
+
+    def test_available_reviewer_ignores_the_fallback(self):
+        state = self.assert_success(self.run_review("--fallback-reviewer", "claude"))
+
+        self.assertEqual(state["reviewer"], "codex")
+        self.assertNotIn("warning", state)
+
+    def test_review_fails_when_the_fallback_is_missing_too(self):
+        (self.shims / "codex").unlink()
+        (self.shims / "claude").unlink()
+
+        state = self.assert_failed(
+            self.run_review("--fallback-reviewer", "claude"),
+            "codex CLI is not installed",
+        )
+
+        self.assertIn(
+            "The fallback also failed: The claude CLI is not installed", state["error"]
+        )
+
+    def test_review_avoids_the_model_the_session_runs_on(self):
+        for reviewer, session, expected in (
+            ("claude", "claude-fable-5-2", "opus"),
+            ("claude", "claude-opus-5-5", "fable"),
+            ("codex", "gpt-6.2-astra", "gpt-5.6-sol"),
+            ("codex", "claude-fable-5-2", "gpt-6.2-astra"),
+        ):
+            with self.subTest(reviewer=reviewer, session=session):
+                self.state_path.unlink(missing_ok=True)
+
+                state = self.assert_success(
+                    self.run_review("--reviewer", reviewer, "--session-model", session)
+                )
+
+                self.assertEqual(state["model"], expected)
+                args = self.reviews()[-1]["args"]
+                self.assertEqual(args[args.index("--model") + 1], expected)
+        fable_args = self.reviews()[0]["args"]
+        self.assertEqual(fable_args[fable_args.index("--fallback-model") + 1], "sonnet")
 
     def test_detached_head_is_refused_unless_allowed(self):
         self.git("checkout", "-q", "--detach")

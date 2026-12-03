@@ -36,11 +36,11 @@ from review_runner import (  # noqa: E402
 
 
 PROMPT_FILE = Path(__file__).resolve().parent / "codex-review-prompt.md"
-# Astra is the strongest Codex model. The review uses it whatever model the Codex config names.
-CODEX_MODEL = "gpt-6.2-astra"
-# Fable is the strongest Claude model. Opus answers when Fable is busy or unavailable.
-CLAUDE_MODEL = "fable"
-CLAUDE_FALLBACK_MODEL = "opus"
+# Each reviewer's models, strongest first. The review uses the first one, whatever model the
+# CLI's config names, unless the session that asks for the review already runs on it.
+# Claude's next model also answers when the chosen one is busy or unavailable.
+CODEX_MODELS = ["gpt-6.2-astra", "gpt-5.6-sol"]
+CLAUDE_MODELS = ["fable", "opus", "sonnet"]
 # Claude gets no Bash, because a git read command such as `git diff --output=<path>` writes files.
 # The prompt carries the commit log and the diff instead, and Claude cannot run the tests.
 CLAUDE_TOOLS = ["Read", "Grep", "Glob"]
@@ -50,7 +50,7 @@ INLINE_DIFF_LIMIT = 300_000
 # Max is the highest effort both CLIs accept.
 # At max, Codex tells the model not to spawn subagents.
 # At ultra, Codex tells the model to delegate to subagents.
-REASONING_EFFORT = "max"
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 SEVERITIES = ["critical", "high", "medium", "low"]
 STATUSES = ["completed", "blocked"]
 FINDING_FIELDS = {
@@ -134,14 +134,14 @@ def status(root, paths):
     return state
 
 
-def codex_command(root, attempt):
+def codex_command(root, attempt, model, effort):
     return [
         "codex",
         "exec",
         "--json",
         "--ephemeral",
         "--model",
-        CODEX_MODEL,
+        model,
         "--sandbox",
         "read-only",
         "--disable",
@@ -153,7 +153,7 @@ def codex_command(root, attempt):
         "-c",
         "skills.include_instructions=false",
         "-c",
-        f'model_reasoning_effort="{REASONING_EFFORT}"',
+        f'model_reasoning_effort="{effort}"',
         "-C",
         str(root),
         "--output-schema",
@@ -164,7 +164,7 @@ def codex_command(root, attempt):
     ]
 
 
-def claude_command(_root, _attempt):
+def claude_command(_root, _attempt, model, effort):
     # --restricted ignores the user's settings files, so their allow rules cannot add a tool.
     # --permission-prompts none denies every tool call outside the read-only list below.
     return [
@@ -182,11 +182,11 @@ def claude_command(_root, _attempt):
         "--strict-mcp-config",
         "--disable-slash-commands",
         "--model",
-        CLAUDE_MODEL,
+        model,
         "--fallback-model",
-        CLAUDE_FALLBACK_MODEL,
+        CLAUDE_MODELS[CLAUDE_MODELS.index(model) + 1],
         "--effort",
-        REASONING_EFFORT,
+        effort,
         "--tools",
         ",".join(CLAUDE_TOOLS),
         "--allowed-tools",
@@ -227,7 +227,7 @@ def claude_review_result(attempt):
 
 REVIEWERS = {
     "codex": {
-        "model": CODEX_MODEL,
+        "models": CODEX_MODELS,
         "command": codex_command,
         "status": ["codex", "login", "status"],
         "signed_in": codex_signed_in,
@@ -235,7 +235,7 @@ REVIEWERS = {
         "result": codex_review_result,
     },
     "claude": {
-        "model": CLAUDE_MODEL,
+        "models": CLAUDE_MODELS,
         "command": claude_command,
         "status": ["claude", "auth", "status"],
         "signed_in": claude_signed_in,
@@ -243,6 +243,33 @@ REVIEWERS = {
         "result": claude_review_result,
     },
 }
+
+
+def review_model(reviewer, session_model):
+    """The reviewer's strongest model, or its next one when the asking session runs on the strongest.
+
+    A review by the model that wrote the change repeats that model's mistakes.
+    """
+    strongest, alternate = REVIEWERS[reviewer]["models"][:2]
+    if session_model and strongest in session_model.lower():
+        return alternate
+    return strongest
+
+
+def available_reviewer(args, environment):
+    """The reviewer to run, and a warning when it is the fallback because the requested CLI cannot run."""
+    try:
+        check_reviewer(args.reviewer, environment)
+        return args.reviewer, None
+    except ValueError as error:
+        fallback = args.fallback_reviewer
+        if not fallback or fallback == args.reviewer:
+            raise
+        try:
+            check_reviewer(fallback, environment)
+        except ValueError as fallback_error:
+            raise ValueError(f"{error}. The fallback also failed: {fallback_error}")
+        return fallback, f"WARNING: {error}. {fallback} reviewed in its place."
 
 
 def check_reviewer(reviewer, environment):
@@ -408,7 +435,9 @@ def run(args, root, paths):
             previous["phase"] == "reviewed"
             and not before["dirty"]
             and previous.get("pr_url") == args.pr_url
-            and previous.get("reviewer", "codex") == args.reviewer
+            and previous.get("requested_reviewer", previous.get("reviewer", "codex"))
+            == args.reviewer
+            and previous.get("effort", "max") == args.effort
             and previous.get("base_sha") == base_sha
             and not mark_stale(previous, root, before, paths)["stale"]
         ):
@@ -436,8 +465,8 @@ def review_attempt(args, root, paths, lock, before, base_sha):
     state = {
         "phase": "running",
         "run_id": run_id,
-        "reviewer": args.reviewer,
-        "model": REVIEWERS[args.reviewer]["model"],
+        "requested_reviewer": args.reviewer,
+        "effort": args.effort,
         "pr_url": args.pr_url,
         "base_sha": base_sha,
         "worktree": str(root),
@@ -455,7 +484,11 @@ def review_attempt(args, root, paths, lock, before, base_sha):
         environment = os.environ.copy()
         for name in PARENT_SESSION_VARIABLES:
             environment.pop(name, None)
-        check_reviewer(args.reviewer, environment)
+        reviewer, warning = available_reviewer(args, environment)
+        model = review_model(reviewer, args.session_model)
+        state.update(reviewer=reviewer, model=model)
+        if warning:
+            state["warning"] = warning
         title, body = pull_request(args.pr_url, environment)
         prompt = build_prompt(
             base_sha,
@@ -463,17 +496,17 @@ def review_attempt(args, root, paths, lock, before, base_sha):
             title,
             body,
             state.get("intent"),
-            change_text(root, args.reviewer, base_sha, before["input_sha"]),
+            change_text(root, reviewer, base_sha, before["input_sha"]),
         )
         save_in_directory(attempt_descriptor, "request.txt", prompt)
-        if args.reviewer == "codex":
+        if reviewer == "codex":
             save_in_directory(attempt_descriptor, "schema.json", SCHEMA)
         with (
             (attempt / "stdout.jsonl").open("w") as stdout,
             (attempt / "stderr.log").open("w") as stderr,
         ):
             process = subprocess.Popen(
-                REVIEWERS[args.reviewer]["command"](root, attempt),
+                REVIEWERS[reviewer]["command"](root, attempt, model, args.effort),
                 cwd=root,
                 env=environment,
                 stdin=subprocess.PIPE,
@@ -491,12 +524,12 @@ def review_attempt(args, root, paths, lock, before, base_sha):
         verify_directory(attempt.parent, attempts_descriptor, "review attempts")
         verify_directory(attempt, attempt_descriptor, "review attempt")
         if process.returncode:
-            raise ValueError(f"{args.reviewer} exited with status {process.returncode}")
+            raise ValueError(f"{reviewer} exited with status {process.returncode}")
         if snapshot(root) != before:
             raise ValueError(
                 "The read-only review changed the checkout; inspect its changes before continuing"
             )
-        result = check_findings(REVIEWERS[args.reviewer]["result"](attempt))
+        result = check_findings(REVIEWERS[reviewer]["result"](attempt))
         findings = json.dumps(result, indent=2) + "\n"
         save_in_directory(attempt_descriptor, "findings.json", findings)
         state.update(
@@ -550,6 +583,16 @@ def main():
         default="codex",
         help="the CLI that reviews: codex, or claude to have Claude review Codex's work",
     )
+    runner.add_argument(
+        "--fallback-reviewer",
+        choices=sorted(REVIEWERS),
+        help="the CLI that reviews, with a warning, when --reviewer's CLI is missing or signed out",
+    )
+    runner.add_argument(
+        "--session-model",
+        help="the model of the session that asks for the review, which the review then avoids",
+    )
+    runner.add_argument("--effort", choices=EFFORTS, default="max")
     runner.add_argument(
         "--allow-detached",
         action="store_true",
