@@ -89,7 +89,7 @@ Persist decisions and references as they arise: the original task or brief, user
 
 `scripts/run-review.py` owns `.notes/go-review-state.json` and per-attempt files under `.notes/go-reviews/`. Do not edit those files to mark work complete. They record the harness, PR, branch, full input SHA, process status, review artifact, and output fingerprint. The runner saves `running` before launching and `reviewed` only after validating a successful completion and copying the review artifact. `reviewed` means fixes await parent validation, not that the Review step is finished. Keep these files until the pipeline finishes; they let a fresh parent recover without the child conversation.
 
-`scripts/correctness-review.py` owns `.notes/go-correctness-review-state.json` and per-attempt files under `.notes/go-correctness-reviews/` in the same way. A review that an older runner left under the `go-codex-review` names still counts until a new review starts. `reviewed` means its findings in `findings.json` await the parent's verification. The parent's uncommitted fixes do not make that result stale, but a new commit does.
+`scripts/correctness-review.py` owns `.notes/go-correctness-review-state.json` and per-attempt files under `.notes/go-correctness-reviews/` in the same way. When only a review under the `go-codex-review` names exists, `status` reports it and `run` reuses it while HEAD, the branch, and its findings are unchanged. The next new review writes the new names. `reviewed` means its findings in `findings.json` await the parent's verification. The parent's uncommitted fixes do not make that result stale, but a new commit does.
 
 ## Steps
 

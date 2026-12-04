@@ -447,14 +447,14 @@ def resolve_base(root, base, head):
     return sha
 
 
-def run(args, root, paths, recorded):
+def run(args, root, paths, legacy, recorded):
     paths.notes.mkdir(exist_ok=True)
     with open_lock(paths.notes, paths.lock.name) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("A review is already running in this worktree")
-        if recorded is not paths and locked(recorded.lock):
+        if locked(legacy.lock):
             raise ValueError("A review is already running in this worktree")
         previous = read_state(recorded.state)
         if previous["phase"] == "running" and process_exists(previous.get("child_pid")):
@@ -658,7 +658,7 @@ def main():
             result = status(root, recorded)
         else:
             signal.signal(signal.SIGTERM, interrupt)
-            result = run(args, root, paths, recorded)
+            result = run(args, root, paths, legacy, recorded)
         print(json.dumps(result))
         return 1 if args.action == "run" and result["phase"] != "reviewed" else 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:

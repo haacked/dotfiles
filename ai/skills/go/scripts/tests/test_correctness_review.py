@@ -801,11 +801,19 @@ class CorrectnessReviewTests(unittest.TestCase):
         )
         self.assert_refused(self.run_review(), "still running")
 
+    def test_a_held_legacy_lock_blocks_a_new_review_before_any_state_exists(self):
+        notes = self.repo / ".notes"
+        notes.mkdir()
+        with (notes / "go-codex-review.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            self.assert_refused(self.run_review(), "already running")
+
     def test_status_finds_an_attempt_by_run_id_under_either_name(self):
         legacy = self.assert_success(self.run_review())
         self.make_legacy(legacy)
         self.commit("fixed\n", "Fix the value")
-        current = self.assert_success(self.run_review())
+        current = self.assert_success(self.run_review("--reviewer", "claude"))
 
         for state in (legacy, current):
             with self.subTest(state["run_id"]):
@@ -813,6 +821,7 @@ class CorrectnessReviewTests(unittest.TestCase):
 
                 self.assertEqual(found["run_id"], state["run_id"])
                 self.assertEqual(found["input_sha"], state["input_sha"])
+                self.assertEqual(found["reviewer"], state["reviewer"])
         for run_id, message in (
             ("00000000-0000-4000-8000-000000000000", "No review attempt"),
             ("../escape", "not a review run id"),
