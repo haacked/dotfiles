@@ -1,6 +1,6 @@
 # Test plan run
 
-This file continues the Test plan step of the `go` skill's `SKILL.md`. "The position table" means the table in that file's Determine position step. `GO_SKILL_DIR` is the skill directory that `SKILL.md` defines.
+This file continues the Test plan step of the `go` skill's `SKILL.md`. "The position table" means the rules of `scripts/go-position.py`, and `go-position.py --after test-plan` prints the first later step that it lists as missing or stale. `GO_SKILL_DIR` is the skill directory that `SKILL.md` defines.
 
 In this file, `<sha>` is `git rev-parse --short HEAD`, `<full sha>` is `git rev-parse HEAD`, and `<dir>` is `.notes/go-test-plan/<sha>`. `/go` keeps `.notes/` out of Git, so nothing here makes the tree dirty. The step never creates or deletes a devbox. It stops a box only when it started that box, and it never touches the user's main box.
 
@@ -156,5 +156,5 @@ Replace each `|` in a cell with `\|`, and each line break with a space. Link a s
    - Replace the `## Test plan run` section at the end of the state file. It holds the outcome, the `test-plan-tier` decision, `<dir>`, the workspace and URL when there were any, `unmirrored_paths` when it was not empty, whether `up` seeded demo data, one line per item with its verdict, evidence, and screenshot path, the `manual` reason, the `not-run` reason and unblock, and the teardown note.
    - Record `- test-plan: <sha> <outcome>`.
    - Remove the `report` entry, because the Test plan result is a new item to report.
-   - Clear `next-action`, and set `active-stage` to the first step after Test plan that the position table lists as missing or stale.
+   - Clear `next-action`, and set `active-stage` to the first step after Test plan that the position table lists as missing or stale. This write removes `report`, but the script reads the file before the write. So when the script prints `Request stamphog`, use it, and otherwise use `Report`.
 3. Continue at that step without ending the turn. A `stamphog` entry already at HEAD keeps its verdict, so the step does not remove and re-add the `stamphog` label. Merge runs again when its entry reads `refused`. Report always runs again.

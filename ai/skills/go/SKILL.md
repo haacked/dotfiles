@@ -139,54 +139,24 @@ Substitute the default branch for `<default>`. In this step, the branch's commit
 
 **Work branch guard.** If HEAD is detached or the current branch is the repo's default branch, create and switch to `haacked/$SLUG` before anything commits — uncommitted work carries over with the checkout. If the default branch also had local commits its upstream lacks, they're on the new branch now; point the default branch back at its upstream (`git branch -f <default> origin/<default>`) so the work lives only on the feature branch, and say so in the position report. A branch created here has no PR yet — leave `pr` pending regardless of what the earlier lookup returned.
 
-**Compute the resume point.** If `ci-started`, `ci`, `test-plan`, `stamphog`, and `report` all equal current HEAD (`ci` only when `SKIP_CI` is false, `test-plan` with any outcome but `not-run`, and `stamphog` may read `skipped` or end in `codeowners` but not in `ci-pending`), `merge` is satisfied by the Merge row of the table below when `MERGE_PR` is true, and the working tree is clean, give the Final status message and stop. Unless `stamphog` reads `skipped` or ends in `codeowners`, first read the newest `stamphog[bot]` review at HEAD once, without requesting or waiting, and report it in place of the saved outcome when it differs. Re-adding the label after a WAIT or an ERROR can produce an approval at the same HEAD. When it ends in `codeowners`, run only the `code-owners.py` command from the Code-owner check section of [references/stamphog.md](references/stamphog.md), record nothing, and do not follow that section's routing. When it exits nonzero, report its error next to the saved outcome and say that the pending owners could not be refreshed. Read `reviewDecision` once instead, and report the code owners' review in place of the saved outcome when it differs.
+**Compute the resume point.** Run the position script from the worktree. It reads `MERGE_PR`, `SKIP_CI`, and `SKIP_REVIEWHOG` from the header's `merge-pr`, `skip-ci`, and `skip-reviewhog`, so write them back first:
 
-Otherwise run `python3 "$GO_SKILL_DIR/scripts/run-review.py" status` from the worktree, resolving the script against this skill's directory. A running review takes precedence: wait for it before editing or launching another review.
+```bash
+python3 "$GO_SKILL_DIR/scripts/go-position.py"
+```
 
-When `active-stage` is `final-simplify` and HEAD is still the `reviews-addressed` sha, or a single `Simplify review fixes` commit on top of it, the Final simplify step stopped partway. Resume inside it, ahead of the Review step's checks and the table below. When HEAD is anywhere else, something other than Final simplify moved it, so ignore `active-stage`.
+It reads the state file, Git, both runners' `status`, and GitHub where a rule needs it, changes nothing, and prints JSON. Its docstring lists every rule, and those rules are the position table that other steps name. Exit 1 means it could not read an input, and `error` says which. Resolve that and run it again; never guess a position.
 
-- A dirty tree holds Final simplify's uncommitted fixes. Continue at its comment cleanup, tests, and commit, then its bookkeeping.
-- A clean tree with HEAD on the `Simplify review fixes` commit means the commit landed but the bookkeeping did not. Go straight to the bookkeeping, because rerunning `simplify` would read that commit and could add another.
-- A clean tree with HEAD still at the `reviews-addressed` sha reruns Final simplify from the start.
+- `next: null`: no state file records this branch. Infer one as Resuming without a state file describes, then run the script again.
+- `actions`: do each one before entering the step. When one says to run the script again, do so and follow the new answer.
+- `handback`: judgments the script leaves to you, such as whether Report must run again for open items added since it ran.
+- `next: "stop"`: the PR is closed or merged. Report it and stop, because this branch is finished.
+- `next: "Final status"`: every step is recorded at HEAD. Give the Final status message and stop.
+- Any other `next` names the step to resume at, and `reason` says why. A non-null `substep` enters that step partway: `wait` blocks on the running review, and no other review launches and nothing edits the checkout meanwhile. `inspect-failure` inspects the runner's `error`, its logs, and the partial edits, preserves those edits, and leaves the step incomplete until the failure is resolved. `repairs-bookkeeping` is Wait for CI's **Repairs move HEAD** bookkeeping. For `commit`, `bookkeeping`, `verify-and-fix`, `validate-review-fixes`, and `commit-review-fixes`, `reason` names the point in the step to continue from.
 
-When `active-stage` is `correctness-review` or `correctness-fix-review`, that step stopped partway. Resume inside it, ahead of the table below, because its fix commit leaves the earlier entries behind HEAD. Read `python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status`:
+`--after <step>`, with a step heading in kebab case such as `test-plan` or `wait-for-ci`, prints the first later step that the position table lists as missing or stale, or `Final status` when none is. Where another step continues at the first step after it, or the first later step, that the position table lists, run `go-position.py --after <that step>`. Where it continues at the first step the table lists, with no step to start after, run `go-position.py` without `--after`.
 
-- `phase: running` means a correctness review is still running. Wait for it.
-- `phase: reviewed` with `stale: false` resumes at the step's verify-and-fix substep, even when the parent's fixes leave the tree dirty. `## Correctness findings` in the state file says which findings already have a verdict. When `active-stage` is `correctness-review`, first record the status's `run_id` as `correctness-run`, because the run may have finished after the parent stopped.
-- A clean tree with HEAD on the step's commit (`Address correctness review findings` for Correctness review, `Address findings in correctness fixes` for Correctness fix review) whose parent is the runner's `input_sha` means the commit landed but the bookkeeping did not. Run `log-step-done.sh correctness-review`, then go straight to the step's bookkeeping.
-- A failed or interrupted run requires inspecting its `error`, its `error_log`, and any partial fixes, as the Review step's failure handling describes.
-- Anything else, such as a runner that still holds the earlier step's run, means the step stopped before its review launched. Start the step over.
-
-When `active-stage` is `wait-for-ci`, `next-action` is `watch-ci`, the tree is clean, and `ci-started` is an ancestor of HEAD but not HEAD itself, the CI route may have committed a repair and the run stopped before Wait for CI's bookkeeping. Run that step's **Repairs move HEAD** bookkeeping first, then compute the resume point from the table below. Without this rule the review entries would sit behind HEAD, and the resume would send the run back to Review over a CI repair.
-
-When the Review step is incomplete, check its saved substep before the table below:
-
-- Resume `commit-review-fixes` only when the saved review run ID matches, the validated SHA and branch match `current_sha` and `current_branch`, the validated fingerprint matches `current_fingerprint`, and `artifact_valid` is true.
-- Otherwise, a `reviewed` result with `stale: false` resumes at validation, even when its saved fixes leave the tree dirty.
-- A stale, failed, or interrupted result requires inspecting diagnostics and partial edits. Preserve those edits and leave review incomplete until the failure is resolved.
-
-Otherwise the resume point is the first step in pipeline order that is missing from the state file or stale:
-
-| Step (state key) | Done when | Stale when |
-| --- | --- | --- |
-| Plan (`plan`) | `plan:` recorded, or `implement` is done | never |
-| Implement (`implement`) | entry present | never |
-| Quality passes (`simplify-commit`) | sha recorded and the tree is clean | tree is dirty, unless it holds Final simplify's uncommitted fixes or a `reviewed` review run's saved fixes, which the rules above resume in their own steps |
-| Open the PR (`pr`) | number recorded, or an open PR exists on the branch | PR closed or merged → report it and stop; this branch is finished |
-| Request ReviewHog (`reviewhog-requested`) | sha recorded or `skipped`, or `check-pending-reviews.sh` reports `reviewhog` pending (a round is in flight) | HEAD has moved since the request and no round is in flight — a round in flight wins over HEAD-moved; never re-request into a running round. One trigger comment buys one round at one head, so new commits need a fresh comment |
-| Review (`review-code`) | sha equals current HEAD | HEAD has moved since the last pass |
-| Address reviews (`reviews-addressed`) | sha equals current HEAD | HEAD has moved |
-| Final simplify (`final-simplify`) | sha equals current HEAD | HEAD has moved |
-| Correctness review (`correctness-review`) | sha equals current HEAD | HEAD has moved |
-| Correctness fix review (`correctness-fix-review`) | sha equals current HEAD | HEAD has moved |
-| CI (`ci-started`) | sha equals current HEAD | HEAD has moved |
-| Test plan (`test-plan`) | sha equals current HEAD and the outcome is not `not-run` | HEAD has moved, or the outcome is `not-run`, so a later `/go` tries again once its cause is gone |
-| Request stamphog (`stamphog`) | sha equals current HEAD, with or without a trailing `codeowners` or `ci-pending`, or `skipped` | HEAD has moved since the verdict; `skipped` never goes stale |
-| Report (`report`) | sha equals current HEAD | HEAD has moved or new open items remain unreported |
-| Wait for CI (`ci`) | `SKIP_CI` is true, or sha equals current HEAD and `stamphog` does not end in `ci-pending` | HEAD has moved, or `stamphog` ends in `ci-pending` |
-| Merge (`merge`) | `MERGE_PR` is false, the entry reads `merged` at current HEAD, or it reads `enqueued` at current HEAD and the PR has merged or is still queued: `gh api graphql -f query='query{repository(owner:"<owner>",name:"<repo>"){pullRequest(number:<pr>){state isInMergeQueue}}}'` reads `MERGED` or `isInMergeQueue: true`, or `ci-queue-status.sh` reports `landed`, `testing`, or `blocked` with `blocked_reason` `waiting` | HEAD has moved, the entry reads `refused` because an approval may have arrived since, or an `enqueued` PR left the queue without merging, so the Merge step runs again and reports what the queue says now |
-
-Report the position to the user as a short checklist before continuing: ✓ done (with its sha or PR number), → resume point (with why it's pending or stale), · not yet run. Where a step's state came from the command log rather than the state file, say so on its line, so the user can tell a recorded run from an inferred one. Then run linearly from the resume point; every later step executes as normal. There are two exceptions. The Test plan step ends by continuing at the first later step that this table lists as missing or stale, and it alone removes its `## Blocked` entry. Wait for CI ends where its **CI green** paragraph says, or at Merge when `SKIP_CI` is true.
+Report the position to the user as the script's `steps` checklist: ✓ done (with its sha or PR number), → the resume point (with `reason`), · not yet run. Where a step's state came from the command log rather than the state file, say so on its line, so the user can tell a recorded run from an inferred one. Then run linearly from the resume point; every later step executes as normal. There are two exceptions. The Test plan step ends by continuing at the first later step that the position table lists as missing or stale, and it alone removes its `## Blocked` entry. Wait for CI ends where its **CI green** paragraph says, or at Merge when `SKIP_CI` is true.
 
 ### Plan
 
@@ -396,7 +366,7 @@ Skill("comment-cleanup")
 
 Append anything it hands back for the author's call to the state file's `## Held comments` section, the same way the Quality passes step does.
 
-After comment cleanup, run the test suite. Fix failures introduced by the review before proceeding. Read the runner status and save its run ID, `current_sha`, `current_branch`, and `current_fingerprint` as the validation evidence, along with `next-action: commit-review-fixes`. Then commit the fixes and defer the push to `wait-for-pr-reviews` at the end of Address reviews. Other reviewers watching the PR may retrigger on pushes:
+After comment cleanup, run the test suite. Fix failures introduced by the review before proceeding. Read the runner status and save its `run_id`, `current_sha`, `current_branch`, and `current_fingerprint` in the header as `review-run`, `review-validated-sha`, `review-validated-branch`, and `review-validated-fingerprint`, the validation evidence that the position script checks, along with `next-action: commit-review-fixes`. Then commit the fixes and defer the push to `wait-for-pr-reviews` at the end of Address reviews. Other reviewers watching the PR may retrigger on pushes:
 
 ```text
 Skill("commit", args: "--force Address review findings")
