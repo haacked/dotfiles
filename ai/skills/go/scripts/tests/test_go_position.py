@@ -319,7 +319,7 @@ class PositionTest(unittest.TestCase):
         header = {"active-stage": "review-code", "next-action": next_action, **kwargs.pop("header", {})}
         return facts(entries_before("review-code"), header=header, **kwargs)
 
-    REVIEWED = {"phase": "reviewed", "stale": False, "run_id": RUN, "branch": "feature", "artifact_valid": True, "current_sha": HEAD, "current_branch": "feature", "current_fingerprint": "f1"}
+    REVIEWED = {"phase": "reviewed", "stale": False, "run_id": RUN, "branch": "feature", "pr_url": "https://github.com/o/r/pull/7", "artifact_valid": True, "current_sha": HEAD, "current_branch": "feature", "current_fingerprint": "f1"}
     EVIDENCE = {"review-run": RUN, "review-validated-sha": HEAD, "review-validated-branch": "feature", "review-validated-fingerprint": "f1"}
     LANDED_HEADER = dict(EVIDENCE, **{"review-validated-sha": PARENT})
     LANDED_REVIEW = dict(REVIEWED, stale=True, input_sha=PARENT, current_sha=HEAD)
@@ -379,6 +379,18 @@ class PositionTest(unittest.TestCase):
         self.assert_next(facts({}, header={"plan": "pending"}, review=self.REVIEWED), "Plan")
         self.assert_next(facts({}, header={"plan": "pending"}, review=self.REVIEWED, dirty=True), "Plan")
         self.assert_next(facts({"implement": "done"}, header={"plan": "brief", "simplify-scope": "branch"}, review=self.REVIEWED), "Quality passes")
+
+    def test_review_for_another_pr_is_not_validated(self):
+        data = facts(entries_before("review-code"), review=dict(self.REVIEWED, pr_url="https://github.com/o/r/pull/5"), dirty=True)
+        self.assert_next(data, "Quality passes")
+
+    def test_review_fixes_resume_while_reviewhog_round_is_unrecorded(self):
+        data = facts(entries_before("reviewhog-requested"), review=self.REVIEWED, dirty=True)
+        self.assert_next(data, "Review", "validate-review-fixes")
+
+    def test_other_branch_result_with_a_dirty_tree_needs_inspection(self):
+        other = dict(self.REVIEWED, stale=True, input_sha=HEAD, branch="other")
+        self.assert_next(self.review("run-review", review=other, dirty=True), "Review", "inspect-failure")
 
     def test_earlier_task_review_does_not_skip_open_the_pr(self):
         entries = {"implement": "done", "simplify-commit": H}
@@ -467,9 +479,10 @@ class PositionTest(unittest.TestCase):
         self.assertNotIn("merged_or_queued", github.calls)
         self.assertIn("· Merge (unchecked: enqueued, and the queue was not read)", result["steps"])
 
-    def test_null_graphql_pull_request_raises_input_error(self):
-        with self.assertRaises(go_position.InputError):
-            decide(facts(done_entries(merge=f"{H} enqueued")), github=real_github({"data": {"repository": {"pullRequest": None}}}), merge_pr=True)
+    def test_malformed_graphql_reply_raises_input_error(self):
+        for reply in ({"data": {"repository": {"pullRequest": None}}}, {"data": {"repository": ["unavailable"]}}, ["unavailable"]):
+            with self.subTest(reply=reply), self.assertRaises(go_position.InputError):
+                decide(facts(done_entries(merge=f"{H} enqueued")), github=real_github(reply), merge_pr=True)
 
     def test_empty_entries_count_as_missing(self):
         self.assert_next(facts({"implement": ""}), "Implement")

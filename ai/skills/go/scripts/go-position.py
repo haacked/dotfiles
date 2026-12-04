@@ -124,7 +124,6 @@ SIMPLIFY_COMMIT = "Simplify review fixes"
 REVIEW_COMMIT = "Address review findings"
 QUEUED_STATES = {"landed", "testing"}
 TEST_PLAN_OUTCOMES = {"skipped", "manual", "passed", "failed", "not-run"}
-REVIEW_PREREQUISITES = ("simplify-commit", "pr", "reviewhog-requested")
 MERGE_STATE_QUERY = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state isInMergeQueue } } }"
 
 
@@ -287,8 +286,11 @@ class Position:
         return "stale", "the PR left the merge queue without merging"
 
     def review_fixes_in_tree(self):
-        # A new cycle can find the earlier task's review still fresh. Review cannot have run in this cycle before the steps ahead of it.
-        return all(self.entries.get(key) for key in REVIEW_PREREQUISITES) and fresh(self.facts["review"])
+        # A new cycle can find the earlier task's review still fresh. Review cannot have run in this cycle before Quality passes, and its result must be for this PR.
+        review = self.facts["review"]
+        pr = self.entries.get("pr")
+        ours = bool(pr) and (review.get("pr_url") or "").rstrip("/").endswith(f"/pull/{pr}")
+        return bool(self.entries.get("simplify-commit")) and ours and fresh(review)
 
     def table(self, start=0):
         """Returns (index of the first row that is not done, its state, why), or None."""
@@ -452,7 +454,7 @@ class Position:
         if fresh(review):
             return self.result("Review", "validate-review-fixes", "the review finished and is not stale")
         # run-review.py refuses some launches before it saves running. The earlier pass's result, or another branch's, then stays in place.
-        other_branch = review.get("branch") != self.facts["branch"]
+        other_branch = review.get("branch") != self.facts["branch"] and not self.facts["dirty"]
         earlier_pass = review.get("run_id") == self.header.get("review-run") and review.get("input_sha") != self.facts["head"]
         if action == "run-review" and reviewed and (other_branch or earlier_pass):
             return None
@@ -527,8 +529,9 @@ class GitHub:
             ["gh", "api", "graphql", "-f", f"query={MERGE_STATE_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"],
             "the PR's merge state",
         )
-        pr = ((data or {}).get("data") or {}).get("repository") or {}
-        pr = pr.get("pullRequest")
+        pr = data
+        for key in ("data", "repository", "pullRequest"):
+            pr = pr.get(key) if isinstance(pr, dict) else None
         if not isinstance(pr, dict):
             raise InputError("could not read the PR's merge state: GraphQL returned no pull request")
         if pr["state"] == "MERGED" or pr["isInMergeQueue"]:
