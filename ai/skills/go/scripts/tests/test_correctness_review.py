@@ -733,7 +733,7 @@ class CorrectnessReviewTests(unittest.TestCase):
             self.assert_refused(self.run_review(), "already running")
 
     def make_legacy(self, state):
-        """Moves a finished review to the names the runner used before the rename."""
+        """Moves a finished review to the legacy names under .notes."""
         notes = self.repo / ".notes"
         current, legacy = "go-correctness-review", "go-codex-review"
         (notes / f"{current}s").rename(notes / f"{legacy}s")

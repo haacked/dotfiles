@@ -33,6 +33,7 @@ from review_runner import (  # noqa: E402
     save_in_directory,
     snapshot,
     stop_process,
+    valid_run_id,
     verify_directory,
 )
 
@@ -87,6 +88,7 @@ SCHEMA = {
 }
 
 
+PREFIX = "correctness-review"
 # The runner wrote its files under this name before it ran reviewers other than Codex.
 LEGACY_PREFIX = "codex-review"
 
@@ -97,7 +99,7 @@ class Paths:
     Each caller has its own state, lock, and attempts, so one caller's review never replaces another's.
     """
 
-    def __init__(self, notes, namespace, prefix="correctness-review"):
+    def __init__(self, notes, namespace, prefix):
         self.notes = notes
         self.state = notes / f"{namespace}-{prefix}-state.json"
         self.lock = notes / f"{namespace}-{prefix}.lock"
@@ -105,24 +107,21 @@ class Paths:
 
 
 def review_paths(notes, namespace):
-    """The paths a new review writes, and the paths the last review wrote.
+    """The paths a new review writes, the legacy paths, and the paths the last review wrote.
 
     The last review used the legacy names when only a legacy state file exists.
     Its state records absolute paths under those names, so its files stay where they are.
     """
-    current = Paths(notes, namespace)
+    current = Paths(notes, namespace, PREFIX)
     legacy = Paths(notes, namespace, LEGACY_PREFIX)
     if not current.state.exists() and legacy.state.exists():
-        return current, legacy
-    return current, current
+        return current, legacy, legacy
+    return current, legacy, current
 
 
-def attempt_state(paths, run_id):
-    """The state of one review attempt, looked up by its run id under either name."""
-    try:
-        if str(uuid.UUID(run_id)) != run_id:
-            raise ValueError
-    except ValueError:
+def attempt_state(run_id, *paths):
+    """The state of one review attempt, looked up by its run id under each of paths."""
+    if not valid_run_id(run_id):
         raise ValueError(f"--run {run_id} is not a review run id")
     for candidate in paths:
         path = candidate.notes / candidate.attempts / run_id / "state.json"
@@ -652,11 +651,9 @@ def main():
         notes = root / ".notes"
         if notes.is_symlink():
             raise ValueError("The review notes directory must not be a symlink")
-        paths, recorded = review_paths(notes, args.namespace)
+        paths, legacy, recorded = review_paths(notes, args.namespace)
         if args.action == "status" and args.run is not None:
-            result = attempt_state(
-                (paths, Paths(notes, args.namespace, LEGACY_PREFIX)), args.run
-            )
+            result = attempt_state(args.run, paths, legacy)
         elif args.action == "status":
             result = status(root, recorded)
         else:
