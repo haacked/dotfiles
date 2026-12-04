@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compute where a /go run resumes, from .notes/go-state.md, git, both review runners, and GitHub.
 
-The script is read-only. It reads the header's merge-pr and skip-ci fields,
-which Determine position writes before it runs. It prints one JSON object and exits 0 when it computed a
+The script is read-only. It reads the header's merge-pr, skip-ci, and
+skip-reviewhog fields, which Determine position writes before it runs. It prints one JSON object and exits 0 when it computed a
 position, 1 when an input could not be read, and 2 on a usage error:
 
   next      the heading of the step to resume at, "Final status", "stop" when the
@@ -52,7 +52,8 @@ The rules apply in this order. The first one that matches decides.
                                           tree is a reviewed review run's saved fixes
    Open the PR (pr)                       the recorded PR, or an open PR on the branch, is open;
                                           a closed or merged PR stops the run
-   Request ReviewHog (reviewhog-requested) skipped, at HEAD, or a ReviewHog round in flight
+   Request ReviewHog (reviewhog-requested) skipped, at HEAD, or (without skip-reviewhog) a
+                                          ReviewHog round in flight
    Review (review-code)                   at HEAD
    Address reviews (reviews-addressed)    at HEAD
    Final simplify (final-simplify)        at HEAD
@@ -159,8 +160,9 @@ def sha_token(value):
 
 
 def suffix(value):
-    parts = (value or "").split(" ", 1)
-    return parts[1].strip() if len(parts) > 1 else ""
+    # The model sometimes writes a note after the outcome word, such as "merged (by the user)".
+    parts = (value or "").split()
+    return parts[1] if len(parts) > 1 else ""
 
 
 class Position:
@@ -210,7 +212,7 @@ class Position:
 
         tree_owned means a step that stopped partway holds the uncommitted edits.
         """
-        heading, key = STEPS[index]
+        key = STEPS[index][1]
         value = self.entries.get(key)
         if key == "plan":
             plan = self.header.get("plan", "")

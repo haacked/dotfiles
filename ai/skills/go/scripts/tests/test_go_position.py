@@ -87,7 +87,8 @@ def real_github(*replies, pr=OPEN_PR):
     if pr is not None:
         github.pr = lambda number=None: pr
     answers = iter(replies)
-    github.run = lambda command, what: next(answers)
+    github.commands = []
+    github.run = lambda command, what: (github.commands.append(command), next(answers))[1]
     return github
 
 
@@ -186,6 +187,15 @@ class PositionTest(unittest.TestCase):
     def test_codeowners_stamphog_counts_and_refreshes_through_code_owners(self):
         result, _ = self.assert_next(facts(done_entries(stamphog=f"{H} codeowners")), "Final status")
         self.assertIn("code-owners.py", result["actions"][0])
+
+    def test_a_note_after_the_outcome_word_keeps_the_outcome(self):
+        self.assert_next(facts(done_entries(test_plan=f"{H} not-run (devbox down)")), "Test plan")
+        self.assert_next(facts(done_entries(stamphog=f"{H} ci-pending (CI still running)")), "Wait for CI")
+        result, _ = self.assert_next(facts(done_entries(stamphog=f"{H} codeowners (two teams)")), "Final status")
+        self.assertIn("code-owners.py", result["actions"][0])
+        self.assert_next(facts(done_entries(merge=f"{H} enqueued (position 2)")), "Final status", merge_pr=True, github=FakeGitHub(queued=True))
+        result, _ = self.assert_next(facts(done_entries(ci=None, stamphog=f"{H} ci-pending (x)", merge=f"{H} merged (by the user)")), "Final status", skip_ci=True, merge_pr=True)
+        self.assertIn("no later step", result["reason"])
 
     def test_report_at_head_hands_back_new_open_items(self):
         result, _ = decide(facts())
@@ -488,13 +498,19 @@ class PositionTest(unittest.TestCase):
         )
         for reply, queue, step in cases:
             with self.subTest(reply=reply, queue=queue):
-                self.assert_next(facts(done_entries(merge=f"{H} enqueued")), step, merge_pr=True, github=real_github(reply, queue))
+                github = real_github(reply, queue)
+                self.assert_next(facts(done_entries(merge=f"{H} enqueued")), step, merge_pr=True, github=github)
+                graphql_command = github.commands[0]
+                self.assertEqual(graphql_command[graphql_command.index("number=7") - 1], "-F")
+                if queue is not None:
+                    self.assertEqual(github.commands[1][-2:], ["7", "o/r"])
 
     def test_reviewhog_in_flight_matches_only_reviewhog(self):
         for reviewer, step in (("copilot", "Request ReviewHog"), ("reviewhog", "Review")):
             with self.subTest(reviewer=reviewer):
                 github = real_github({"pending": [{"reviewer": reviewer}]})
                 self.assert_next(facts(entries_before("review-code", reviewhog_requested=O)), step, github=github)
+                self.assertEqual(github.commands[0][-2:], ["o/r", "7"])
 
     def test_unrecorded_pr_is_found_on_the_branch(self):
         github = real_github([OPEN_PR], {"pending": []}, pr=None)
@@ -672,8 +688,12 @@ class EndToEndTest(unittest.TestCase):
 
     def test_correctness_stage_reads_the_correctness_runner(self):
         self.write_state({"implement": "done", "simplify-commit": self.head[:7], "pr": "7"}, header=["active-stage: correctness-review"])
+        runner_state = self.repo / ".notes/go-correctness-review-state.json"
+        runner_state.write_text(json.dumps({"phase": "failed", "run_id": "0b6e4c2a-5d1f-4e8b-9a3c-7f2d1e6b8a40", "error": "seeded"}))
+        self.addCleanup(runner_state.unlink, missing_ok=True)
         code, result = self.run_script()
-        self.assertEqual((code, result.get("next")), (0, "Correctness review"), result)
+        self.assertEqual((code, result["next"], result["substep"]), (0, "Correctness review", "inspect-failure"), result)
+        self.assertIn("seeded", result["reason"])
 
     def test_ci_repair_ancestry_is_read_from_git(self):
         self.write_state({"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "ci-started": self.old[:7]})
