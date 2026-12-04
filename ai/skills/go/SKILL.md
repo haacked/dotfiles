@@ -547,7 +547,7 @@ Proceed only when the runner reports `phase: reviewed` without `stale: true`. Re
 
 Before editing any code, write each verdict under a `## Correctness findings` section at the end of the state file, one line each: `- <first 8 characters of run_id>#<n> <verdict> <file>:<line> <title>: <reason>`. A resume does not verify a finding again once it has a line, but it still fixes every finding whose line reads `confirmed`. Fix each confirmed finding under Judgment calls and Smallest complete change. A finding that shows one breaking input stands for every input that reaches the same code, so fix and test them together, and add a test that fails without the fix. Change the line's verdict to `fixed` when its fix is in.
 
-When the fixes changed the tree, run the default `comment-cleanup` over them, append what it holds back to `## Held comments`, and run the test suite. Fix failures the fixes introduced. Save `next-action: commit-correctness-fixes`, then commit with `Skill("commit", args: "--force Address correctness review findings")` and leave the push to the CI step. Then record that the review finished:
+When the fixes changed the tree, run the default `comment-cleanup` over them, append what it holds back to `## Held comments`, and run the test suite. Fix failures the fixes introduced. Save `next-action: commit-correctness-fixes` and `correctness-fixed-by: $SESSION_MODEL` in the header, then commit with `Skill("commit", args: "--force Address correctness review findings")` and leave the push to the CI step. Then record that the review finished:
 
 ```bash
 ~/.dotfiles/ai/bin/log-step-done.sh correctness-review
@@ -563,10 +563,11 @@ The same reviewer reviews only the commit that Correctness review made, once. Sa
 CORRECTNESS_INPUT_SHA=$(jq -r .input_sha ".notes/go-codex-reviews/$CORRECTNESS_RUN/state.json")
 ```
 
-`$CORRECTNESS_RUN` is the header's `correctness-run`. The fix review keeps that run's reviewer, so a resume in the other harness does not have the fixes reviewed by the model that wrote them. `--session-model` still names the current session, which covers a resume that switched harness before the fixes were written:
+`$CORRECTNESS_RUN` is the header's `correctness-run`. The fix review keeps that run's reviewer, so a resume in the other harness does not have the fixes reviewed by the model that wrote them. Pass the model that wrote the fixes as `--session-model`. That is the header's `correctness-fixed-by`, because a resume can run the fix review in a session other than the one that fixed the findings:
 
 ```bash
 REVIEWER=$(jq -r '.reviewer // "codex"' ".notes/go-codex-reviews/$CORRECTNESS_RUN/state.json")
+SESSION_MODEL=<the header's correctness-fixed-by, or this session's model when the header has none>
 ```
 
 If HEAD still equals `CORRECTNESS_INPUT_SHA`, Correctness review fixed nothing: go to the bookkeeping below.

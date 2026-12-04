@@ -603,11 +603,14 @@ class CodexReviewTests(unittest.TestCase):
 
         for extra in (
             ("--session-model", "gpt-6.2-astra"),
-            ("--fallback-reviewer", "claude"),
+            ("--session-model", "gpt-5.6-sol", "--fallback-reviewer", "claude"),
         ):
             with self.subTest(extra=extra):
+                cached = self.assert_success(
+                    self.run_review("--session-model", "gpt-5.6-sol")
+                )
                 state = self.assert_success(self.run_review(*extra))
-                self.assertNotEqual(state["run_id"], first["run_id"])
+                self.assertNotEqual(state["run_id"], cached["run_id"])
 
     def test_claude_prompt_ignores_git_color_and_log_encoding(self):
         self.git("config", "color.diff", "always")

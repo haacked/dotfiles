@@ -44,6 +44,8 @@ When nothing remains after stripping, call it with no argument at all — an emp
 
 This outputs tab-separated: `owner\trepo_name\trepo\tpr_number`. Parse these into variables. If the script fails, report the error and stop.
 
+Then check that the checkout holds no other branch's commits. Read the PR head with `gh pr view <pr_number> --repo <repo> --json headRefName,headRefOid`. When `git rev-parse HEAD` differs from `headRefOid` and `git branch --show-current` prints a branch other than `headRefName`, stop and say why: Step 6 would push that branch's commits to this PR. Commits that the PR lacks on its own branch or on a detached checkout belong to the invoker, as `go`'s unpushed review fixes do, and Step 6 pushes them.
+
 ### Step 2: Check for in-flight reviews
 
 Save the verdict to a file — later steps hand it to the chained skill so nothing re-fetches:
@@ -88,7 +90,7 @@ Between checks the script blocks instead of polling GitHub every 30 seconds. Und
 
 ### Step 4: First pass while waiting
 
-First check that `git rev-parse HEAD` equals the PR head, `gh pr view <pr> --json headRefOid -q .headRefOid`. When it differs, stop and say why: under `--no-push`, `address-pr-reviews` accepts any descendant of the PR head, and Step 6 would push commits this run did not make.
+Save `PASS_HEAD=$(git rev-parse HEAD)` before this call, and again after each `address-pr-reviews` call returns. Before Step 5's call and before Step 6's push, stop without pushing when `git rev-parse HEAD` differs from `PASS_HEAD`: another process committed during the wait, and the push would carry its commit.
 
 Invoke the `address-pr-reviews` skill with the PR URL, `--no-push`, and `--fixed-file "$fixed_file"`, mentioning the verdict at `$pending_file` so it skips its own pre-check. It runs its normal flow on the comments that already exist:
 

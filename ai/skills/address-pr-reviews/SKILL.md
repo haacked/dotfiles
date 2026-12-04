@@ -55,7 +55,7 @@ This outputs `{"pr_number", "org", "repo", "head_branch", "head_sha", "error"}`.
 
 Save `PR_NUMBER`, `ORG`, `REPO` (as `<org>/<repo>`), `HEAD_BRANCH`, and `HEAD_SHA`. Resolve the PR once, here. An agent harness checks the PR head out detached, where the detection script resolves the PR from HEAD's commit; once this skill commits a fix, HEAD moves off the PR head and a second lookup finds nothing. Step 5 needs `HEAD_BRANCH` to push.
 
-Abort now if `git rev-parse HEAD` differs from `HEAD_SHA`. An invocation with an explicit PR URL or number can run from a checkout that isn't the PR head — a stale worktree, or one left on unrelated commits — and Step 5's push would then carry that unrelated `HEAD` onto the PR's branch. Under `--no-push`, the invoker owns the push. It checks that its checkout started at the PR head and may hold commits it made since, as `wait-for-pr-reviews` does on its second pass. Then abort only when `git merge-base --is-ancestor "$HEAD_SHA" HEAD` fails.
+Abort now if `git rev-parse HEAD` differs from `HEAD_SHA`. An invocation with an explicit PR URL or number can run from a checkout that isn't the PR head — a stale worktree, or one left on unrelated commits — and Step 5's push would then carry that unrelated `HEAD` onto the PR's branch. Under `--no-push`, the invoker owns the push. It checks that the checkout holds no other branch's commits, and it may hold commits it made itself, as `wait-for-pr-reviews` does on its second pass. Then abort only when `git merge-base --is-ancestor "$HEAD_SHA" HEAD` fails.
 
 Save `START_SHA=$(git rev-parse HEAD)`. Step 5's correctness review reads `$START_SHA..HEAD`, which holds only the commits this run makes, so a second pass never reviews the first pass's commits again.
 
@@ -240,14 +240,14 @@ A second model reviews the commits this run made, `$START_SHA..HEAD`, for correc
 
 `scripts/codex-review.py` is a copy of the `go` skill's correctness review runner. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. A Claude reviewer cannot run commands or tests, so substep 4 below runs a finding's breaking input before trusting it.
 
-**Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. Under `--no-commit`, run substep 3 below first. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Under `--no-commit`, add that the command reviews the fixes only once they are committed. Skip the review in exactly these cases:
+**Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. Under `--no-commit`, run substep 3 below first when substep 1 made the review commit. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Under `--no-commit`, add that the command reviews the fixes only once they are committed. Skip the review in exactly these cases:
 
 - The invoker passed `--no-correctness-review`. The reason is `the invoker reviews these commits`.
 - The checkout carries changes this run did not make. Substep 1 finds them.
 - The runner's `error` says that both CLIs are missing or signed out. Never review with a subagent or in this session instead.
 - The runner failed twice. The reason is the second `error`.
 
-1. **Commit what the reviewer reads.** The runner reviews commits, and it refuses a checkout with uncommitted changes outside `.notes/`, because the reviewer reads files from disk. Run `git status --porcelain --untracked-files=all -- . ':(exclude).notes'`. When it lists a file that is not one of this run's staged fixes, or a fixed file with unstaged changes (a second status column other than a space), skip the review and name that file in the reason. Otherwise, under `--no-commit` only, commit the staged fixes with `git -c commit.gpgSign=false commit --no-verify -m 'Fixes under review' -- <each fixed file>`, and save `REVIEW_SHA=$(git rev-parse HEAD)`. That commit exists only for the review, and substep 3 removes it.
+1. **Commit what the reviewer reads.** The runner reviews commits, and it refuses a checkout with uncommitted changes outside `.notes/`, because the reviewer reads files from disk. Run `git status --porcelain --untracked-files=all -- . ':(exclude).notes'`. When it lists a file that is not one of this run's staged fixes, or a fixed file with unstaged changes (a second status column other than a space), skip the review and name that file in the reason. Otherwise, under `--no-commit` only, skip the review when `git rev-parse HEAD` differs from `START_SHA`, because someone else committed during the run. Then commit the staged fixes with `git -c commit.gpgSign=false commit --no-verify -m 'Fixes under review' -- <each fixed file>`, and save `REVIEW_SHA=$(git rev-parse HEAD)`. That commit exists only for the review, and substep 3 removes it.
 
 2. **Run the review.** From the checkout, resolving the script against this skill's directory:
 
@@ -261,7 +261,7 @@ A second model reviews the commits this run made, `$START_SHA..HEAD`, for correc
 
    Go on only when the runner prints `phase: reviewed` without `stale: true`. For a failure that **Skipping** does not list, read `error` and `error_log`, then retry once.
 
-3. **Remove the review commit.** Under `--no-commit`, once the last runner attempt exits, whatever its outcome, run `git reset --soft "$START_SHA"` when `git rev-parse HEAD` still equals `REVIEW_SHA`. HEAD is then where this run started, and the fixes stay staged for the invoker. When HEAD moved, someone else committed on top of the review commit: leave HEAD alone, and say in the summary that `REVIEW_SHA` is still on the branch.
+3. **Remove the review commit.** Under `--no-commit`, once the last runner attempt exits, whatever its outcome, run `git reset --soft "$START_SHA"` when `git rev-parse HEAD` still equals `REVIEW_SHA` and `git rev-parse "$REVIEW_SHA^"` equals `START_SHA`. HEAD is then where this run started, and the fixes stay staged for the invoker. Otherwise someone else committed around the review commit: leave HEAD alone, and say in the summary that `REVIEW_SHA` is still on the branch.
 
 4. **Verify and fix.** The parent, not the reviewer, applies the fixes. Read the runner's `findings_file`. For each finding, read the cited code and enough of its callers to confirm the breaking input, and run that input when it is cheap. Sort it as one of:
 
