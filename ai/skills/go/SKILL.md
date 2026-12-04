@@ -44,7 +44,7 @@ The `Skill(...)` and `Agent tool` examples below describe operations. In Claude,
 - Stop early only where a step says to stop or no safe choice exists, such as when there is nothing to resume and no task, the base ref can't be resolved, docket's `config.toml` is broken, every review account is over its limit, the PR is closed or merged, a command needs credentials or approval the harness denied, a Judgment calls question needs the user, or a step failed after two attempts and `bug-root-cause-analyzer` found no fix. Say what is blocked and what would unblock it.
 - A reviewer, bot, or check that has not answered after its wait is not a blocker. Record it and continue with the next step.
 - Replies to human reviewers stay drafts for Report.
-- A step that says to read a file under `references/` needs that file in context. When a run resumes at such a step, or a compaction ran since the file was read, read it again and do not work from a summary of it.
+- A step or reference file that says to read a file under `references/` needs that file in context. When a run resumes at such a step, or a compaction ran since the file was read, read it again and do not work from a summary of it.
 
 ## Unattended runs
 
@@ -131,7 +131,7 @@ Substitute the default branch for `<default>`. In this step, the branch's commit
 
 **Fresh cycle or resume?** If `TASK` or `PLAN_FILE` is given and the state file is missing or names a different slug (for `--plan-file` runs without a `TASK`, read the plan's first `#` heading now to derive the `SLUG` this comparison needs), this is a new cycle: write a fresh `.notes/go-state.md` header (branch, slug, plan pending) and apply the work branch guard below. When the state file was missing and the branch already has commits, also record `simplify-scope: branch` and leave `simplify-commit` unrecorded, so Quality passes reads the branch's own commits. A state file with a different slug means that an earlier cycle's Quality passes and Final simplify already read the branch's commits. Then run everything from Plan. If `TASK` matches the state file's slug, or no `TASK` was given, resume.
 
-**Resuming without a state file** (a resume on a branch that `/go` didn't drive): when there is nothing to resume (clean tree, no branch commits, no PR, no `TASK`), stop and ask the user what to build. Under `--unattended`, stop with a `Blocked:` message that says there is nothing to build. Otherwise read [references/adopt-branch.md](references/adopt-branch.md) and follow it. It infers the state file's entries from the session, the branch's commits, the PR, and the `ran-report.sh --json` output.
+**Resuming without a state file** (a resume on a branch that `/go` didn't drive): when there is nothing to resume (clean tree, no branch commits, no PR, no `TASK`), stop and ask the user what to build. Under `--unattended`, stop with a `Blocked:` message that says there is nothing to build. Otherwise read [references/adopt-branch.md](references/adopt-branch.md) and follow it to write a new state file.
 
 **Test-gap dispatch.** This applies only after [references/adopt-branch.md](references/adopt-branch.md) ran, and not when it recorded `plan: brief`, because Implement then dispatches its own tester with that brief. If the adopted diff (dirty files plus the branch's commits) touches testable code but no test files, dispatch `unit-test-writer` in the background now, prompted with the diff: write tests for the changed behavior, match existing test conventions, report which fail. Note the gap in the position report. Fold the results in at the next commit. Resuming at Quality passes, collect after the `simplify` skill so the tests ride the same commit. Resuming later, collect at the start of Open the PR (or Request ReviewHog, when the resume lands there), reconcile guessed names against the real code, run the suite, and commit via `Skill("commit", args: "--force Add tests for $SLUG")`. Skip the dispatch for diffs with no testable behavior (docs, config).
 
@@ -269,7 +269,7 @@ The review steps pass the plan's decisions to their runners as `--intent`. The *
 
 #### Single pass
 
-Read [references/single-pass.md](references/single-pass.md) and follow it. It dispatches the test writer with the spec alone, implements the change in main context, sends changed prompts to the optimizer, reconciles the tests, tries to break the change, and records `- implement: done`.
+Read [references/single-pass.md](references/single-pass.md) and follow it. It records `- implement: done`.
 
 #### Stage loop
 
@@ -558,7 +558,7 @@ Read [references/test-plan-run.md](references/test-plan-run.md) and follow it. I
 
 ### Request stamphog
 
-Stamphog is PostHog's automated PR reviewer. Its `APPROVED` review satisfies the repository's required review only when no code owner has to review the PR. Never merge or enqueue the PR from this step, even after an approval. Under `--merge-pr`, the Merge step does that.
+Stamphog is PostHog's automated PR reviewer. Never merge or enqueue the PR from this step, even after an approval. Under `--merge-pr`, the Merge step does that.
 
 Save `active-stage: stamphog`. Skip to Report when the PR is no longer open. If `gh pr view --json isDraft -q .isDraft` prints `true`, the PR was never marked ready at this head, as in a state file written before the CI step marked it ready. Remove the `ci-started` and `ci` entries, set `active-stage: ci`, and go back to CI. Stamphog refuses drafts, so do not continue.
 
@@ -574,7 +574,7 @@ Otherwise read [references/stamphog.md](references/stamphog.md) and follow it. I
 
 ### Report
 
-This step runs while CI may still be running, so the user reads the open items instead of waiting on the checks. Save `active-stage: report`. Read the Report section of [references/report.md](references/report.md) and follow it. It reads where CI stands without waiting, runs `explain-open`, and presents the CI and stamphog lines, the open items that need the user's judgment, the Test plan line, and the run's commits.
+This step runs while CI may still be running, so the user reads the open items instead of waiting on the checks. Save `active-stage: report`. Read the Report section of [references/report.md](references/report.md) and follow it.
 
 Present the report in a message that also makes Wait for CI's first tool call, because a message without a tool call ends the turn. In the same state-file write that starts Wait for CI, record `- report: <short HEAD sha>` and set `active-stage: wait-for-ci`. The report does not end the run. Final status gives the CI result once Wait for CI resolves it.
 
@@ -606,11 +606,11 @@ Both routes watch checks, rerun confirmed flaky failures, and fix failures cause
 
 **CI not green.** When the outcome is not `passed`, leave `ci` unrecorded at HEAD, remove `next-action`, and go to Final status with `active-stage: wait-for-ci` left in place. Skip Merge, even when stamphog approved, because an approval of a red head does not let the user merge. When a repair moved HEAD and CI is still red, do not run Test plan or Request stamphog again in this run. The next `/go` resumes from the first stale step.
 
-**CI green.** Record `- ci: <short HEAD sha>` and remove `next-action`. When `stamphog` equals HEAD and ends in `ci-pending`, stamphog answered before CI finished. Run the Request and wait section of [references/stamphog.md](references/stamphog.md) again, without Request stamphog's draft, label, and code-owner checks, whose answers cannot have changed at this head, and record the verdict as that step does. Because `ci` now equals HEAD, the entry gets no `ci-pending`. When **Repairs move HEAD** ran in this pass, continue at the first step that the position table lists as missing or stale, because the test plan and the stamphog verdict describe the old head. Otherwise continue at the first step after Wait for CI that the table lists as missing or stale, because a `not-run` test plan stays stale at the same head. Set `active-stage` to that step, or go to Final status when none is.
+**CI green.** Record `- ci: <short HEAD sha>` and remove `next-action`. When `stamphog` equals HEAD and ends in `ci-pending`, stamphog answered before CI finished. Run the Request and wait and Record the verdict sections of [references/stamphog.md](references/stamphog.md) again. Because `ci` now equals HEAD, the entry gets no `ci-pending`. When **Repairs move HEAD** ran in this pass, continue at the first step that the position table lists as missing or stale, because the test plan and the stamphog verdict describe the old head. Otherwise continue at the first step after Wait for CI that the table lists as missing or stale, because a `not-run` test plan stays stale at the same head. Set `active-stage` to that step, or go to Final status when none is.
 
 ### Merge
 
-Skip this step when `MERGE_PR` is false, or when the PR is no longer open, and go to Final status. Save `active-stage: merge`. Read [references/merge.md](references/merge.md) and follow it. It merges the PR, or adds it to the merge queue, only when the run's own records and `scripts/merge-gate.py` both allow it. It records `- merge: <short HEAD sha> <outcome>`, where the outcome is `merged`, `enqueued`, or `refused`, saves the details under `## Merge`, and sets `active-stage: final-status`.
+Skip this step when `MERGE_PR` is false, or when the PR is no longer open, and go to Final status. Save `active-stage: merge`. Read [references/merge.md](references/merge.md) and follow it. It records `- merge: <short HEAD sha> <outcome>`, where the outcome is `merged`, `enqueued`, or `refused`, and sets `active-stage: final-status`.
 
 ### Final status
 
