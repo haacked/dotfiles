@@ -92,6 +92,7 @@ See the `posthog-context` skill for repo-specific workflow, full database access
 - Code should pass all tests, express every idea once (OnceAndOnlyOnce), and have no superfluous parts.
 - All scratch notes go in a `.notes/` or `notes/` folder.
 - Run Jest with `--maxWorkers=4`. Jest otherwise starts one worker per CPU core less one, and several sessions running tests at once exhaust the machine's memory.
+- When a decision depends on a fact you can check, such as a count, a timing, or how the code behaves, check it instead of guessing or saying it would help to know. Sample if the full check is slow, and ask first only if even a sample is costly or has side effects.
 
 ### Correctness
 
