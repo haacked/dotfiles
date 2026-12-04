@@ -670,6 +670,11 @@ class EndToEndTest(unittest.TestCase):
         code, result = self.run_script("--after", "test-plan")
         self.assertEqual((code, result["next"]), (0, "Wait for CI"), result)
 
+    def test_correctness_stage_reads_the_correctness_runner(self):
+        self.write_state({"implement": "done", "simplify-commit": self.head[:7], "pr": "7"}, header=["active-stage: correctness-review"])
+        code, result = self.run_script()
+        self.assertEqual((code, result.get("next")), (0, "Correctness review"), result)
+
     def test_ci_repair_ancestry_is_read_from_git(self):
         self.write_state({"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "ci-started": self.old[:7]})
         state = (self.repo / ".notes/go-state.md").read_text().replace("plan: brief", "plan: brief\nactive-stage: wait-for-ci\nnext-action: watch-ci")

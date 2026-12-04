@@ -331,7 +331,7 @@ class Position:
     def final_status(self, reason):
         stamphog = self.entries.get("stamphog")
         if suffix(stamphog) == "codeowners":
-            self.actions.append("run code-owners.py and read reviewDecision once, and report the code owners' review in place of the saved outcome when it differs")
+            self.actions.append("run only the code-owners.py command from the Code-owner check section of references/stamphog.md, record nothing, and do not follow that section's routing; when it exits nonzero, report its error next to the saved outcome and say that the pending owners could not be refreshed; read reviewDecision once, and report the code owners' review in place of the saved outcome when it differs")
         elif stamphog and stamphog != "skipped":
             self.actions.append("read the newest stamphog[bot] review at HEAD once, and report it in place of the saved outcome when it differs")
         return self.result("Final status", None, reason)
@@ -395,7 +395,7 @@ class Position:
         review = self.facts["correctness"]
         phase = review.get("phase")
         if phase == "running":
-            return self.result(heading, "wait", "codex-review.py reports a running review; wait for it")
+            return self.result(heading, "wait", "correctness-review.py reports a running review; wait for it")
         run_id = review.get("run_id")
         if stage == "correctness-fix-review" and run_id and run_id == self.header.get("correctness-run"):
             return self.result(heading, None, "the runner still holds Correctness review's run, so the fix review never launched")
@@ -569,7 +569,7 @@ def gather(root, after=None):
     if state:
         processes["review"] = ("run-review.py", runner_status(root, "run-review.py"))
         if stage in CORRECTNESS_COMMITS:
-            processes["correctness"] = ("codex-review.py", runner_status(root, "codex-review.py"))
+            processes["correctness"] = ("correctness-review.py", runner_status(root, "correctness-review.py"))
     head, parents, subject = git(root, "log", "-1", "--format=%H%x00%P%x00%s", "HEAD").decode().rstrip("\n").split("\0", 2)
     status = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", *PATHSPEC)
     facts = {"state": state, "branch": branch, "head": head, "dirty": bool(status), "resolved": {}, "ci_started_is_ancestor": False}
