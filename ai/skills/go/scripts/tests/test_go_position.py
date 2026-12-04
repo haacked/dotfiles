@@ -272,6 +272,10 @@ class PositionTest(unittest.TestCase):
             with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
                 self.assert_next(self.correctness(correctness=stale, **kwargs), "Correctness review")
 
+    def test_correctness_commit_on_a_failed_run_needs_inspection(self):
+        failed = {"phase": "failed", "run_id": RUN, "input_sha": PARENT}
+        self.assert_next(self.correctness(correctness=failed, subject="Address correctness review findings"), "Correctness review", "inspect-failure")
+
     def test_correctness_failed_or_interrupted_needs_inspection(self):
         for phase in ("failed", "interrupted"):
             with self.subTest(phase=phase):
@@ -345,7 +349,23 @@ class PositionTest(unittest.TestCase):
                 self.assert_next(self.review("commit-review-fixes", **kwargs), "Review", "inspect-failure")
 
     def test_review_launch_that_never_started_starts_over(self):
-        self.assert_next(self.review("run-review", review=dict(self.REVIEWED, stale=True, input_sha=OLD)), "Review")
+        self.assert_next(self.review("run-review", header=dict(self.EVIDENCE, **{"review-validated-sha": OLD}), review=dict(self.REVIEWED, stale=True, input_sha=OLD)), "Review")
+
+    def test_review_uncollected_run_after_head_moved_needs_inspection(self):
+        header = dict(self.EVIDENCE, **{"review-run": OTHER_RUN})
+        self.assert_next(self.review("run-review", header=header, review=dict(self.REVIEWED, stale=True, input_sha=OLD), dirty=True), "Review", "inspect-failure")
+
+    def test_inspect_failure_names_the_diagnostics(self):
+        failed = {"phase": "failed", "error": "reviewer exited with status 1", "error_log": "/x/stderr.log"}
+        for data, heading in ((self.review(review=failed), "Review"), (self.correctness(correctness=failed), "Correctness review")):
+            with self.subTest(heading=heading):
+                result, _ = self.assert_next(data, heading, "inspect-failure")
+                self.assertIn("reviewer exited with status 1", result["reason"])
+                self.assertIn("/x/stderr.log", result["reason"])
+
+    def test_earlier_task_review_does_not_skip_plan(self):
+        self.assert_next(facts({}, header={"plan": "pending"}, review=self.REVIEWED), "Plan")
+        self.assert_next(facts({}, header={"plan": "pending"}, review=self.REVIEWED, dirty=True), "Plan")
 
     def test_review_run_review_failure_still_needs_inspection(self):
         for review in ({"phase": "failed", "input_sha": HEAD}, {"phase": "failed"}, dict(self.REVIEWED, stale=True, input_sha=HEAD)):
@@ -410,7 +430,16 @@ class PositionTest(unittest.TestCase):
                     self.assertIn(state, result["reason"])
 
     def test_short_shas_of_any_length_match_head(self):
-        self.assert_next(facts(done_entries(review_code="aaaaaaaaa")), "Final status")
+        self.assert_next(facts(entries_before("reviews-addressed", review_code="aaaaaaaaa")), "Address reviews")
+        self.assert_next(facts(entries_before("reviews-addressed", review_code="bogus")), "Review")
+
+    def test_empty_entries_count_as_missing(self):
+        self.assert_next(facts({"implement": ""}), "Implement")
+        self.assert_next(facts({"implement": "done", "simplify-commit": ""}), "Quality passes")
+
+    def test_skip_reviewhog_reads_no_pending_reviews(self):
+        result, github = self.assert_next(facts(entries_before("review-code", reviewhog_requested=None), header={"skip-reviewhog": "true"}), "Request ReviewHog", github=FakeGitHub(in_flight=True))
+        self.assertNotIn("reviewhog_in_flight", github.calls)
 
     def test_wait_for_ci_rows(self):
         self.assert_next(facts(done_entries(ci=O)), "Wait for CI")
@@ -464,6 +493,19 @@ class PositionTest(unittest.TestCase):
         github = real_github([OPEN_PR], {"pending": []}, pr=None)
         result, _ = self.assert_next(facts(entries_before("pr")), "Request ReviewHog", github=github)
         self.assertIn("record - pr: 7", result["actions"])
+        self.assertIn("✓ Open the PR: 7", result["steps"])
+
+    def test_empty_github_output_raises(self):
+        for replies, entries in (([None], entries_before("pr")), ([None], entries_before("review-code", reviewhog_requested=O))):
+            with self.subTest(entries=sorted(entries)):
+                github = real_github(*replies, pr=None if "pr" not in entries else OPEN_PR)
+                github.run = lambda command, what: go_position.GitHub.run(github, ["true"], what)
+                with self.assertRaises(go_position.InputError):
+                    decide(facts(entries), github=github)
+
+    def test_malformed_queue_reply_raises_input_error(self):
+        with self.assertRaises(go_position.InputError):
+            decide(facts(done_entries(merge=f"{H} enqueued")), github=real_github(graphql("OPEN", False), ["unavailable"]), merge_pr=True)
 
     def test_partway_step_keeps_quality_passes_done(self):
         result, _ = self.assert_next(self.final_simplify(dirty=True), "Final simplify", "commit")
@@ -627,6 +669,22 @@ class EndToEndTest(unittest.TestCase):
         (self.repo / ".notes/go-state.md").write_text(state)
         code, result = self.run_script()
         self.assertEqual((code, result["substep"]), (0, "repairs-bookkeeping"), result)
+
+    def test_unreadable_ci_started_ancestry_exits_1(self):
+        missing = "f" * 40
+        state = "\n".join(["# /go state", "branch: feature", "plan: brief", "active-stage: wait-for-ci", "next-action: watch-ci", "", "- implement: done", f"- ci-started: {self.old[:7]}", ""])
+        (self.repo / ".notes/go-state.md").write_text(state)
+        real_git = go_position.subprocess.run
+
+        def fake_run(command, *args, **kwargs):
+            if "--is-ancestor" in command:
+                return real_git(["git", "-C", str(self.repo), "merge-base", "--is-ancestor", missing, "HEAD"], *args, **kwargs)
+            return real_git(command, *args, **kwargs)
+
+        go_position.subprocess.run = fake_run
+        self.addCleanup(setattr, go_position.subprocess, "run", real_git)
+        with self.assertRaisesRegex(go_position.InputError, "ancestor"):
+            go_position.gather(self.repo)
 
 
 if __name__ == "__main__":

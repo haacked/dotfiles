@@ -218,9 +218,9 @@ class Position:
                 return "done", ""
             return "missing", "no plan recorded"
         if key == "implement":
-            return ("done", "") if value is not None else ("missing", "not recorded")
+            return ("done", "") if value else ("missing", "not recorded")
         if key == "simplify-commit":
-            if value is None:
+            if not value:
                 return "missing", "not recorded"
             if self.facts["dirty"] and not self.review_fixes_in_tree() and not tree_owned:
                 return "stale", "the tree is dirty"
@@ -235,12 +235,13 @@ class Position:
                 return "stop", f"PR #{pr['number']} is {pr['state'].lower()}; this branch is finished"
             if not value:
                 self.actions.append(f"record - pr: {pr['number']}")
+                self.entries["pr"] = str(pr["number"])
             return "done", ""
         if key == "reviewhog-requested":
             if value == "skipped" or self.at_head(key):
                 return "done", ""
             state, why = self.by_head(key)
-            if remote and self.github.reviewhog_in_flight(self.entries.get("pr")):
+            if remote and self.header.get("skip-reviewhog") != "true" and self.github.reviewhog_in_flight(self.entries.get("pr")):
                 return "done", "a ReviewHog round is in flight"
             return state, why
         if key == "test-plan":
@@ -281,7 +282,8 @@ class Position:
         return "stale", "the PR left the merge queue without merging"
 
     def review_fixes_in_tree(self):
-        return fresh(self.facts["review"])
+        # A new cycle can find the earlier task's review still fresh. Review cannot have run in this cycle before Implement.
+        return bool(self.entries.get("implement")) and fresh(self.facts["review"])
 
     def table(self, start=0):
         """Returns (index of the first row that is not done, its state, why), or None."""
@@ -401,11 +403,11 @@ class Position:
             if stage == "correctness-review" and self.header.get("correctness-run") != run_id:
                 self.actions.append(f"record correctness-run: {run_id}")
             return self.result(heading, "verify-and-fix", "the review finished and is not stale; ## Correctness findings says which findings already have a verdict")
-        if not self.facts["dirty"] and self.on_commit(CORRECTNESS_COMMITS[stage], review.get("input_sha")):
+        if phase == "reviewed" and not self.facts["dirty"] and self.on_commit(CORRECTNESS_COMMITS[stage], review.get("input_sha")):
             self.actions.append("run ~/.dotfiles/ai/bin/log-step-done.sh correctness-review")
             return self.result(heading, "bookkeeping", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the bookkeeping did not")
         if phase in {"failed", "interrupted"}:
-            return self.result(heading, "inspect-failure", f"the review is {phase}: inspect its error, its error_log, and any partial fixes")
+            return self.result(heading, "inspect-failure", f"the review is {phase}{diagnostics(review)}: inspect its error, its error_log, and any partial fixes")
         return self.result(heading, None, "the step stopped before its review launched")
 
     def ci_repairs(self):
@@ -444,8 +446,8 @@ class Position:
             return self.result("Review", "commit-review-fixes", "the saved validation evidence matches the runner and the tree")
         if fresh(review):
             return self.result("Review", "validate-review-fixes", "the review finished and is not stale")
-        # run-review.py refuses some launches before it saves running. The earlier pass's reviewed result then stays in place.
-        if action == "run-review" and reviewed and review.get("input_sha") != self.facts["head"]:
+        # run-review.py refuses some launches before it saves running. The earlier pass's validated result then stays in place.
+        if action == "run-review" and reviewed and review.get("run_id") == self.header.get("review-run") and review.get("input_sha") != self.facts["head"]:
             return None
         if (
             action == "commit-review-fixes"
@@ -457,8 +459,13 @@ class Position:
             return self.result("Review", "bookkeeping", f"the {REVIEW_COMMIT} commit landed but review-code was not recorded")
         if (reviewed and review.get("stale")) or review.get("phase") in {"failed", "interrupted"}:
             state = "stale" if reviewed else review["phase"]
-            return self.result("Review", "inspect-failure", f"the review result is {state}: inspect its diagnostics and partial edits, preserve them, and leave Review incomplete until the failure is resolved")
+            return self.result("Review", "inspect-failure", f"the review result is {state}{diagnostics(review)}: inspect its diagnostics and partial edits, preserve them, and leave Review incomplete until the failure is resolved")
         return None
+
+
+def diagnostics(status):
+    details = [f"{name}: {status[name]}" for name in ("error", "error_log") if status.get(name)]
+    return f" ({'; '.join(details)})" if details else ""
 
 
 def fresh(status):
@@ -477,7 +484,9 @@ class GitHub:
         if result.returncode != 0:
             raise InputError(f"could not read {what}: {(result.stderr or result.stdout).strip()}")
         try:
-            return json.loads(result.stdout) if result.stdout.strip() else None
+            if not result.stdout.strip():
+                raise InputError(f"could not read {what}: the command printed nothing")
+            return json.loads(result.stdout)
         except ValueError as error:
             raise InputError(f"could not parse {what}: {error}") from error
 
@@ -517,7 +526,8 @@ class GitHub:
         queue = self.run(["bash", str(CI_QUEUE_STATUS), number, repo], "the merge queue")
         # ci-queue-status.sh reports some failures as {"error": ...} with exit 0.
         if not isinstance(queue, dict) or "error" in queue or not queue.get("state"):
-            raise InputError(f"could not read the merge queue: {(queue or {}).get('error', 'no state')}")
+            detail = queue.get("error", "no state") if isinstance(queue, dict) else f"unexpected reply {queue!r}"
+            raise InputError(f"could not read the merge queue: {detail}")
         return queue.get("state") in QUEUED_STATES or (queue.get("state") == "blocked" and queue.get("blocked_reason") == "waiting")
 
 
@@ -570,7 +580,10 @@ def gather(root):
     facts["resolved"] = resolve(root, {sha_token(value) for value in entries.values() if re.fullmatch(r"[0-9a-f]{4,40}", sha_token(value))})
     ci_started = facts["resolved"].get(sha_token(entries.get("ci-started")))
     if stage == "wait-for-ci" and ci_started:
-        facts["ci_started_is_ancestor"] = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ci_started, head]).returncode == 0
+        ancestry = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ci_started, head], capture_output=True, text=True)
+        if ancestry.returncode not in (0, 1):
+            raise InputError(f"could not tell whether ci-started is an ancestor of HEAD: {ancestry.stderr.strip()}")
+        facts["ci_started_is_ancestor"] = ancestry.returncode == 0
     facts["correctness"] = {"phase": "pending"}
     for name, (script, process) in processes.items():
         facts[name] = read_status(process, script)

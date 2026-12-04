@@ -1,6 +1,6 @@
 # Test plan run
 
-This file continues the Test plan step of the `go` skill's `SKILL.md`. "The position table" means the rules of `scripts/go-position.py`, and `go-position.py --after test-plan` prints the first later step that it lists as missing or stale. `GO_SKILL_DIR` is the skill directory that `SKILL.md` defines.
+This file continues the Test plan step of the `go` skill's `SKILL.md`. "The position table" means the rules of `scripts/go-position.py`, and `go-position.py --after test-plan` prints the first later step that it lists as missing or stale. The script reads the state file, so run it only after the file records this run's `test-plan` entry and no longer holds `report`. `GO_SKILL_DIR` is the skill directory that `SKILL.md` defines.
 
 In this file, `<sha>` is `git rev-parse --short HEAD`, `<full sha>` is `git rev-parse HEAD`, and `<dir>` is `.notes/go-test-plan/<sha>`. `/go` keeps `.notes/` out of Git, so nothing here makes the tree dirty. The step never creates or deletes a devbox. It stops a box only when it started that box, and it never touches the user's main box.
 
