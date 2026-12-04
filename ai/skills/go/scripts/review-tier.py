@@ -119,10 +119,10 @@ COMPONENT_CONTAINERS = {
 }
 SNAPSHOT_EXTENSIONS = (".ambr", ".snap")
 REVIEW_DEPTH_LINE = re.compile(
-    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?\*\*Review depth:?\*\*[ \t:*`|]*([\w-]*)",
+    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?\*\*Review depth:?\*\*[ \t:*`|]*([^\s`*|,.;:]*)",
     re.IGNORECASE | re.MULTILINE,
 )
-FENCE_LINE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
+FENCE_LINE = re.compile(r"[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(`{3,}|~{3,})(.*)")
 PATHSPEC_BATCH_BYTES = 64_000
 SUBMODULE_MODE = "160000"
 SYMLINK_MODE = "120000"
@@ -388,8 +388,9 @@ def plan_reasons(plan):
     if plan is None or plan == "brief":
         return []
     try:
-        text = Path(plan).expanduser().read_text(errors="replace")
-    except (OSError, RuntimeError):
+        # A plan that is not UTF-8 counts as unreadable, because decoding it with replacements could hide its Review depth line.
+        text = Path(plan).expanduser().read_bytes().decode("utf-8-sig")
+    except (OSError, RuntimeError, UnicodeDecodeError):
         return [f"uncertain-plan-unreadable: {plan or '(empty)'}"]
     for match in REVIEW_DEPTH_LINE.finditer(without_fenced_blocks(text)):
         value = match.group(1).lower()
@@ -479,6 +480,19 @@ def decide(purpose, base, head, plan=None):
     return result | {"tier": "full" if reasons else "skip", "reasons": reasons}
 
 
+def plan_entry(state):
+    """Return the `plan:` value of go's state file, or None when the file has no `plan:` line.
+
+    A state file that cannot be read returns an empty value, which plan_reasons treats as an unreadable plan.
+    """
+    try:
+        text = Path(state).read_text(errors="replace")
+    except OSError:
+        return ""
+    match = re.search(r"^plan: (.*)$", text, re.MULTILINE)
+    return match.group(1).strip() if match else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -488,14 +502,20 @@ def main():
     )
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", default="HEAD")
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--plan",
         help="review-depth only: go's state-file plan entry, a plan path or `brief`",
     )
+    source.add_argument(
+        "--state",
+        help="review-depth only: go's state file, whose `plan:` line names the plan",
+    )
     args = parser.parse_args()
-    if args.plan is not None and args.purpose != "review-depth":
-        parser.error("--plan applies only to --purpose review-depth")
-    print(json.dumps(decide(args.purpose, args.base, args.head, args.plan)))
+    if (args.plan is not None or args.state is not None) and args.purpose != "review-depth":
+        parser.error("--plan and --state apply only to --purpose review-depth")
+    plan = plan_entry(args.state) if args.state is not None else args.plan
+    print(json.dumps(decide(args.purpose, args.base, args.head, plan)))
     return 0
 
 

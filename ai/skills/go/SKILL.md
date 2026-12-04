@@ -347,7 +347,7 @@ ReviewHog is PostHog-internal, and as of 2026-08 its allowlist covers only `post
 
 On a resume, run `~/.dotfiles/ai/skills/wait-for-pr-reviews/scripts/check-pending-reviews.sh <owner/repo> <pr>` first. When it reports `reviewhog` pending, a round is already running: go to Review without posting and without changing `reviewhog-requested`. A resume never stacks a second request onto a running round, and once that round finishes, a HEAD past the recorded sha still gets a fresh request.
 
-`scripts/review-tier.py --purpose review-depth` picks the round, the same decision that sets the Correctness review's effort. It returns `deep` for a risky path (such as a migration, auth, a public API, infra, or a dependency file), an uncertain change (such as a rename or a deleted file), an added data-deletion line in a code file, or more than 300 changed code lines, and `standard` otherwise. A failed diff also returns `deep`. `--plan` passes the state file's `plan:` entry, and the script reads that plan's `**Review depth**` line itself. The line can only raise the depth: `standard`, a brief, or a plan with no such line (such as one from Plan Mode) lets the diff decide, and any other value forces `deep`. A plan the script cannot read, and an empty `REF`, also give `deep`. A Deep round takes about 14 minutes and runs the custom review skills and perspectives. A Standard round takes about 3 minutes and does not run them.
+`scripts/review-tier.py --purpose review-depth` picks the round, the same decision that sets the Correctness review's effort. It returns `deep` for a risky path (such as a migration, auth, a public API, infra, or a dependency file), an uncertain change (such as a rename or a deleted file), an added data-deletion line in a code file, or more than 300 changed code lines, and `standard` otherwise. A failed diff also returns `deep`. `--state` passes the state file, and the script reads its `plan:` entry and that plan's `**Review depth**` line itself. The line can only raise the depth: `standard`, a brief, a plan with no such line (such as one from Plan Mode), or a state file with no `plan:` line lets the diff decide, and any other value forces `deep`. A plan the script cannot read, and an empty `REF`, also give `deep`. A Deep round takes about 14 minutes and runs the custom review skills and perspectives. A Standard round takes about 3 minutes and does not run them.
 
 Push any unpushed commits first so ReviewHog reviews the branch's current state. If the push fails, resolve it before posting the trigger comment, or the round reviews a stale head. Then post the trigger comment. Draft PRs are fine, because ReviewHog reviews drafts. A Standard request still posts `--deep` when the PR already has a Deep review, or when that check fails, because ReviewHog refuses a Standard request once a PR has a Deep review and the wait would run to its timeout:
 
@@ -355,7 +355,7 @@ Push any unpushed commits first so ReviewHog reviews the branch's current state.
 git push
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
 DEPTH_JSON=$(python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose review-depth \
-  --base "$(git merge-base "$REF" HEAD)" --plan "$(awk '/^plan: /{sub(/^plan: /, ""); print; exit}' .notes/go-state.md)")
+  --base "$(git merge-base "$REF" HEAD)" --state .notes/go-state.md)
 echo "$DEPTH_JSON"
 REVIEW_DEPTH=$(jq -r .tier <<<"$DEPTH_JSON")
 PR_NUMBER=$(gh pr view --json number -q .number)
@@ -414,7 +414,7 @@ Record that the review step finished, so a later `/go` in a fresh session can te
 
 Pass `--no-correctness-review` to every `address-pr-reviews` and `wait-for-pr-reviews` call in this step. Correctness review reads every commit those calls make, so a review inside each call would read the same commits twice. When `UNATTENDED` is true, also pass `--unattended` to every `address-pr-reviews` and `wait-for-pr-reviews` call in this step. They then apply every legit fix, post replies to dismissed bot comments, resolve those bot threads, and push without asking. When `MERGE_PR` is true, add a flagged call tagged `merge-blocker` for each fix those calls made for a comment from a person other than the PR author. Nobody reviewed that change, and the person can delete their comment afterward, so the gate would no longer see it.
 
-If `SKIP_REVIEWHOG` is true, push first when `git rev-parse HEAD` differs from `gh pr view --json headRefOid -q .headRefOid`. A branch with an upstream runs `git push`. A branch without one runs `git push -u origin HEAD:refs/heads/<headRefName>`, which also sets the upstream the CI step reads, but only when `git remote get-url origin` names the PR's head repository from `gh pr view --json headRepositoryOwner,headRepository`. Otherwise report that the PR's head repository has no remote here and stop. The Review step's `Address review findings` commit is unpushed at this point, and `address-pr-reviews` aborts when local HEAD differs from the PR's pushed head. A failed push leaves the step incomplete: report its error and stop. Then invoke `Skill("address-pr-reviews", args: "--no-correctness-review")` once. A resumed PR can carry human or other-bot feedback, and the skill handles the no-comments case itself. Skip the wait and gap logging because there is no ReviewHog round to compare against. Run the test suite if it made fixes. Record `- reviews-addressed: <short HEAD sha>` either way, with `reviews-addressed-at` as described at the end of this step, and go to Final simplify.
+If `SKIP_REVIEWHOG` is true, push first when `git rev-parse HEAD` differs from `gh pr view --json headRefOid -q .headRefOid`. Find the remote whose `git remote get-url` names the PR's head repository from `gh pr view --json headRepositoryOwner,headRepository,headRefName`, and run `git push -u <remote> HEAD:refs/heads/<headRefName>`. The refspec names the PR's branch, so a configured push refspec cannot send the commit elsewhere, and `-u` sets the upstream the CI step reads. When no remote names the head repository, report that and stop. The Review step's `Address review findings` commit is unpushed at this point, and `address-pr-reviews` aborts when local HEAD differs from the PR's pushed head. A failed push leaves the step incomplete: report its error and stop. Then invoke `Skill("address-pr-reviews", args: "--no-correctness-review")` once. A resumed PR can carry human or other-bot feedback, and the skill handles the no-comments case itself. Skip the wait and gap logging because there is no ReviewHog round to compare against. Run the test suite if it made fixes. Record `- reviews-addressed: <short HEAD sha>` either way, with `reviews-addressed-at` as described at the end of this step, and go to Final simplify.
 
 Otherwise hand the wait and the comment processing to the skill built for it:
 
@@ -476,14 +476,14 @@ Save `active-stage: correctness-review` and `next-action: run-review`. Pass the 
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
 echo "REF=$REF NOTES=$NOTES"
 [[ -n "$REF" ]] && python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose review-depth --base "$(git merge-base "$REF" HEAD)" \
-  --plan "$(awk '/^plan: /{sub(/^plan: /, ""); print; exit}' .notes/go-state.md)"
+  --state .notes/go-state.md
 ```
 
-If `REF` comes back empty, the block prints no tier: say so and stop rather than guess, as Quality passes does. Otherwise record `correctness-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` in the header from the printed JSON, replacing an earlier entry. Then start the review. It reads its base and effort from that entry, so the review covers the range that was sized, and the entry always exists before a review runs. A missing entry stops the block:
+If `REF` comes back empty, the block prints no tier: say so and stop rather than guess, as Quality passes does. Otherwise record `correctness-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` in the header from the printed JSON, replacing an earlier entry. Then start the review. It reads its base and effort from that entry, so the review covers the range that was sized, and the entry always exists before a review runs. A missing entry, or one whose head is not HEAD, stops the block. Size the review again then:
 
 ```bash
 read -r TIER RANGE < <(awk '/^correctness-tier: /{print $2, $3; exit}' .notes/go-state.md)
-[[ -n "$RANGE" ]] && python3 "$GO_SKILL_DIR/scripts/correctness-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
+[[ -n "$RANGE" && "$(git rev-parse "${RANGE##*..}")" == "$(git rev-parse HEAD)" ]] && python3 "$GO_SKILL_DIR/scripts/correctness-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
   --pr-url "$(gh pr view --json url -q .url)" --base "$(git rev-parse "${RANGE%%..*}")" \
   --effort "$([[ "$TIER" == standard ]] && echo high || echo max)" --intent "<intent path>"
 ```
@@ -535,14 +535,14 @@ It prints JSON with `tier`, `reasons`, and `stats`. The script returns `skip` on
 
 ```bash
 python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose review-depth --base "$CORRECTNESS_INPUT_SHA" \
-  --plan "$(awk '/^plan: /{sub(/^plan: /, ""); print; exit}' .notes/go-state.md)"
+  --state .notes/go-state.md
 ```
 
-Record `correctness-fix-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` from the printed JSON, replacing an earlier entry, and then start the review, which reads its effort from that entry. A missing entry stops the block:
+Record `correctness-fix-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` from the printed JSON, replacing an earlier entry, and then start the review, which reads its effort from that entry. A missing entry, or one whose head is not HEAD, stops the block. Size the review again then:
 
 ```bash
 read -r TIER RANGE < <(awk '/^correctness-fix-tier: /{print $2, $3; exit}' .notes/go-state.md)
-[[ -n "$RANGE" ]] && python3 "$GO_SKILL_DIR/scripts/correctness-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
+[[ -n "$RANGE" && "$(git rev-parse "${RANGE##*..}")" == "$(git rev-parse HEAD)" ]] && python3 "$GO_SKILL_DIR/scripts/correctness-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
   --pr-url "$(gh pr view --json url -q .url)" --base "$CORRECTNESS_INPUT_SHA" \
   --effort "$([[ "$TIER" == standard ]] && echo high || echo max)" --intent "<intent path>"
 ```

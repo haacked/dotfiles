@@ -1811,6 +1811,66 @@ class ReviewDepthTests(TierFixture):
         self.assertTier(result, "deep")
         self.assertHasReason(result, "plan-depth", "deep")
 
+    def test_fenced_deep_example_does_not_raise_a_standard_plan(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        for opener in ("```markdown", "1. ```markdown", "- ~~~"):
+            with self.subTest(opener=opener):
+                closer = "```" if "`" in opener else "~~~"
+                plan = self.write_plan(
+                    f"# Plan\n\n{opener}\n   **Review depth**: deep\n   {closer}\n\n"
+                    "**Review depth**: standard\n"
+                )
+
+                result = self.depth(base, "--plan", plan)
+
+                self.assertTier(result, "standard")
+                self.assertEqual(result["reasons"], [])
+
+    def test_depth_value_with_punctuation_is_not_standard(self):
+        plan = self.write_plan("**Review depth**: `standard+`\n")
+
+        result = self.depth(self.head(), "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "standard+")
+
+    def test_plan_that_is_not_utf8_gives_deep(self):
+        path = self.root / "plan.md"
+        path.write_bytes("**Review depth**: deep\n".encode("utf-16"))
+
+        result = self.depth(self.head(), "--plan", str(path))
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "uncertain-plan-unreadable")
+
+    def test_state_file_plan_line_names_the_plan(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan("- **Review depth**: deep\n")
+        cases = (
+            (f"# /go state\nplan: {plan}\n", "deep", "plan-depth"),
+            ("# /go state\nplan: brief\n", "standard", None),
+            ("# /go state\nbranch: x\n", "standard", None),
+            ("# /go state\nplan: \n", "deep", "uncertain-plan-unreadable"),
+        )
+        for content, tier, reason in cases:
+            with self.subTest(content=content):
+                state = self.root / "go-state.md"
+                state.write_text(content)
+
+                result = self.depth(base, "--state", str(state))
+
+                self.assertTier(result, tier)
+                if reason:
+                    self.assertHasReason(result, reason)
+                else:
+                    self.assertEqual(result["reasons"], [])
+
+    def test_missing_state_file_gives_deep(self):
+        result = self.depth(self.head(), "--state", str(self.root / "missing.md"))
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "uncertain-plan-unreadable")
+
     def test_hyphenated_depth_value_is_not_standard(self):
         plan = self.write_plan("- **Review depth**: standard-plus\n")
 
@@ -1877,11 +1937,13 @@ class ReviewDepthTests(TierFixture):
                 self.assertHasReason(result, "uncertain-diff-failed")
 
     def test_plan_depth_is_rejected_for_other_purposes(self):
-        completed = self.invoke(
-            "--purpose", "fix-review", "--base", self.head(), "--plan", "brief"
-        )
+        for option in ("--plan", "--state"):
+            with self.subTest(option=option):
+                completed = self.invoke(
+                    "--purpose", "fix-review", "--base", self.head(), option, "brief"
+                )
 
-        self.assertEqual(completed.returncode, 2)
+                self.assertEqual(completed.returncode, 2)
 
 
 class PathRuleTests(unittest.TestCase):
