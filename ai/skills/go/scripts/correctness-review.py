@@ -107,16 +107,18 @@ class Paths:
 
 
 def review_paths(notes, namespace):
-    """The paths a new review writes, the legacy paths, and the paths the last review wrote.
+    """The paths a new review writes, and the paths the runner wrote before the rename."""
+    return Paths(notes, namespace, PREFIX), Paths(notes, namespace, LEGACY_PREFIX)
 
-    The last review used the legacy names when only a legacy state file exists.
-    Its state records absolute paths under those names, so its files stay where they are.
+
+def last_review(current, legacy):
+    """The paths of the last review, which are the legacy paths when only a legacy state file exists.
+
+    A legacy state records absolute paths under the legacy names, so its files stay where they are.
     """
-    current = Paths(notes, namespace, PREFIX)
-    legacy = Paths(notes, namespace, LEGACY_PREFIX)
     if not current.state.exists() and legacy.state.exists():
-        return current, legacy, legacy
-    return current, legacy, current
+        return legacy
+    return current
 
 
 def attempt_state(run_id, *paths):
@@ -126,7 +128,9 @@ def attempt_state(run_id, *paths):
     for candidate in paths:
         path = candidate.notes / candidate.attempts / run_id / "state.json"
         if path.is_file():
-            return read_state(path)
+            state = read_state(path)
+            if state.get("run_id") == run_id:
+                return state
     raise ValueError(f"No review attempt has run id {run_id}")
 
 
@@ -447,18 +451,24 @@ def resolve_base(root, base, head):
     return sha
 
 
-def run(args, root, paths, legacy, recorded):
+def run(args, root, paths, legacy):
     paths.notes.mkdir(exist_ok=True)
-    with open_lock(paths.notes, paths.lock.name) as lock:
+    # A runner from before the rename takes only the legacy lock, so a review holds both.
+    with (
+        open_lock(paths.notes, paths.lock.name) as lock,
+        open_lock(paths.notes, legacy.lock.name) as legacy_lock,
+    ):
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for handle in (lock, legacy_lock):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("A review is already running in this worktree")
-        if locked(legacy.lock):
-            raise ValueError("A review is already running in this worktree")
+        for candidate in (paths, legacy):
+            state = read_state(candidate.state)
+            if state["phase"] == "running" and process_exists(state.get("child_pid")):
+                raise ValueError("The previous review process is still running")
+        recorded = last_review(paths, legacy)
         previous = read_state(recorded.state)
-        if previous["phase"] == "running" and process_exists(previous.get("child_pid")):
-            raise ValueError("The previous review process is still running")
         before = snapshot(root)
         base_sha = resolve_base(root, args.base, before["input_sha"])
         if not before["branch"] and not args.allow_detached:
@@ -481,10 +491,10 @@ def run(args, root, paths, legacy, recorded):
             )
         if args.intent and not Path(args.intent).expanduser().is_file():
             raise ValueError(f"--intent {args.intent} is not a file")
-        return review_attempt(args, root, paths, lock, before, base_sha)
+        return review_attempt(args, root, paths, (lock, legacy_lock), before, base_sha)
 
 
-def review_attempt(args, root, paths, lock, before, base_sha):
+def review_attempt(args, root, paths, locks, before, base_sha):
     run_id = str(uuid.uuid4())
     attempt = paths.notes / paths.attempts / run_id
     attempt.mkdir(parents=True)
@@ -544,7 +554,7 @@ def review_attempt(args, root, paths, lock, before, base_sha):
                 stderr=stderr,
                 text=True,
                 start_new_session=True,
-                pass_fds=(lock.fileno(),),
+                pass_fds=tuple(handle.fileno() for handle in locks),
             )
             state["child_pid"] = process.pid
             save_in_directory(notes_descriptor, paths.state.name, state)
@@ -651,14 +661,14 @@ def main():
         notes = root / ".notes"
         if notes.is_symlink():
             raise ValueError("The review notes directory must not be a symlink")
-        paths, legacy, recorded = review_paths(notes, args.namespace)
+        paths, legacy = review_paths(notes, args.namespace)
         if args.action == "status" and args.run is not None:
             result = attempt_state(args.run, paths, legacy)
         elif args.action == "status":
-            result = status(root, recorded)
+            result = status(root, last_review(paths, legacy))
         else:
             signal.signal(signal.SIGTERM, interrupt)
-            result = run(args, root, paths, legacy, recorded)
+            result = run(args, root, paths, legacy)
         print(json.dumps(result))
         return 1 if args.action == "run" and result["phase"] != "reviewed" else 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:

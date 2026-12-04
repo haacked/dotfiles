@@ -34,6 +34,16 @@ args = sys.argv[1:]
 mode = os.environ.get("REVIEW_TEST_MODE", "success")
 with open(os.environ["REVIEW_TEST_CALLS"], "a") as calls:
     calls.write(json.dumps({"tool": name, "args": args}) + "\n")
+probe = os.environ.get("REVIEW_TEST_PROBE_LOCK")
+if probe and name in ("codex", "claude") and "status" not in args[:2]:
+    import fcntl
+    with open(probe, "a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = "free"
+        except BlockingIOError:
+            held = "held"
+    Path(probe + ".result").write_text(held)
 if name == "gh":
     if mode == "gh_failure":
         print("could not resolve to a PullRequest", file=sys.stderr)
@@ -808,6 +818,42 @@ class CorrectnessReviewTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
             self.assert_refused(self.run_review(), "already running")
+
+    def test_a_review_holds_the_legacy_lock_until_it_finishes(self):
+        probe = self.repo / ".notes/go-codex-review.lock"
+        self.env["REVIEW_TEST_PROBE_LOCK"] = str(probe)
+
+        self.assert_success(self.run_review())
+
+        self.assertEqual(Path(str(probe) + ".result").read_text(), "held")
+
+    def test_a_live_legacy_child_blocks_a_new_review_beside_a_current_state(self):
+        notes = self.repo / ".notes"
+        notes.mkdir()
+        self.state_path.write_text(json.dumps({"phase": "failed"}))
+        (notes / "go-codex-review-state.json").write_text(
+            json.dumps({"phase": "running", "child_pid": os.getpid()})
+        )
+
+        result = self.run_review()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("still running", result.stderr)
+        self.assertEqual(self.reviews(), [])
+
+    def test_status_skips_an_attempt_file_that_names_another_run(self):
+        legacy = self.assert_success(self.run_review())
+        self.make_legacy(legacy)
+        misplaced = self.repo / ".notes/go-correctness-reviews" / legacy["run_id"]
+        misplaced.mkdir(parents=True)
+        (misplaced / "state.json").write_text(
+            json.dumps({"run_id": "00000000-0000-4000-8000-000000000000"})
+        )
+
+        found = self.output(self.invoke("status", "--run", legacy["run_id"]))
+
+        self.assertEqual(found["run_id"], legacy["run_id"])
+        self.assertEqual(found["input_sha"], legacy["input_sha"])
 
     def test_status_finds_an_attempt_by_run_id_under_either_name(self):
         legacy = self.assert_success(self.run_review())
