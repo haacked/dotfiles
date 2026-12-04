@@ -20,8 +20,8 @@
 # a command. lib/copilot.sh sources its sibling lib/github.sh and reads its sibling
 # lib/copilot-logins.json, so the three travel together. check-pending-reviews.sh
 # reads helpers/pending-reviews.jq at runtime, which imports lib/copilot-logins.json.
-# codex-review.py imports its sibling review_runner.py and reads its sibling
-# codex-review-prompt.md, so the three travel together.
+# correctness-review.py imports its sibling review_runner.py and reads its sibling
+# correctness-review-prompt.md, so the three travel together.
 #
 # A references/<skill>/ copy keeps the source skill's own folder shape, so the
 # relative paths written inside its SKILL.md resolve against the copy.
@@ -49,9 +49,9 @@ address-pr-reviews:ai/skills/plain-writing/references/strict.md:references/plain
 address-pr-reviews:ai/skills/plain-writing/references/voice.md:references/plain-writing/references/voice.md
 address-pr-reviews:ai/skills/plain-writing/references/voice-match.md:references/plain-writing/references/voice-match.md
 address-pr-reviews:ai/skills/plain-writing/scripts/plain-writing-lint.py:references/plain-writing/scripts/plain-writing-lint.py
-address-pr-reviews:ai/skills/go/scripts/codex-review.py:scripts/codex-review.py
+address-pr-reviews:ai/skills/go/scripts/correctness-review.py:scripts/correctness-review.py
 address-pr-reviews:ai/skills/go/scripts/review_runner.py:scripts/review_runner.py
-address-pr-reviews:ai/skills/go/scripts/codex-review-prompt.md:scripts/codex-review-prompt.md'
+address-pr-reviews:ai/skills/go/scripts/correctness-review-prompt.md:scripts/correctness-review-prompt.md'
 
 # skill:path, each path relative to the skill's own directory. Every file in a portable
 # skill that the table above does not write, SKILL.md included. Copies and hand-maintained

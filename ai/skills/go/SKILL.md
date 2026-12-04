@@ -89,7 +89,7 @@ Persist decisions and references as they arise: the original task or brief, user
 
 `scripts/run-review.py` owns `.notes/go-review-state.json` and per-attempt files under `.notes/go-reviews/`. Do not edit those files to mark work complete. They record the harness, PR, branch, full input SHA, process status, review artifact, and output fingerprint. The runner saves `running` before launching and `reviewed` only after validating a successful completion and copying the review artifact. `reviewed` means fixes await parent validation, not that the Review step is finished. Keep these files until the pipeline finishes; they let a fresh parent recover without the child conversation.
 
-`scripts/codex-review.py` owns `.notes/go-codex-review-state.json` and per-attempt files under `.notes/go-codex-reviews/` in the same way. `reviewed` means its findings in `findings.json` await the parent's verification. The parent's uncommitted fixes do not make that result stale, but a new commit does.
+`scripts/correctness-review.py` owns `.notes/go-correctness-review-state.json` and per-attempt files under `.notes/go-correctness-reviews/` in the same way. When only a review under the `go-codex-review` names exists, `status` reports it and `run` reuses it while HEAD, the branch, and its findings are unchanged. The next new review writes the new names. `reviewed` means its findings in `findings.json` await the parent's verification. The parent's uncommitted fixes do not make that result stale, but a new commit does.
 
 ## Steps
 
@@ -147,7 +147,7 @@ When `active-stage` is `final-simplify` and HEAD is still the `reviews-addressed
 - A clean tree with HEAD on the `Simplify review fixes` commit means the commit landed but the bookkeeping did not. Go straight to the bookkeeping, because rerunning `simplify` would read that commit and could add another.
 - A clean tree with HEAD still at the `reviews-addressed` sha reruns Final simplify from the start.
 
-When `active-stage` is `correctness-review` or `correctness-fix-review`, that step stopped partway. Resume inside it, ahead of the table below, because its fix commit leaves the earlier entries behind HEAD. Read `python3 "$GO_SKILL_DIR/scripts/codex-review.py" status`:
+When `active-stage` is `correctness-review` or `correctness-fix-review`, that step stopped partway. Resume inside it, ahead of the table below, because its fix commit leaves the earlier entries behind HEAD. Read `python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status`:
 
 - `phase: running` means a correctness review is still running. Wait for it.
 - `phase: reviewed` with `stale: false` resumes at the step's verify-and-fix substep, even when the parent's fixes leave the tree dirty. `## Correctness findings` in the state file says which findings already have a verdict. When `active-stage` is `correctness-review`, first record the status's `run_id` as `correctness-run`, because the run may have finished after the parent stopped.
@@ -460,16 +460,16 @@ Otherwise run `simplify` over those commits, recording declined findings and hel
 
 ### Correctness review
 
-The reviewer that `REVIEWER` names reviews the whole branch for correctness after every other review and Final simplify, so it reads the code as it will merge. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the reviewer checks and how far past the diff it reads.
+The reviewer that `REVIEWER` names reviews the whole branch for correctness after every other review and Final simplify, so it reads the code as it will merge. [scripts/correctness-review-prompt.md](scripts/correctness-review-prompt.md) says what the reviewer checks and how far past the diff it reads.
 
-`scripts/codex-review.py` runs the reviewer in a fresh session at max reasoning effort with skills and plugins turned off. With `--reviewer codex`, it runs `codex exec` on the GPT-6.2-Astra model in Codex's read-only sandbox with subagents turned off. With `--reviewer claude`, it runs `claude -p` on Fable, with Opus as its fallback, with only the read and search tools and the commit log and diff in its prompt, so it cannot run commands or tests. It fails the review when the reviewer edits the checkout or returns findings that do not match the schema. A missing or signed-out reviewer CLI fails the runner with an error that says so. Stop the run there with that error, under `--unattended` as a `## Blocked` entry, and never fall back to `review-code` or a subagent review.
+`scripts/correctness-review.py` runs the reviewer in a fresh session at max reasoning effort with skills and plugins turned off. With `--reviewer codex`, it runs `codex exec` on the GPT-6.2-Astra model in Codex's read-only sandbox with subagents turned off. With `--reviewer claude`, it runs `claude -p` on Fable, with Opus as its fallback, with only the read and search tools and the commit log and diff in its prompt, so it cannot run commands or tests. It fails the review when the reviewer edits the checkout or returns findings that do not match the schema. A missing or signed-out reviewer CLI fails the runner with an error that says so. Stop the run there with that error, under `--unattended` as a `## Blocked` entry, and never fall back to `review-code` or a subagent review.
 
 Save `active-stage: correctness-review` and `next-action: run-review`. Pass the intent path that Judgment calls defines as `--intent`. The base is where the branch leaves the PR's base branch, so a stacked PR reviews only its own commits:
 
 ```bash
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
 echo "REF=$REF NOTES=$NOTES"
-python3 "$GO_SKILL_DIR/scripts/codex-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
+python3 "$GO_SKILL_DIR/scripts/correctness-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
   --pr-url "$(gh pr view --json url -q .url)" --base "$(git merge-base "$REF" HEAD)" --intent "<intent path>"
 ```
 
@@ -500,13 +500,13 @@ When the fixes changed the tree, run the default `comment-cleanup` over them, ap
 The same reviewer reviews only the commit that Correctness review made, once. Save `active-stage: correctness-fix-review`. Read the commit the first review read:
 
 ```bash
-CORRECTNESS_INPUT_SHA=$(jq -r .input_sha ".notes/go-codex-reviews/$CORRECTNESS_RUN/state.json")
+CORRECTNESS_INPUT_SHA=$(set -o pipefail; python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er .input_sha)
 ```
 
 `$CORRECTNESS_RUN` is the header's `correctness-run`. The fix review keeps that run's reviewer, so a resume in the other harness does not have the fixes reviewed by the model that wrote them. Pass the model that wrote the fixes as `--session-model`. That is the header's `correctness-fixed-by`, because a resume can run the fix review in a session other than the one that fixed the findings:
 
 ```bash
-REVIEWER=$(jq -r '.reviewer // "codex"' ".notes/go-codex-reviews/$CORRECTNESS_RUN/state.json")
+REVIEWER=$(set -o pipefail; python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er '.reviewer // "codex"')
 SESSION_MODEL=<the header's correctness-fixed-by, or this session's model when the header has none>
 ```
 
