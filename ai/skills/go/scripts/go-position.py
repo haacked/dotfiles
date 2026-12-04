@@ -214,7 +214,7 @@ class Position:
         value = self.entries.get(key)
         if key == "plan":
             plan = self.header.get("plan", "")
-            if (plan and plan != "pending") or "implement" in self.entries:
+            if (plan and plan != "pending") or self.entries.get("implement"):
                 return "done", ""
             return "missing", "no plan recorded"
         if key == "implement":
@@ -282,8 +282,8 @@ class Position:
         return "stale", "the PR left the merge queue without merging"
 
     def review_fixes_in_tree(self):
-        # A new cycle can find the earlier task's review still fresh. Review cannot have run in this cycle before Implement.
-        return bool(self.entries.get("implement")) and fresh(self.facts["review"])
+        # A new cycle can find the earlier task's review still fresh. Review cannot have run in this cycle before Quality passes.
+        return bool(self.entries.get("simplify-commit")) and fresh(self.facts["review"])
 
     def table(self, start=0):
         """Returns (index of the first row that is not done, its state, why), or None."""
@@ -446,8 +446,9 @@ class Position:
             return self.result("Review", "commit-review-fixes", "the saved validation evidence matches the runner and the tree")
         if fresh(review):
             return self.result("Review", "validate-review-fixes", "the review finished and is not stale")
-        # run-review.py refuses some launches before it saves running. The earlier pass's validated result then stays in place.
-        if action == "run-review" and reviewed and review.get("run_id") == self.header.get("review-run") and review.get("input_sha") != self.facts["head"]:
+        # run-review.py refuses some launches before it saves running. The earlier pass's result, or another branch's, then stays in place.
+        earlier = review.get("run_id") == self.header.get("review-run") or review.get("branch") != self.facts["branch"]
+        if action == "run-review" and reviewed and earlier and review.get("input_sha") != self.facts["head"]:
             return None
         if (
             action == "commit-review-fixes"
@@ -557,7 +558,7 @@ def read_status(process, script):
     return json.loads(stdout)
 
 
-def gather(root):
+def gather(root, after=None):
     state_path = root / ".notes" / "go-state.md"
     state = parse_state(state_path.read_text()) if state_path.exists() else None
     branch = current_branch(root)
@@ -579,7 +580,7 @@ def gather(root):
     facts["head_subject"] = subject
     facts["resolved"] = resolve(root, {sha_token(value) for value in entries.values() if re.fullmatch(r"[0-9a-f]{4,40}", sha_token(value))})
     ci_started = facts["resolved"].get(sha_token(entries.get("ci-started")))
-    if stage == "wait-for-ci" and ci_started:
+    if after is None and stage == "wait-for-ci" and state["header"].get("next-action") == "watch-ci" and ci_started:
         ancestry = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ci_started, head], capture_output=True, text=True)
         if ancestry.returncode not in (0, 1):
             raise InputError(f"could not tell whether ci-started is an ancestor of HEAD: {ancestry.stderr.strip()}")
@@ -596,7 +597,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip()).resolve()
-        facts = gather(root)
+        facts = gather(root, args.after)
         position = Position(facts, GitHub(root, facts["branch"]))
         print(json.dumps(position.decide(after=args.after), indent=2))
         return 0

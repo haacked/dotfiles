@@ -307,7 +307,7 @@ class PositionTest(unittest.TestCase):
         header = {"active-stage": "review-code", "next-action": next_action, **kwargs.pop("header", {})}
         return facts(entries_before("review-code"), header=header, **kwargs)
 
-    REVIEWED = {"phase": "reviewed", "stale": False, "run_id": RUN, "artifact_valid": True, "current_sha": HEAD, "current_branch": "feature", "current_fingerprint": "f1"}
+    REVIEWED = {"phase": "reviewed", "stale": False, "run_id": RUN, "branch": "feature", "artifact_valid": True, "current_sha": HEAD, "current_branch": "feature", "current_fingerprint": "f1"}
     EVIDENCE = {"review-run": RUN, "review-validated-sha": HEAD, "review-validated-branch": "feature", "review-validated-fingerprint": "f1"}
     LANDED_HEADER = dict(EVIDENCE, **{"review-validated-sha": PARENT})
     LANDED_REVIEW = dict(REVIEWED, stale=True, input_sha=PARENT, current_sha=HEAD)
@@ -366,6 +366,12 @@ class PositionTest(unittest.TestCase):
     def test_earlier_task_review_does_not_skip_plan(self):
         self.assert_next(facts({}, header={"plan": "pending"}, review=self.REVIEWED), "Plan")
         self.assert_next(facts({}, header={"plan": "pending"}, review=self.REVIEWED, dirty=True), "Plan")
+        self.assert_next(facts({"implement": "done"}, header={"plan": "brief", "simplify-scope": "branch"}, review=self.REVIEWED), "Quality passes")
+
+    def test_review_unstarted_launch_ignores_another_branchs_result(self):
+        other = dict(self.REVIEWED, stale=True, input_sha=OLD, branch="other")
+        self.assert_next(self.review("run-review", review=other), "Review")
+        self.assert_next(self.review("run-review", review=dict(other, branch="feature")), "Review", "inspect-failure")
 
     def test_review_run_review_failure_still_needs_inspection(self):
         for review in ({"phase": "failed", "input_sha": HEAD}, {"phase": "failed"}, dict(self.REVIEWED, stale=True, input_sha=HEAD)):
@@ -387,6 +393,7 @@ class PositionTest(unittest.TestCase):
 
     def test_plan_done_by_plan_or_implement(self):
         self.assert_next(facts({}, header={"plan": "pending"}), "Plan")
+        self.assert_next(facts({"implement": ""}, header={"plan": "pending"}), "Plan")
         self.assert_next(facts({}, header={"plan": "~/plans/x.md"}), "Implement")
         self.assert_next(facts({"implement": "done"}, header={"plan": ""}), "Quality passes")
 
@@ -671,6 +678,15 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual((code, result["substep"]), (0, "repairs-bookkeeping"), result)
 
     def test_unreadable_ci_started_ancestry_exits_1(self):
+        self.break_ancestry()
+        with self.assertRaisesRegex(go_position.InputError, "ancestor"):
+            go_position.gather(self.repo)
+
+    def test_after_does_not_read_ancestry(self):
+        self.break_ancestry()
+        self.assertFalse(go_position.gather(self.repo, after="wait-for-ci")["ci_started_is_ancestor"])
+
+    def break_ancestry(self):
         missing = "f" * 40
         state = "\n".join(["# /go state", "branch: feature", "plan: brief", "active-stage: wait-for-ci", "next-action: watch-ci", "", "- implement: done", f"- ci-started: {self.old[:7]}", ""])
         (self.repo / ".notes/go-state.md").write_text(state)
@@ -683,8 +699,6 @@ class EndToEndTest(unittest.TestCase):
 
         go_position.subprocess.run = fake_run
         self.addCleanup(setattr, go_position.subprocess, "run", real_git)
-        with self.assertRaisesRegex(go_position.InputError, "ancestor"):
-            go_position.gather(self.repo)
 
 
 if __name__ == "__main__":

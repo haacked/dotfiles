@@ -137,7 +137,7 @@ Substitute the default branch for `<default>`. In this step, the branch's commit
 
 **Work branch guard.** If HEAD is detached or the current branch is the repo's default branch, create and switch to `haacked/$SLUG` before anything commits — uncommitted work carries over with the checkout. If the default branch also had local commits its upstream lacks, they're on the new branch now; point the default branch back at its upstream (`git branch -f <default> origin/<default>`) so the work lives only on the feature branch, and say so in the position report. A branch created here has no PR yet — leave `pr` pending regardless of what the earlier lookup returned.
 
-**Compute the resume point.** Run the position script from the worktree. It reads `MERGE_PR` and `SKIP_CI` from the header's `merge-pr` and `skip-ci`, so write them back first:
+**Compute the resume point.** Run the position script from the worktree. It reads `MERGE_PR`, `SKIP_CI`, and `SKIP_REVIEWHOG` from the header's `merge-pr`, `skip-ci`, and `skip-reviewhog`, so write them back first:
 
 ```bash
 python3 "$GO_SKILL_DIR/scripts/go-position.py"
