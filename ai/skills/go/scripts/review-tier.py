@@ -358,15 +358,13 @@ def without_fenced_blocks(text):
     """
     kept = []
     opener = None
-    held = []
+    start = 0
     for line in text.split("\n"):
         fence = FENCE_LINE.fullmatch(line)
         if opener is None:
             if fence and not (fence.group(1)[0] == "`" and "`" in fence.group(2)):
                 opener = fence.group(1)
-                held = [line]
-            else:
-                kept.append(line)
+                start = len(kept)
         elif (
             fence
             and fence.group(1)[0] == opener[0]
@@ -374,10 +372,9 @@ def without_fenced_blocks(text):
             and not fence.group(2).strip()
         ):
             opener = None
-        else:
-            held.append(line)
-    if opener is not None:
-        kept += held
+            del kept[start:]
+            continue
+        kept.append(line)
     return "\n".join(kept)
 
 
