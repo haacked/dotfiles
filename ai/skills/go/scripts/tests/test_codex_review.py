@@ -562,8 +562,9 @@ class CodexReviewTests(unittest.TestCase):
                 self.assertEqual(state["model"], expected)
                 args = self.reviews()[-1]["args"]
                 self.assertEqual(args[args.index("--model") + 1], expected)
-        fable_args = self.reviews()[0]["args"]
-        self.assertEqual(fable_args[fable_args.index("--fallback-model") + 1], "sonnet")
+        for review in self.reviews()[:2]:
+            args = review["args"]
+            self.assertEqual(args[args.index("--fallback-model") + 1], "sonnet")
 
     def test_detached_head_is_refused_unless_allowed(self):
         self.git("checkout", "-q", "--detach")

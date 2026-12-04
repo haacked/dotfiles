@@ -194,6 +194,18 @@ def claude_result(attempt):
     return None
 
 
+def claude_structured_output(attempt):
+    """Reads a successful `claude -p --json-schema` run's structured output."""
+    output = claude_result(attempt)
+    if (
+        output is None
+        or output.get("subtype") != "success"
+        or output.get("is_error") is not False
+    ):
+        raise ValueError("Claude did not report a successful review turn")
+    return output.get("structured_output")
+
+
 def codex_result(attempt):
     """Reads a `codex exec --json` run's final message from result.json once its events show a completed turn."""
     completed = False

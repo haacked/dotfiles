@@ -236,7 +236,7 @@ Skip it only if you stopped early without working the comments, which is exactly
 
 A second model reviews the commits this run made, `$START_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer is the model that is not running this skill: set `HARNESS` to `codex` when Codex runs this skill and to `claude` in every other harness, and set `REVIEWER` to the other one. When the reviewer's CLI is missing or signed out, the runner reviews on `HARNESS`'s own CLI instead and returns a `warning`. `SESSION_MODEL` is the model this session runs on, such as `claude-sonnet-5-5`, and the runner picks a different model from it. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
 
-`scripts/codex-review.py` is a copy of the `go` skill's correctness review runner. It starts the reviewer in a fresh session on that CLI's strongest model, which the runner names, with skills and plugins turned off. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. Codex runs in its read-only sandbox. Claude gets only the read and search tools, with the commit log and the diff in its prompt, so it cannot run commands or tests. The runner fails the review when the reviewer edits the checkout or returns findings that do not match the schema.
+`scripts/codex-review.py` is a copy of the `go` skill's correctness review runner. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. A Claude reviewer cannot run commands or tests, so substep 4 runs a finding's breaking input before trusting it.
 
 **Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. Under `--no-commit`, run substep 3 below first. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Skip the review in exactly these cases:
 
@@ -255,9 +255,9 @@ A second model reviews the commits this run made, `$START_SHA..HEAD`, for correc
      --pr-url "https://github.com/$REPO/pull/$PR_NUMBER" --base "$START_SHA"
    ```
 
-   `--namespace` keeps this review's state in `.notes/address-pr-reviews-codex-review-state.json`, so it never replaces the state of a `go` correctness review in the same checkout. `--allow-detached` accepts the detached checkout an agent harness makes. Start the command with the harness's background or yielding execution support and poll it. A review can take 10 minutes or more, and the runner's default timeout is 90 minutes. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, and base and a clean checkout reuses a finished review.
+   Start the command with the harness's background or yielding execution support and poll it. A review can take 10 minutes or more, and the runner's default timeout is 90 minutes. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, and base and a clean checkout reuses a finished review.
 
-   Go on only when the runner prints `phase: reviewed` without `stale: true`. When its `error` says the fallback also failed, skip the review. For any other failure, read `error` and `error_log`, then retry once. A second failure skips the review.
+   Go on only when the runner prints `phase: reviewed` without `stale: true`. For a failure that **Skipping** does not list, read `error` and `error_log`, then retry once.
 
 3. **Remove the review commit.** Under `--no-commit`, run `git reset --soft "$START_SHA"` once the last runner attempt exits, whatever its outcome. HEAD is then where this run started, and the fixes stay staged for the invoker.
 

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from review_runner import (  # noqa: E402
     PARENT_SESSION_VARIABLES,
     attempt_file_valid,
-    claude_result,
+    claude_structured_output,
     codex_result,
     git,
     interrupt,
@@ -36,9 +36,9 @@ from review_runner import (  # noqa: E402
 
 
 PROMPT_FILE = Path(__file__).resolve().parent / "codex-review-prompt.md"
-# Each reviewer's models, strongest first. The review uses the first one, whatever model the
-# CLI's config names, unless the session that asks for the review already runs on it.
-# Claude's next model also answers when the chosen one is busy or unavailable.
+# Each reviewer's models, strongest first. The review uses the first one that the asking session
+# does not run on. It ignores the model that the CLI's config names.
+# Claude's next such model answers when the chosen one is busy or unavailable.
 CODEX_MODELS = ["gpt-6.2-astra", "gpt-5.6-sol"]
 CLAUDE_MODELS = ["fable", "opus", "sonnet"]
 # Claude gets no Bash, because a git read command such as `git diff --output=<path>` writes files.
@@ -134,14 +134,14 @@ def status(root, paths):
     return state
 
 
-def codex_command(root, attempt, model, effort):
+def codex_command(root, attempt, models, effort):
     return [
         "codex",
         "exec",
         "--json",
         "--ephemeral",
         "--model",
-        model,
+        models[0],
         "--sandbox",
         "read-only",
         "--disable",
@@ -164,7 +164,7 @@ def codex_command(root, attempt, model, effort):
     ]
 
 
-def claude_command(_root, _attempt, model, effort):
+def claude_command(_root, _attempt, models, effort):
     # --restricted ignores the user's settings files, so their allow rules cannot add a tool.
     # --permission-prompts none denies every tool call outside the read-only list below.
     return [
@@ -182,9 +182,9 @@ def claude_command(_root, _attempt, model, effort):
         "--strict-mcp-config",
         "--disable-slash-commands",
         "--model",
-        model,
+        models[0],
         "--fallback-model",
-        CLAUDE_MODELS[CLAUDE_MODELS.index(model) + 1],
+        models[1],
         "--effort",
         effort,
         "--tools",
@@ -192,10 +192,6 @@ def claude_command(_root, _attempt, model, effort):
         "--allowed-tools",
         ",".join(CLAUDE_TOOLS),
     ]
-
-
-def codex_signed_in(result):
-    return result.returncode == 0
 
 
 def claude_signed_in(result):
@@ -210,29 +206,14 @@ def claude_signed_in(result):
     )
 
 
-def codex_review_result(attempt):
-    return codex_result(attempt)
-
-
-def claude_review_result(attempt):
-    output = claude_result(attempt)
-    if (
-        output is None
-        or output.get("subtype") != "success"
-        or output.get("is_error") is not False
-    ):
-        raise ValueError("Claude did not report a successful review turn")
-    return output.get("structured_output")
-
-
 REVIEWERS = {
     "codex": {
         "models": CODEX_MODELS,
         "command": codex_command,
         "status": ["codex", "login", "status"],
-        "signed_in": codex_signed_in,
+        "signed_in": lambda result: result.returncode == 0,
         "sign_in": "codex login",
-        "result": codex_review_result,
+        "result": codex_result,
     },
     "claude": {
         "models": CLAUDE_MODELS,
@@ -240,20 +221,18 @@ REVIEWERS = {
         "status": ["claude", "auth", "status"],
         "signed_in": claude_signed_in,
         "sign_in": "claude auth login",
-        "result": claude_review_result,
+        "result": claude_structured_output,
     },
 }
 
 
-def review_model(reviewer, session_model):
-    """The reviewer's strongest model, or its next one when the asking session runs on the strongest.
+def review_models(reviewer, session_model):
+    """The reviewer's models, strongest first, without the asking session's model.
 
     A review by the model that wrote the change repeats that model's mistakes.
     """
-    strongest, alternate = REVIEWERS[reviewer]["models"][:2]
-    if session_model and strongest in session_model.lower():
-        return alternate
-    return strongest
+    session_model = (session_model or "").lower()
+    return [m for m in REVIEWERS[reviewer]["models"] if m not in session_model]
 
 
 def available_reviewer(args, environment):
@@ -419,9 +398,8 @@ def resolve_base(root, base, head):
 
 
 def run(args, root, paths):
-    notes = paths.notes
-    notes.mkdir(exist_ok=True)
-    with open_lock(notes, paths.lock.name) as lock:
+    paths.notes.mkdir(exist_ok=True)
+    with open_lock(paths.notes, paths.lock.name) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -435,8 +413,7 @@ def run(args, root, paths):
             previous["phase"] == "reviewed"
             and not before["dirty"]
             and previous.get("pr_url") == args.pr_url
-            and previous.get("requested_reviewer", previous.get("reviewer", "codex"))
-            == args.reviewer
+            and previous.get("requested_reviewer", "codex") == args.reviewer
             and previous.get("effort", "max") == args.effort
             and previous.get("base_sha") == base_sha
             and not mark_stale(previous, root, before, paths)["stale"]
@@ -454,12 +431,10 @@ def run(args, root, paths):
 
 
 def review_attempt(args, root, paths, lock, before, base_sha):
-    notes = paths.notes
-    state_path = paths.state
     run_id = str(uuid.uuid4())
-    attempt = notes / paths.attempts / run_id
+    attempt = paths.notes / paths.attempts / run_id
     attempt.mkdir(parents=True)
-    notes_descriptor = open_directory(notes)
+    notes_descriptor = open_directory(paths.notes)
     attempts_descriptor = open_directory(attempt.parent)
     attempt_descriptor = open_directory(attempt)
     state = {
@@ -479,14 +454,14 @@ def review_attempt(args, root, paths, lock, before, base_sha):
         state["intent"] = str(Path(args.intent).expanduser().resolve())
     process = None
     try:
-        save_in_directory(notes_descriptor, state_path.name, state)
+        save_in_directory(notes_descriptor, paths.state.name, state)
         save_in_directory(attempt_descriptor, "state.json", state)
         environment = os.environ.copy()
         for name in PARENT_SESSION_VARIABLES:
             environment.pop(name, None)
         reviewer, warning = available_reviewer(args, environment)
-        model = review_model(reviewer, args.session_model)
-        state.update(reviewer=reviewer, model=model)
+        models = review_models(reviewer, args.session_model)
+        state.update(reviewer=reviewer, model=models[0])
         if warning:
             state["warning"] = warning
         title, body = pull_request(args.pr_url, environment)
@@ -499,14 +474,13 @@ def review_attempt(args, root, paths, lock, before, base_sha):
             change_text(root, reviewer, base_sha, before["input_sha"]),
         )
         save_in_directory(attempt_descriptor, "request.txt", prompt)
-        if reviewer == "codex":
-            save_in_directory(attempt_descriptor, "schema.json", SCHEMA)
+        save_in_directory(attempt_descriptor, "schema.json", SCHEMA)
         with (
             (attempt / "stdout.jsonl").open("w") as stdout,
             (attempt / "stderr.log").open("w") as stderr,
         ):
             process = subprocess.Popen(
-                REVIEWERS[reviewer]["command"](root, attempt, model, args.effort),
+                REVIEWERS[reviewer]["command"](root, attempt, models, args.effort),
                 cwd=root,
                 env=environment,
                 stdin=subprocess.PIPE,
@@ -517,10 +491,10 @@ def review_attempt(args, root, paths, lock, before, base_sha):
                 pass_fds=(lock.fileno(),),
             )
             state["child_pid"] = process.pid
-            save_in_directory(notes_descriptor, state_path.name, state)
+            save_in_directory(notes_descriptor, paths.state.name, state)
             process.communicate(prompt, timeout=args.timeout)
         stop_process(process)
-        verify_directory(notes, notes_descriptor, "notes")
+        verify_directory(paths.notes, notes_descriptor, "notes")
         verify_directory(attempt.parent, attempts_descriptor, "review attempts")
         verify_directory(attempt, attempt_descriptor, "review attempt")
         if process.returncode:
@@ -555,7 +529,7 @@ def review_attempt(args, root, paths, lock, before, base_sha):
     finally:
         try:
             save_in_directory(attempt_descriptor, "state.json", state)
-            save_in_directory(notes_descriptor, state_path.name, state)
+            save_in_directory(notes_descriptor, paths.state.name, state)
         finally:
             os.close(attempt_descriptor)
             os.close(attempts_descriptor)

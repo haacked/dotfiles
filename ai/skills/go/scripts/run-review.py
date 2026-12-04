@@ -27,6 +27,7 @@ from review_runner import (  # noqa: E402
     PARENT_SESSION_VARIABLES,
     attempt_file_valid,
     claude_result,
+    claude_structured_output,
     codex_result,
     current_branch,
     git,
@@ -482,14 +483,7 @@ def check_usage_limit(attempt, claude_config_dir):
 
 def completion(harness, attempt):
     if harness == "claude":
-        output = claude_result(attempt)
-        if (
-            output is None
-            or output.get("subtype") != "success"
-            or output.get("is_error") is not False
-        ):
-            raise ValueError("Claude did not report a successful review turn")
-        result = output.get("structured_output")
+        result = claude_structured_output(attempt)
     else:
         result = codex_result(attempt)
     if not isinstance(result, dict) or not all(
