@@ -463,9 +463,18 @@ def run(args, root, paths, legacy):
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("A review is already running in this worktree")
-        for candidate in (paths, legacy):
+        # A legacy state older than the current one belongs to a finished run. Its child PID may now name another process.
+        candidates = [paths]
+        if legacy.state.exists() and (
+            not paths.state.exists()
+            or legacy.state.stat().st_mtime > paths.state.stat().st_mtime
+        ):
+            candidates.append(legacy)
+        for candidate in candidates:
             state = read_state(candidate.state)
-            if state["phase"] == "running" and process_exists(state.get("child_pid")):
+            if state.get("phase") == "running" and process_exists(
+                state.get("child_pid")
+            ):
                 raise ValueError("The previous review process is still running")
         recorded = last_review(paths, legacy)
         previous = read_state(recorded.state)

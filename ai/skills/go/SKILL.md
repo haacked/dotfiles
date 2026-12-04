@@ -500,13 +500,13 @@ When the fixes changed the tree, run the default `comment-cleanup` over them, ap
 The same reviewer reviews only the commit that Correctness review made, once. Save `active-stage: correctness-fix-review`. Read the commit the first review read:
 
 ```bash
-CORRECTNESS_INPUT_SHA=$(python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er .input_sha)
+CORRECTNESS_INPUT_SHA=$(set -o pipefail; python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er .input_sha)
 ```
 
 `$CORRECTNESS_RUN` is the header's `correctness-run`. The fix review keeps that run's reviewer, so a resume in the other harness does not have the fixes reviewed by the model that wrote them. Pass the model that wrote the fixes as `--session-model`. That is the header's `correctness-fixed-by`, because a resume can run the fix review in a session other than the one that fixed the findings:
 
 ```bash
-REVIEWER=$(python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er '.reviewer // "codex"')
+REVIEWER=$(set -o pipefail; python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er '.reviewer // "codex"')
 SESSION_MODEL=<the header's correctness-fixed-by, or this session's model when the header has none>
 ```
 

@@ -36,14 +36,16 @@ with open(os.environ["REVIEW_TEST_CALLS"], "a") as calls:
     calls.write(json.dumps({"tool": name, "args": args}) + "\n")
 probe = os.environ.get("REVIEW_TEST_PROBE_LOCK")
 if probe and name in ("codex", "claude") and "status" not in args[:2]:
-    import fcntl
-    with open(probe, "a") as handle:
+    target = os.stat(probe)
+    inherited = False
+    for descriptor in range(3, 256):
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            held = "free"
-        except BlockingIOError:
-            held = "held"
-    Path(probe + ".result").write_text(held)
+            found = os.fstat(descriptor)
+        except OSError:
+            continue
+        if (found.st_dev, found.st_ino) == (target.st_dev, target.st_ino):
+            inherited = True
+    Path(probe + ".result").write_text("inherited" if inherited else "missing")
 if name == "gh":
     if mode == "gh_failure":
         print("could not resolve to a PullRequest", file=sys.stderr)
@@ -819,13 +821,13 @@ class CorrectnessReviewTests(unittest.TestCase):
 
             self.assert_refused(self.run_review(), "already running")
 
-    def test_a_review_holds_the_legacy_lock_until_it_finishes(self):
+    def test_the_reviewer_inherits_the_legacy_lock(self):
         probe = self.repo / ".notes/go-codex-review.lock"
         self.env["REVIEW_TEST_PROBE_LOCK"] = str(probe)
 
         self.assert_success(self.run_review())
 
-        self.assertEqual(Path(str(probe) + ".result").read_text(), "held")
+        self.assertEqual(Path(str(probe) + ".result").read_text(), "inherited")
 
     def test_a_live_legacy_child_blocks_a_new_review_beside_a_current_state(self):
         notes = self.repo / ".notes"
@@ -840,6 +842,24 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("still running", result.stderr)
         self.assertEqual(self.reviews(), [])
+
+    def test_a_legacy_state_older_than_the_current_one_never_blocks(self):
+        reviewed = self.assert_success(self.run_review())
+        legacy_state = self.repo / ".notes/go-codex-review-state.json"
+        legacy_state.write_text(
+            json.dumps({"phase": "running", "child_pid": os.getpid()})
+        )
+        stamp = self.state_path.stat().st_mtime - 60
+        os.utime(legacy_state, (stamp, stamp))
+
+        again = self.assert_success(self.run_review())
+
+        self.assertEqual(again["run_id"], reviewed["run_id"])
+        legacy_state.write_text("{}")
+        os.utime(legacy_state, (stamp, stamp))
+        self.assertEqual(
+            self.assert_success(self.run_review())["run_id"], reviewed["run_id"]
+        )
 
     def test_status_skips_an_attempt_file_that_names_another_run(self):
         legacy = self.assert_success(self.run_review())
