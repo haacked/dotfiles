@@ -123,6 +123,8 @@ CORRECTNESS_COMMITS = {
 SIMPLIFY_COMMIT = "Simplify review fixes"
 REVIEW_COMMIT = "Address review findings"
 QUEUED_STATES = {"landed", "testing"}
+TEST_PLAN_OUTCOMES = {"skipped", "manual", "passed", "failed", "not-run"}
+REVIEW_PREREQUISITES = ("simplify-commit", "pr", "reviewhog-requested")
 MERGE_STATE_QUERY = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state isInMergeQueue } } }"
 
 
@@ -249,6 +251,8 @@ class Position:
             state, why = self.by_head(key)
             if state == "done" and suffix(value) == "not-run":
                 return "stale", "the test plan did not run"
+            if state == "done" and suffix(value) not in TEST_PLAN_OUTCOMES:
+                return "stale", f"the entry records no outcome the step defines: {value}"
             return state, why
         if key == "stamphog":
             if value == "skipped":
@@ -277,14 +281,14 @@ class Position:
         if outcome != "enqueued":
             return "stale", f"the merge was {outcome or 'not recorded'}; an approval may have arrived since"
         if not remote:
-            return "done", "enqueued"
+            return "unchecked", "enqueued, and the queue was not read"
         if self.github.merged_or_queued(self.entries.get("pr")):
             return "done", "merged or still queued"
         return "stale", "the PR left the merge queue without merging"
 
     def review_fixes_in_tree(self):
-        # A new cycle can find the earlier task's review still fresh. Review cannot have run in this cycle before Quality passes.
-        return bool(self.entries.get("simplify-commit")) and fresh(self.facts["review"])
+        # A new cycle can find the earlier task's review still fresh. Review cannot have run in this cycle before the steps ahead of it.
+        return all(self.entries.get(key) for key in REVIEW_PREREQUISITES) and fresh(self.facts["review"])
 
     def table(self, start=0):
         """Returns (index of the first row that is not done, its state, why), or None."""
@@ -448,8 +452,9 @@ class Position:
         if fresh(review):
             return self.result("Review", "validate-review-fixes", "the review finished and is not stale")
         # run-review.py refuses some launches before it saves running. The earlier pass's result, or another branch's, then stays in place.
-        earlier = review.get("run_id") == self.header.get("review-run") or review.get("branch") != self.facts["branch"]
-        if action == "run-review" and reviewed and earlier and review.get("input_sha") != self.facts["head"]:
+        other_branch = review.get("branch") != self.facts["branch"]
+        earlier_pass = review.get("run_id") == self.header.get("review-run") and review.get("input_sha") != self.facts["head"]
+        if action == "run-review" and reviewed and (other_branch or earlier_pass):
             return None
         if (
             action == "commit-review-fixes"
@@ -522,7 +527,10 @@ class GitHub:
             ["gh", "api", "graphql", "-f", f"query={MERGE_STATE_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"],
             "the PR's merge state",
         )
-        pr = data["data"]["repository"]["pullRequest"]
+        pr = ((data or {}).get("data") or {}).get("repository") or {}
+        pr = pr.get("pullRequest")
+        if not isinstance(pr, dict):
+            raise InputError("could not read the PR's merge state: GraphQL returned no pull request")
         if pr["state"] == "MERGED" or pr["isInMergeQueue"]:
             return True
         queue = self.run(["bash", str(CI_QUEUE_STATUS), number, repo], "the merge queue")
@@ -572,7 +580,7 @@ def gather(root, after=None):
         # Only the correctness rule reads this status, and --after skips that rule.
         if after is None and stage in CORRECTNESS_COMMITS:
             processes["correctness"] = ("correctness-review.py", runner_status(root, "correctness-review.py"))
-    head, parents, subject = git(root, "log", "-1", "--format=%H%x00%P%x00%s", "HEAD").decode().rstrip("\n").split("\0", 2)
+    head, parents, subject = git(root, "log", "-1", "--no-show-signature", "--format=%H%x00%P%x00%s", "HEAD").decode().rstrip("\n").split("\0", 2)
     status = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", *PATHSPEC)
     facts = {"state": state, "branch": branch, "head": head, "dirty": bool(status), "resolved": {}, "ci_started_is_ancestor": False}
     if state is None:

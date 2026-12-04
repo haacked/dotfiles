@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -378,9 +380,14 @@ class PositionTest(unittest.TestCase):
         self.assert_next(facts({}, header={"plan": "pending"}, review=self.REVIEWED, dirty=True), "Plan")
         self.assert_next(facts({"implement": "done"}, header={"plan": "brief", "simplify-scope": "branch"}, review=self.REVIEWED), "Quality passes")
 
+    def test_earlier_task_review_does_not_skip_open_the_pr(self):
+        entries = {"implement": "done", "simplify-commit": H}
+        self.assert_next(facts(entries, review=self.REVIEWED), "Open the PR", github=FakeGitHub(number=None))
+
     def test_review_unstarted_launch_ignores_another_branchs_result(self):
         other = dict(self.REVIEWED, stale=True, input_sha=OLD, branch="other")
         self.assert_next(self.review("run-review", review=other), "Review")
+        self.assert_next(self.review("run-review", review=dict(other, input_sha=HEAD)), "Review")
         self.assert_next(self.review("run-review", review=dict(other, branch="feature")), "Review", "inspect-failure")
 
     def test_review_run_review_failure_still_needs_inspection(self):
@@ -449,6 +456,20 @@ class PositionTest(unittest.TestCase):
     def test_short_shas_of_any_length_match_head(self):
         self.assert_next(facts(entries_before("reviews-addressed", review_code="aaaaaaaaa")), "Address reviews")
         self.assert_next(facts(entries_before("reviews-addressed", review_code="bogus")), "Review")
+
+    def test_test_plan_needs_a_defined_outcome(self):
+        for value in (H, f"{H} pending"):
+            with self.subTest(value=value):
+                self.assert_next(facts(done_entries(test_plan=value)), "Test plan")
+
+    def test_checklist_does_not_mark_an_unread_enqueue_done(self):
+        result, github = self.assert_next(facts(done_entries(ci=O, merge=f"{H} enqueued")), "Wait for CI", merge_pr=True)
+        self.assertNotIn("merged_or_queued", github.calls)
+        self.assertIn("· Merge (unchecked: enqueued, and the queue was not read)", result["steps"])
+
+    def test_null_graphql_pull_request_raises_input_error(self):
+        with self.assertRaises(go_position.InputError):
+            decide(facts(done_entries(merge=f"{H} enqueued")), github=real_github({"data": {"repository": {"pullRequest": None}}}), merge_pr=True)
 
     def test_empty_entries_count_as_missing(self):
         self.assert_next(facts({"implement": ""}), "Implement")
@@ -704,8 +725,28 @@ class EndToEndTest(unittest.TestCase):
 
     def test_unreadable_ci_started_ancestry_exits_1(self):
         self.break_ancestry()
-        with self.assertRaisesRegex(go_position.InputError, "ancestor"):
-            go_position.gather(self.repo)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = go_position.main([])
+        self.assertEqual(code, 1)
+        self.assertIn("ancestor", json.loads(output.getvalue())["error"])
+
+    def test_signed_log_output_does_not_change_head(self):
+        real_git = go_position.git
+
+        def signing_git(root, *args):
+            # git log prints a signature line ahead of the format under log.showSignature unless told not to.
+            output = real_git(root, *args)
+            if args[0] == "log" and "--no-show-signature" not in args:
+                return b"No signature\n" + output
+            return output
+
+        go_position.git = signing_git
+        self.addCleanup(setattr, go_position, "git", real_git)
+        self.write_state({"implement": "done"})
+        self.assertEqual(go_position.gather(self.repo)["head"], self.head)
 
     def test_after_does_not_read_ancestry(self):
         self.break_ancestry()
