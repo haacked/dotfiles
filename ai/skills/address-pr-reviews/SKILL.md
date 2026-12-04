@@ -236,7 +236,7 @@ Skip it only if you stopped early without working the comments, which is exactly
 
 A second model reviews the commits this run made, `$START_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer is the model that is not running this skill: set `HARNESS` to `codex` when Codex runs this skill and to `claude` in every other harness, and set `REVIEWER` to the other one. When the reviewer's CLI is missing or signed out, the runner reviews on `HARNESS`'s own CLI instead and returns a `warning`. `SESSION_MODEL` is the model this session runs on, such as `claude-sonnet-5-5`, and the runner picks a different model from it. [scripts/codex-review-prompt.md](scripts/codex-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
 
-`scripts/codex-review.py` is a copy of the `go` skill's correctness review runner. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. A Claude reviewer cannot run commands or tests, so substep 4 runs a finding's breaking input before trusting it.
+`scripts/codex-review.py` is a copy of the `go` skill's correctness review runner. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. A Claude reviewer cannot run commands or tests, so substep 4 below runs a finding's breaking input before trusting it.
 
 **Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. Under `--no-commit`, run substep 3 below first. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Skip the review in exactly these cases:
 
@@ -269,7 +269,7 @@ A second model reviews the commits this run made, `$START_SHA..HEAD`, for correc
 
    Fix every confirmed finding without asking, the way Step 4 fixes a legit comment: a failing test first when the code can exercise the bug, then the fix, then `git add` for each changed file. A finding that shows one breaking input stands for every input that reaches the same code, so fix and test them together.
 
-5. **Commit the fixes.** When the fixes changed files, apply the `comment-cleanup` rules over them as substep 3 does, `git add` each one again, and run the tests that cover them. Fix failures the fixes introduced. Then commit them by substep 4's rules, which set the message and name each file, or leave them staged under `--no-commit`. The reviewer does not review these fixes again.
+5. **Commit the fixes.** When the fixes changed files, apply the `comment-cleanup` rules over them as Step 5 substep 3 does, `git add` each one again, and run the tests that cover them. Fix failures the fixes introduced. Then commit them by Step 5 substep 4's rules, which set the message and name each file, or leave them staged under `--no-commit`. The reviewer does not review these fixes again.
 
 When the runner's output has a `warning`, the requested reviewer could not run. Open the summary with that `warning` line, word for word and on a line of its own, ahead of the fixed and dismissed counts, so the user installs or signs in to the missing CLI.
 

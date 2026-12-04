@@ -430,15 +430,31 @@ class CodexReviewTests(unittest.TestCase):
         self.assertEqual(args[args.index("--tools") + 1], "Read,Grep,Glob")
         self.assertEqual(args[args.index("--allowed-tools") + 1], "Read,Grep,Glob")
         self.assertFalse(any("Bash" in arg for arg in args))
+        self.assertEqual(args[args.index("--output-format") + 1], "json")
+        schema = json.loads(args[args.index("--json-schema") + 1])
+        self.assertEqual(schema["required"], ["status", "summary", "findings"])
+        self.assertEqual(args[args.index("--fallback-model") + 1], "opus")
         prompt = review["prompt"]
         self.assertIn("You cannot run commands", prompt)
         self.assertIn("Change the value", prompt)
         self.assertIn("-original\n+changed", prompt)
         self.assertNotIn("{{", prompt)
 
+    def test_claude_prompt_holds_a_plan_from_outside_the_checkout(self):
+        plan = self.root / "plan.md"
+        plan.write_text("# Plan\n\nKeep the value lowercase.\n")
+
+        self.assert_success(
+            self.run_review("--reviewer", "claude", "--intent", str(plan))
+        )
+
+        prompt = self.reviews()[0]["prompt"]
+        self.assertIn("<plan>\n# Plan\n\nKeep the value lowercase.\n\n</plan>", prompt)
+        self.assertNotIn(str(plan), prompt)
+
     def test_claude_prompt_leaves_out_a_diff_too_large_to_fit(self):
-        (self.repo / "big.txt").write_text("x\n" * 200_000)
-        self.git("add", "big.txt")
+        (self.repo / "a-big.txt").write_text("x\n" * 200_000)
+        self.git("add", "a-big.txt")
         self.git("commit", "-qm", "Add a large file")
 
         self.assert_success(self.run_review("--reviewer", "claude"))
@@ -446,7 +462,7 @@ class CodexReviewTests(unittest.TestCase):
         prompt = self.reviews()[0]["prompt"]
         self.assertIn("-original\n+changed", prompt)
         self.assertIn("leaves out these files", prompt)
-        self.assertIn("a/big.txt b/big.txt", prompt)
+        self.assertIn("a/a-big.txt b/a-big.txt", prompt)
         self.assertLess(len(prompt), 320_000)
 
     def test_claude_failures_fail_the_review(self):

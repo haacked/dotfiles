@@ -156,8 +156,8 @@ assert_run 'fail when the clone is present but the helper is gone' 0 '' 'non-zer
 # Step 5 runs the bundled Codex correctness review over this run's fixes. The runner
 # imports its sibling review_runner.py and reads its sibling prompt, so this run from
 # the copied folder fails when either one did not travel. The sandbox's git mock
-# refuses the runner's git calls, so this call puts the real git and stand-ins for
-# codex and gh first on its PATH. An agent harness checks the PR head out detached,
+# refuses the runner's git calls, so these calls put the real git and stand-ins for
+# codex, claude, and gh first on their PATH. An agent harness checks the PR head out detached,
 # which the review has to accept.
 real_git=$(command -v git)
 python=$(command -v python3)

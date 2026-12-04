@@ -111,6 +111,7 @@ Overwrite `$pending_file` with the wait script's stdout (its final verdict), the
 Run `check-pending-reviews.sh` once more. If new reviews started meanwhile, mention them and finish this step without waiting for them — one wait cycle per invocation; never loop back to Step 3.
 
 If any commits were made, offer the single deferred push to the PR branch. Under `--unattended`, push without asking. Follow the push rules in `address-pr-reviews` Step 5.
+
 Once that push succeeds, reply to the fixed bot comments in `$fixed_file` and resolve their threads. Run the script from the checkout you pushed, because it reads HEAD for the short hash:
 
 ```bash
