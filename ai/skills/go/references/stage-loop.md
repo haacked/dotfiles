@@ -1,6 +1,6 @@
 # Stage loop
 
-This file continues the Stage loop section of the `go` skill's `SKILL.md`, which defines the loop base and how to find a stage's commit. "The single pass" means [single-pass.md](single-pass.md), which continues that file's Single pass section. Read it whenever a step below uses the single pass's text, and never work from a summary of it. "Judgment calls" and "Smallest complete change" mean the parts of its Implement section with those names. All three stay in force here.
+This file continues the Stage loop section of the `go` skill's `SKILL.md`, which defines the loop base and how to find a stage's commit. "The single pass" means [single-pass.md](single-pass.md), which continues the Single pass section of `SKILL.md`. Read it whenever a step below uses the single pass's text, and never work from a summary of it. "Judgment calls" and "Smallest complete change" mean the parts of its Implement section with those names. All three stay in force here.
 
 Each agent reads the plan file itself, so the parent never pastes the plan into a prompt. Give each one these *reading instructions*: the plan path and the stage number, and that it reads the whole plan except the other stages' text, plus the `**Notes**` and `**Check**` line of every completed stage. The Notes name the interfaces and test files that earlier stages added, and the check step runs the earlier Check commands.
 
