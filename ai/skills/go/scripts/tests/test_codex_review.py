@@ -272,7 +272,7 @@ class CodexReviewTests(unittest.TestCase):
     def test_prompt_names_the_range_and_the_pull_request_intent(self):
         head = self.git("rev-parse", "HEAD")
         plan = self.root / "plan.md"
-        plan.write_text("# Plan\n")
+        plan.write_text("# Plan\n\nKeep the value lowercase.\n")
 
         self.assert_success(self.run_review("--intent", str(plan)))
 
@@ -280,7 +280,7 @@ class CodexReviewTests(unittest.TestCase):
         self.assertIn(f"git diff {self.base}..{head}", prompt)
         self.assertIn("Fix the value", prompt)
         self.assertIn("Makes app.txt hold the right value.", prompt)
-        self.assertIn(str(plan), prompt)
+        self.assertIn("<plan>\n# Plan\n\nKeep the value lowercase.\n\n</plan>", prompt)
         self.assertNotIn("{{", prompt)
         self.assertIn("Do not load or follow an installed skill", prompt)
 
@@ -389,11 +389,11 @@ class CodexReviewTests(unittest.TestCase):
                 self.assert_refused(self.run_review(base=base), message)
 
     def test_intent_path_may_start_with_a_tilde(self):
-        (self.home / "plan.md").write_text("# Plan\n")
+        (self.home / "plan.md").write_text("# Home plan\n")
 
         self.assert_success(self.run_review("--intent", "~/plan.md"))
 
-        self.assertIn(str(self.home / "plan.md"), self.reviews()[0]["prompt"])
+        self.assertIn("# Home plan", self.reviews()[0]["prompt"])
 
     def test_missing_intent_file_is_refused(self):
         self.assert_refused(
@@ -450,9 +450,9 @@ class CodexReviewTests(unittest.TestCase):
 
         prompt = self.reviews()[0]["prompt"]
         self.assertIn("<plan>\n# Plan\n\nKeep the value lowercase.\n\n</plan>", prompt)
-        self.assertNotIn(str(plan), prompt)
 
     def test_claude_prompt_leaves_out_a_diff_too_large_to_fit(self):
+        # The large file sorts before app.txt, so the kept diff comes after the omitted one.
         (self.repo / "a-big.txt").write_text("x\n" * 200_000)
         self.git("add", "a-big.txt")
         self.git("commit", "-qm", "Add a large file")
