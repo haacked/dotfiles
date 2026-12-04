@@ -117,7 +117,9 @@ COMPONENT_CONTAINERS = {
     "plugins",
 }
 SNAPSHOT_EXTENSIONS = (".ambr", ".snap")
-REVIEW_DEPTH_LINE = re.compile(r"\*\*Review depth\*\*[ \t:*`]*(\w*)", re.IGNORECASE)
+REVIEW_DEPTH_LINE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?\*\*Review depth\*\*[ \t:*`]*(\w*)", re.IGNORECASE | re.MULTILINE
+)
 SUBMODULE_MODE = "160000"
 SYMLINK_MODE = "120000"
 

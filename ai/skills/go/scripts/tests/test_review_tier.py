@@ -1636,6 +1636,18 @@ class ReviewDepthTests(TierFixture):
         no_line = self.write_plan("# Plan from Plan Mode\n\nNo depth here.\n")
         self.assertTier(self.depth(base, "--plan", no_line), "standard")
 
+    def test_review_depth_mentioned_inside_a_sentence_is_not_the_plan_line(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan(
+            "Set the plan's **Review depth** to deep only for risky work.\n"
+            "- **Review depth**: standard, a small local fix\n"
+        )
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "standard")
+        self.assertEqual(result["reasons"], [])
+
     def test_standard_plan_does_not_lower_a_risky_change(self):
         base = self.change({"app/auth/session.py": numbered_lines(3)})
         plan = self.write_plan("- **Review depth**: standard\n")
