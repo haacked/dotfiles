@@ -308,6 +308,34 @@ class PositionTest(unittest.TestCase):
             with self.subTest(phase=review["phase"]):
                 self.assert_next(self.review(review=review), "Review", "inspect-failure")
 
+    def test_review_fix_commit_without_record_resumes_at_bookkeeping(self):
+        header = dict(self.EVIDENCE, **{"review-validated-sha": PARENT})
+        review = dict(self.REVIEWED, stale=True, input_sha=PARENT, current_sha=HEAD)
+        result, _ = self.assert_next(self.review("commit-review-fixes", header=header, review=review, subject="Address review findings"), "Review", "bookkeeping")
+        self.assertIn("exactly the saved review fixes", result["handback"][0])
+
+    def test_review_fix_commit_bookkeeping_needs_its_evidence(self):
+        header = dict(self.EVIDENCE, **{"review-validated-sha": PARENT})
+        review = dict(self.REVIEWED, stale=True, input_sha=PARENT, current_sha=HEAD)
+        cases = (
+            ("dirty tree", {"dirty": True}),
+            ("other subject", {"subject": "Some commit"}),
+            ("other parent", {"parents": [OLD]}),
+            ("other run", {"header": dict(header, **{"review-run": OTHER_RUN})}),
+        )
+        for name, change in cases:
+            with self.subTest(name):
+                kwargs = {"header": header, "review": review, "subject": "Address review findings", **change}
+                self.assert_next(self.review("commit-review-fixes", **kwargs), "Review", "inspect-failure")
+
+    def test_review_launch_that_never_started_starts_over(self):
+        self.assert_next(self.review("run-review", review=dict(self.REVIEWED, stale=True, input_sha=OLD)), "Review")
+
+    def test_review_run_review_failure_still_needs_inspection(self):
+        for review in ({"phase": "failed", "input_sha": HEAD}, {"phase": "failed"}, dict(self.REVIEWED, stale=True, input_sha=HEAD)):
+            with self.subTest(review=review):
+                self.assert_next(self.review("run-review", review=review), "Review", "inspect-failure")
+
     def test_review_reviewed_result_resumes_without_active_stage(self):
         data = self.review(header={"active-stage": "", "next-action": ""}, review=self.REVIEWED, dirty=True)
         self.assert_next(data, "Review", "validate-review-fixes")
@@ -398,6 +426,43 @@ class PositionTest(unittest.TestCase):
         with self.assertRaises(go_position.InputError):
             decide(facts(done_entries(merge=f"{H} enqueued")), github=github, merge_pr=True)
 
+    def test_merge_queue_states(self):
+        def graphql(state, queued):
+            return {"data": {"repository": {"pullRequest": {"state": state, "isInMergeQueue": queued}}}}
+
+        open_pr = graphql("OPEN", False)
+        cases = (
+            (graphql("MERGED", False), None, "Final status"),
+            (graphql("OPEN", True), None, "Final status"),
+            (open_pr, {"state": "landed"}, "Final status"),
+            (open_pr, {"state": "testing"}, "Final status"),
+            (open_pr, {"state": "blocked", "blocked_reason": "waiting"}, "Final status"),
+            (open_pr, {"state": "blocked", "blocked_reason": "failed"}, "Merge"),
+            (open_pr, {"state": "not_enqueued"}, "Merge"),
+        )
+        for reply, queue, step in cases:
+            with self.subTest(reply=reply, queue=queue):
+                github = go_position.GitHub(Path("."), "feature")
+                github.pr = lambda number=None: {"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}
+                answers = iter([reply, queue])
+                github.run = lambda command, what: next(answers)
+                self.assert_next(facts(done_entries(merge=f"{H} enqueued")), step, merge_pr=True, github=github)
+
+    def test_reviewhog_in_flight_matches_only_reviewhog(self):
+        for reviewer, step in (("copilot", "Request ReviewHog"), ("reviewhog", "Review")):
+            with self.subTest(reviewer=reviewer):
+                github = go_position.GitHub(Path("."), "feature")
+                github.pr = lambda number=None: {"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}
+                github.run = lambda command, what: {"pending": [{"reviewer": reviewer}]}
+                self.assert_next(facts(entries_before("review-code", reviewhog_requested=O)), step, github=github)
+
+    def test_unrecorded_pr_is_found_on_the_branch(self):
+        github = go_position.GitHub(Path("."), "feature")
+        answers = iter([[{"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}], {"pending": []}])
+        github.run = lambda command, what: next(answers)
+        result, _ = self.assert_next(facts(entries_before("pr")), "Request ReviewHog", github=github)
+        self.assertIn("record - pr: 7", result["actions"])
+
     def test_partway_step_keeps_quality_passes_done(self):
         result, _ = self.assert_next(self.final_simplify(dirty=True), "Final simplify", "commit")
         self.assertIn("✓ Quality passes: aaaaaaa", result["steps"])
@@ -437,7 +502,7 @@ import json, os, sys
 with open(os.environ["GH_CALLS"], "a") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
 mode = os.environ.get("GH_MODE", "ok")
-if mode == "fail":
+if mode == "fail" and sys.argv[1:3] != ["pr", "view"]:
     sys.exit(1)
 if sys.argv[1:3] == ["pr", "view"]:
     print(json.dumps({"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}))
@@ -533,7 +598,7 @@ class EndToEndTest(unittest.TestCase):
         self.write_state({"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "reviewhog-requested": self.old[:7]})
         code, result = self.run_script(mode="fail")
         self.assertEqual(code, 1)
-        self.assertIn("error", result)
+        self.assertIn("pending reviews", result["error"])
 
     def done(self):
         short = self.head[:7]

@@ -26,9 +26,9 @@ The rules apply in this order. The first one that matches decides.
     a clean tree on the simplify commit at the bookkeeping, and a clean tree at
     reviews-addressed at the start.
  4. active-stage is correctness-review or correctness-fix-review: a running review
-    waits; in the fix review, a runner that holds the run correctness-run names
-    starts the step over; a reviewed result that is not stale resumes at verify and
-    fix; a clean tree whose HEAD is the step's commit with the runner's input_sha
+    waits; in the fix review, a runner whose run_id equals correctness-run still
+    reports Correctness review's run, so the step starts over; a reviewed result
+    that is not stale resumes at verify and fix; a clean tree whose HEAD is the step's commit with the runner's input_sha
     as its parent resumes at the bookkeeping; a failed or interrupted run needs
     inspection; anything else starts the step over.
  5. active-stage is wait-for-ci, next-action is watch-ci, the tree is clean, and
@@ -37,7 +37,10 @@ The rules apply in this order. The first one that matches decides.
  6. review-code is not at HEAD, and either active-stage is review-code with a
     review next-action or the runner holds a reviewed result that is not stale:
     matching validation evidence resumes at the commit, a reviewed result that is
-    not stale at validation, and a stale, failed, or interrupted result needs
+    not stale at validation, a run-review next-action whose reviewed result is from
+    an earlier commit starts the step over, a clean tree whose HEAD is the
+    "Address review findings" commit with review-validated-sha as its parent
+    resumes at the bookkeeping, and a stale, failed, or interrupted result needs
     inspection.
  7. Otherwise the position table: the first step in pipeline order that is missing
     or stale.
@@ -118,7 +121,9 @@ CORRECTNESS_COMMITS = {
     "correctness-fix-review": "Address findings in correctness fixes",
 }
 SIMPLIFY_COMMIT = "Simplify review fixes"
+REVIEW_COMMIT = "Address review findings"
 QUEUED_STATES = {"landed", "testing"}
+MERGE_STATE_QUERY = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state isInMergeQueue } } }"
 
 
 class InputError(Exception):
@@ -442,6 +447,18 @@ class Position:
             return self.result("Review", "commit-review-fixes", "the saved validation evidence matches the runner and the tree")
         if fresh(review):
             return self.result("Review", "validate-review-fixes", "the review finished and is not stale")
+        # run-review.py refuses some launches before it saves running. The earlier pass's reviewed result then stays in place.
+        if self.header.get("next-action") == "run-review" and reviewed and review.get("input_sha") != self.facts["head"]:
+            return None
+        if (
+            self.header.get("next-action") == "commit-review-fixes"
+            and not self.facts["dirty"]
+            and review.get("run_id") == self.header.get("review-run")
+            and self.facts["head_subject"] == REVIEW_COMMIT
+            and self.facts["head_parents"] == [self.header.get("review-validated-sha")]
+        ):
+            self.handback.append("verify that HEAD holds exactly the saved review fixes and that the saved test evidence still applies; rerun the review when that cannot be established")
+            return self.result("Review", "bookkeeping", f"the {REVIEW_COMMIT} commit landed but review-code was not recorded")
         if (reviewed and review.get("stale")) or review.get("phase") in {"failed", "interrupted"}:
             state = "stale" if reviewed else review["phase"]
             return self.result("Review", "inspect-failure", f"the review result is {state}: inspect its diagnostics and partial edits, preserve them, and leave Review incomplete until the failure is resolved")
@@ -494,8 +511,10 @@ class GitHub:
     def merged_or_queued(self, number):
         repo, number = self.repo(number)
         owner, name = repo.split("/")
-        query = f'query{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{number}){{state isInMergeQueue}}}}}}'
-        data = self.run(["gh", "api", "graphql", "-f", f"query={query}"], "the PR's merge state")
+        data = self.run(
+            ["gh", "api", "graphql", "-f", f"query={MERGE_STATE_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"],
+            "the PR's merge state",
+        )
         pr = data["data"]["repository"]["pullRequest"]
         if pr["state"] == "MERGED" or pr["isInMergeQueue"]:
             return True
@@ -538,9 +557,9 @@ def gather(root):
     branch = current_branch(root)
     if state and state["header"].get("branch") != branch:
         state = None
+    stage = state["header"].get("active-stage") if state else None
     processes = {}
     if state:
-        stage = state["header"].get("active-stage")
         processes["review"] = ("run-review.py", runner_status(root, "run-review.py"))
         if stage in CORRECTNESS_COMMITS:
             processes["correctness"] = ("codex-review.py", runner_status(root, "codex-review.py"))
