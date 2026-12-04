@@ -1811,20 +1811,49 @@ class ReviewDepthTests(TierFixture):
         self.assertTier(result, "deep")
         self.assertHasReason(result, "plan-depth", "deep")
 
-    def test_fenced_deep_example_does_not_raise_a_standard_plan(self):
+    def test_fenced_deep_example_raises_the_depth(self):
         base = self.change({"src/app.py": numbered_lines(3)})
-        for opener in ("```markdown", "1. ```markdown", "- ~~~"):
-            with self.subTest(opener=opener):
-                closer = "```" if "`" in opener else "~~~"
-                plan = self.write_plan(
-                    f"# Plan\n\n{opener}\n   **Review depth**: deep\n   {closer}\n\n"
-                    "**Review depth**: standard\n"
-                )
+        plan = self.write_plan(
+            "# Plan\n\n- ```sh\n  echo one\n\n```markdown\n**Review depth**: deep\n```\n\n"
+            "**Review depth**: standard\n"
+        )
 
-                result = self.depth(base, "--plan", plan)
+        result = self.depth(base, "--plan", plan)
 
-                self.assertTier(result, "standard")
-                self.assertEqual(result["reasons"], [])
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_dotted_depth_value_is_not_standard(self):
+        plan = self.write_plan("**Review depth**: `standard.preview`\n")
+
+        result = self.depth(self.head(), "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "standard.preview")
+
+    def test_carriage_return_line_endings_keep_the_depth_line(self):
+        plan = self.write_plan("# Plan\r**Review depth**: deep\r")
+
+        result = self.depth(self.head(), "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_unusable_state_files_give_deep(self):
+        cases = (
+            ("plan without a space", b"# /go state\nplan:\n"),
+            ("not UTF-8", "# /go state\nplan: /missing\n".encode("utf-16")),
+            ("NUL in the plan path", b"# /go state\nplan: notes/\x00plan.md\n"),
+        )
+        for label, content in cases:
+            with self.subTest(label):
+                state = self.root / "go-state.md"
+                state.write_bytes(content)
+
+                result = self.depth(self.head(), "--state", str(state))
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "uncertain-plan-unreadable")
 
     def test_depth_value_with_punctuation_is_not_standard(self):
         plan = self.write_plan("**Review depth**: `standard+`\n")

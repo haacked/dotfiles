@@ -119,10 +119,9 @@ COMPONENT_CONTAINERS = {
 }
 SNAPSHOT_EXTENSIONS = (".ambr", ".snap")
 REVIEW_DEPTH_LINE = re.compile(
-    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?\*\*Review depth:?\*\*[ \t:*`|]*([^\s`*|,.;:]*)",
+    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?\*\*Review depth:?\*\*[ \t:*`|]*([^\s`*|,]*)",
     re.IGNORECASE | re.MULTILINE,
 )
-FENCE_LINE = re.compile(r"[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(`{3,}|~{3,})(.*)")
 PATHSPEC_BATCH_BYTES = 64_000
 SUBMODULE_MODE = "160000"
 SYMLINK_MODE = "120000"
@@ -350,32 +349,13 @@ def test_plan_tier(entries, counts):
     return "full", file_signals + [cross]
 
 
-def without_fenced_blocks(text):
-    """Drop fenced code blocks, so an example in the plan is not read as its Review depth line.
+def read_utf8(path):
+    """Read a file as UTF-8 with every line ending turned into a newline.
 
-    A block closes at a fence of the same character that is at least as long as the one that opened it.
-    A block that never closes is kept, so a stray fence cannot hide a Review depth line after it.
+    A file that is not UTF-8 raises UnicodeDecodeError, because decoding it with replacements could hide a line the caller looks for.
     """
-    kept = []
-    opener = None
-    start = 0
-    for line in text.split("\n"):
-        fence = FENCE_LINE.fullmatch(line)
-        if opener is None:
-            if fence and not (fence.group(1)[0] == "`" and "`" in fence.group(2)):
-                opener = fence.group(1)
-                start = len(kept)
-        elif (
-            fence
-            and fence.group(1)[0] == opener[0]
-            and len(fence.group(1)) >= len(opener)
-            and not fence.group(2).strip()
-        ):
-            opener = None
-            del kept[start:]
-            continue
-        kept.append(line)
-    return "\n".join(kept)
+    text = path.read_bytes().decode("utf-8-sig")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def plan_reasons(plan):
@@ -384,16 +364,16 @@ def plan_reasons(plan):
     `plan` is go's state-file entry: a plan path, or `brief`.
     A brief, a plan with no Review depth line, and `standard` values add nothing.
     Any Review depth line with another value raises the depth. A plan that cannot be read also raises it.
+    Lines inside code fences count too, so an example can raise the depth but cannot hide a real line.
     """
     if plan is None or plan == "brief":
         return []
     try:
-        # A plan that is not UTF-8 counts as unreadable, because decoding it with replacements could hide its Review depth line.
-        text = Path(plan).expanduser().read_bytes().decode("utf-8-sig")
-    except (OSError, RuntimeError, UnicodeDecodeError):
+        text = read_utf8(Path(plan).expanduser())
+    except (OSError, RuntimeError, ValueError):
         return [f"uncertain-plan-unreadable: {plan or '(empty)'}"]
-    for match in REVIEW_DEPTH_LINE.finditer(without_fenced_blocks(text)):
-        value = match.group(1).lower()
+    for match in REVIEW_DEPTH_LINE.finditer(text):
+        value = match.group(1).lower().rstrip(".;:")
         if value != "standard":
             return [f"plan-depth: {value or '(empty)'}"]
     return []
@@ -486,10 +466,10 @@ def plan_entry(state):
     A state file that cannot be read returns an empty value, which plan_reasons treats as an unreadable plan.
     """
     try:
-        text = Path(state).read_text(errors="replace")
-    except OSError:
+        text = read_utf8(Path(state))
+    except (OSError, ValueError):
         return ""
-    match = re.search(r"^plan: (.*)$", text, re.MULTILINE)
+    match = re.search(r"^plan:[ \t]*(.*)$", text, re.MULTILINE)
     return match.group(1).strip() if match else None
 
 
