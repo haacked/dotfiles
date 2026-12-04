@@ -42,7 +42,7 @@ PROMPT_SEGMENTS = {
 }
 TEST_SEGMENTS = {"test", "tests", "__tests__", "spec", "testdata"}
 TEST_NAME = re.compile(
-    r"test_.*\.py|conftest\.py|.*_test\.go|.*_spec\.rb|.*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)"
+    r"test_.*\.py|test-.*\.(sh|bash)|conftest\.py|.*_test\.go|.*_spec\.rb|.*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)"
 )
 DOCS_EXTENSIONS = (".md", ".mdx", ".rst", ".adoc")
 DOCS_PREFIXES = ("README", "CHANGELOG", "LICENSE")
@@ -118,23 +118,41 @@ COMPONENT_CONTAINERS = {
 }
 SNAPSHOT_EXTENSIONS = (".ambr", ".snap")
 REVIEW_DEPTH_LINE = re.compile(
-    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?\*\*Review depth:?\*\*[ \t:*`|]*(\w*)",
+    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?\*\*Review depth:?\*\*[ \t:*`|]*([\w-]*)",
     re.IGNORECASE | re.MULTILINE,
 )
+FENCED_BLOCK = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$", re.MULTILINE | re.DOTALL)
+PATHSPEC_BATCH_BYTES = 64_000
 SUBMODULE_MODE = "160000"
 SYMLINK_MODE = "120000"
 
 
 def git(*args):
+    # surrogateescape lets a path that is not valid UTF-8 go back to git as the same bytes.
     return subprocess.run(
         ["git", *args], check=True, capture_output=True
-    ).stdout.decode(errors="replace")
+    ).stdout.decode(errors="surrogateescape")
 
 
-def git_diff(*args):
+def git_diff(*args, top=None):
     # A user's external diff driver or textconv filter would change the output this script parses.
     # Literal pathspecs keep a path that holds glob characters from matching other files.
-    return git("--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", *args)
+    # Diff paths are relative to the repository root, so a diff that takes paths runs from there.
+    location = ["-C", top] if top else []
+    return git(*location, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", *args)
+
+
+def path_batches(paths):
+    """Split paths into groups whose command line stays far below the system's limit."""
+    batch, size = [], 0
+    for path in paths:
+        if batch and size + len(path) > PATHSPEC_BATCH_BYTES:
+            yield batch
+            batch, size = [], 0
+        batch.append(path)
+        size += len(path) + 1
+    if batch:
+        yield batch
 
 
 def split_path(path):
@@ -233,19 +251,21 @@ def line_counts(base, head):
 def added_lines(base, head, paths=None):
     """Yield each added line, from every file or only from `paths`."""
     args = ["--unified=0", "--no-color", base, head]
-    if paths is not None:
-        if not paths:
-            return
-        args += ["--", *paths]
-    in_hunk = False
-    # str.splitlines also splits on \r, \f, and other separators inside a line, which would hide added text.
-    for line in git_diff(*args).split("\n"):
-        if line.startswith("diff --git "):
-            in_hunk = False
-        elif line.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and line.startswith("+"):
-            yield line[1:]
+    if paths is None:
+        diffs = [git_diff(*args)]
+    else:
+        top = git("rev-parse", "--show-toplevel").rstrip("\n")
+        diffs = (git_diff(*args, "--", *batch, top=top) for batch in path_batches(paths))
+    for diff in diffs:
+        in_hunk = False
+        # str.splitlines also splits on \r, \f, and other separators inside a line, which would hide added text.
+        for line in diff.split("\n"):
+            if line.startswith("diff --git "):
+                in_hunk = False
+            elif line.startswith("@@"):
+                in_hunk = True
+            elif in_hunk and line.startswith("+"):
+                yield line[1:]
 
 
 def uncertain_reasons(entry, counts):
@@ -337,9 +357,9 @@ def plan_reasons(plan):
         return []
     try:
         text = Path(plan).expanduser().read_text(errors="replace")
-    except OSError:
+    except (OSError, RuntimeError):
         return [f"uncertain-plan-unreadable: {plan or '(empty)'}"]
-    match = REVIEW_DEPTH_LINE.search(text)
+    match = REVIEW_DEPTH_LINE.search(FENCED_BLOCK.sub("", text))
     if not match or match.group(1).lower() == "standard":
         return []
     return [f"plan-depth: {match.group(1).lower() or '(empty)'}"]
@@ -378,7 +398,7 @@ def decide(purpose, base, head, plan=None):
         else:
             added = ()
         deletions = any(DATA_DELETION.search(line) for line in added)
-    except (subprocess.CalledProcessError, ValueError, IndexError) as error:
+    except (subprocess.CalledProcessError, ValueError, IndexError, OSError) as error:
         message = getattr(error, "stderr", None) or str(error).encode()
         first_line = message.decode(errors="replace").strip().partition("\n")[0]
         return result | {

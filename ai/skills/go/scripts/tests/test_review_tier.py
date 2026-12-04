@@ -1650,6 +1650,97 @@ class ReviewDepthTests(TierFixture):
         no_line = self.write_plan("# Plan from Plan Mode\n\nNo depth here.\n")
         self.assertTier(self.depth(base, "--plan", no_line), "standard")
 
+    def test_shell_test_script_cleanup_does_not_count_as_a_deletion(self):
+        base = self.change({"bin/lib/test-cleanup.sh": 'trap \'rm -rf "$tmp"\' EXIT\n'})
+
+        result = self.depth(base)
+
+        self.assertTier(result, "standard")
+        self.assertEqual(review_tier.file_class("bin/lib/test-cleanup.sh"), "test")
+
+    def test_deletion_line_counts_when_run_from_a_subdirectory(self):
+        self.write("docs/readme.md", "docs\n")
+        base = self.change({"bin/cleanup.sh": "rm -rf build\n"})
+
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPT), "--purpose", "review-depth", "--base", base],
+            cwd=self.repo / "docs",
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertHasReason(json.loads(completed.stdout), "risky-data-deletion")
+
+    def test_path_batches_keep_every_path_and_stay_under_the_limit(self):
+        paths = [f"src/{index:05d}/{'x' * 200}.py" for index in range(1000)]
+
+        batches = list(review_tier.path_batches(paths))
+
+        self.assertGreater(len(batches), 1)
+        self.assertEqual([path for batch in batches for path in batch], paths)
+        for batch in batches:
+            self.assertLessEqual(
+                sum(len(path) + 1 for path in batch), review_tier.PATHSPEC_BATCH_BYTES + 300
+            )
+
+    def test_deletion_line_counts_when_code_paths_span_several_batches(self):
+        files = {f"src/{index:04d}_{'x' * 90}.py": "x = 1\n" for index in range(800)}
+        files["src/zzzz_cleanup.py"] = "db.execute('DELETE FROM records')\n"
+        base = self.change(files)
+
+        self.assertHasReason(self.depth(base), "risky-data-deletion")
+
+    def test_deletion_line_counts_in_a_file_whose_name_is_not_utf8(self):
+        base = self.head()
+        path = b"src/cleanup_\xff.py"
+        blob = subprocess.run(
+            ["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"],
+            input=b"db.execute('DELETE FROM records')\n",
+            env=self.env,
+            check=True,
+            capture_output=True,
+        ).stdout.strip()
+        subprocess.run(
+            [b"git", b"-C", str(self.repo).encode(), b"update-index", b"--add", b"--cacheinfo", b"100644," + blob + b"," + path],
+            env=self.env,
+            check=True,
+            capture_output=True,
+        )
+        self.git("commit", "-qm", "Add a file with a non-UTF-8 name")
+
+        self.assertHasReason(self.depth(base), "risky-data-deletion")
+
+    def test_review_depth_inside_a_fenced_block_is_not_the_plan_line(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                plan = self.write_plan(
+                    f"# Plan\n\n{fence}markdown\n- **Review depth**: standard\n{fence}\n\n"
+                    "- **Review depth**: deep, it touches the cache\n"
+                )
+
+                result = self.depth(base, "--plan", plan)
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_hyphenated_depth_value_is_not_standard(self):
+        plan = self.write_plan("- **Review depth**: standard-plus\n")
+
+        result = self.depth(self.head(), "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "standard-plus")
+
+    def test_plan_under_an_unknown_home_directory_gives_deep(self):
+        result = self.depth(self.head(), "--plan", "~nosuchuser725943/plan.md")
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "uncertain-plan-unreadable")
+
     def test_review_depth_mentioned_inside_a_sentence_is_not_the_plan_line(self):
         base = self.change({"src/app.py": numbered_lines(3)})
         plan = self.write_plan(
