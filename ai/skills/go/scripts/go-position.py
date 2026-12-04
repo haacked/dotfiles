@@ -84,12 +84,11 @@ import re
 import subprocess
 import sys
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
 # python3 -I leaves the script's own directory off sys.path.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(SCRIPTS_DIR))
 from review_runner import PATHSPEC, current_branch, git  # noqa: E402
 
-
-SCRIPTS_DIR = Path(__file__).resolve().parent
 SKILLS_DIR = SCRIPTS_DIR.parents[1]
 CHECK_PENDING_REVIEWS = SKILLS_DIR / "wait-for-pr-reviews" / "scripts" / "check-pending-reviews.sh"
 CI_QUEUE_STATUS = SKILLS_DIR / "ci-monitor" / "scripts" / "ci-queue-status.sh"
@@ -240,9 +239,9 @@ class Position:
                 self.entries["pr"] = str(pr["number"])
             return "done", ""
         if key == "reviewhog-requested":
-            if value == "skipped" or self.at_head(key):
-                return "done", ""
             state, why = self.by_head(key)
+            if value == "skipped" or state == "done":
+                return "done", ""
             if remote and self.header.get("skip-reviewhog") != "true" and self.github.reviewhog_in_flight(self.entries.get("pr")):
                 return "done", "a ReviewHog round is in flight"
             return state, why
@@ -570,7 +569,8 @@ def gather(root, after=None):
     processes = {}
     if state:
         processes["review"] = ("run-review.py", runner_status(root, "run-review.py"))
-        if stage in CORRECTNESS_COMMITS:
+        # Only the correctness rule reads this status, and --after skips that rule.
+        if after is None and stage in CORRECTNESS_COMMITS:
             processes["correctness"] = ("correctness-review.py", runner_status(root, "correctness-review.py"))
     head, parents, subject = git(root, "log", "-1", "--format=%H%x00%P%x00%s", "HEAD").decode().rstrip("\n").split("\0", 2)
     status = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", *PATHSPEC)
