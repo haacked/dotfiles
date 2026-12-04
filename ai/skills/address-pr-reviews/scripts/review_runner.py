@@ -222,18 +222,23 @@ def codex_result(attempt):
     return json.loads((attempt / "result.json").read_text())
 
 
+def valid_run_id(run_id):
+    """True for a run id in the canonical UUID spelling, which is safe to join into a path."""
+    if not isinstance(run_id, str):
+        return False
+    try:
+        return str(uuid.UUID(run_id)) == run_id
+    except ValueError:
+        return False
+
+
 def attempt_file_valid(state, state_path, attempts, name, path_key, sha_key):
     """Checks that state names its own attempt's file and that the file still has the recorded hash.
 
     The path walk follows no symlink, so a swapped directory or file fails the check.
     """
     run_id = state.get("run_id")
-    if not isinstance(run_id, str):
-        return False
-    try:
-        if str(uuid.UUID(run_id)) != run_id:
-            return False
-    except ValueError:
+    if not valid_run_id(run_id):
         return False
     if state.get(path_key) != str(state_path.parent / attempts / run_id / name):
         return False
