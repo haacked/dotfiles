@@ -8,6 +8,7 @@ The review-depth purpose never skips. It returns `deep` or `standard`, and each 
 import argparse
 import fnmatch
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -121,7 +122,7 @@ REVIEW_DEPTH_LINE = re.compile(
     r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?\*\*Review depth:?\*\*[ \t:*`|]*([\w-]*)",
     re.IGNORECASE | re.MULTILINE,
 )
-FENCED_BLOCK = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$", re.MULTILINE | re.DOTALL)
+FENCE_LINE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
 PATHSPEC_BATCH_BYTES = 64_000
 SUBMODULE_MODE = "160000"
 SYMLINK_MODE = "120000"
@@ -138,19 +139,22 @@ def git_diff(*args, top=None):
     # A user's external diff driver or textconv filter would change the output this script parses.
     # Literal pathspecs keep a path that holds glob characters from matching other files.
     # Diff paths are relative to the repository root, so a diff that takes paths runs from there.
+    # --no-relative keeps diff.relative from printing paths relative to the current directory.
     location = ["-C", top] if top else []
-    return git(*location, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", *args)
+    return git(
+        *location, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-relative", *args
+    )
 
 
 def path_batches(paths):
     """Split paths into groups whose command line stays far below the system's limit."""
     batch, size = [], 0
     for path in paths:
-        if batch and size + len(path) > PATHSPEC_BATCH_BYTES:
+        if batch and size + len(os.fsencode(path)) > PATHSPEC_BATCH_BYTES:
             yield batch
             batch, size = [], 0
         batch.append(path)
-        size += len(path) + 1
+        size += len(os.fsencode(path)) + 1
     if batch:
         yield batch
 
@@ -254,7 +258,7 @@ def added_lines(base, head, paths=None):
     if paths is None:
         diffs = [git_diff(*args)]
     else:
-        top = git("rev-parse", "--show-toplevel").rstrip("\n")
+        top = git("rev-parse", "--show-toplevel").removesuffix("\n")
         diffs = (git_diff(*args, "--", *batch, top=top) for batch in path_batches(paths))
     for diff in diffs:
         in_hunk = False
@@ -346,6 +350,31 @@ def test_plan_tier(entries, counts):
     return "full", file_signals + [cross]
 
 
+def without_fenced_blocks(text):
+    """Drop fenced code blocks, so an example in the plan is not read as its Review depth line.
+
+    A block closes at a fence of the same character that is at least as long as the one that opened it.
+    A block that never closes runs to the end of the text.
+    """
+    kept = []
+    opener = None
+    for line in text.split("\n"):
+        fence = FENCE_LINE.fullmatch(line)
+        if opener is None:
+            if fence and not (fence.group(1)[0] == "`" and "`" in fence.group(2)):
+                opener = fence.group(1)
+            else:
+                kept.append(line)
+        elif (
+            fence
+            and fence.group(1)[0] == opener[0]
+            and len(fence.group(1)) >= len(opener)
+            and not fence.group(2).strip()
+        ):
+            opener = None
+    return "\n".join(kept)
+
+
 def plan_reasons(plan):
     """Return the reasons the plan's Review depth line adds to review-depth.
 
@@ -359,7 +388,7 @@ def plan_reasons(plan):
         text = Path(plan).expanduser().read_text(errors="replace")
     except (OSError, RuntimeError):
         return [f"uncertain-plan-unreadable: {plan or '(empty)'}"]
-    match = REVIEW_DEPTH_LINE.search(FENCED_BLOCK.sub("", text))
+    match = REVIEW_DEPTH_LINE.search(without_fenced_blocks(text))
     if not match or match.group(1).lower() == "standard":
         return []
     return [f"plan-depth: {match.group(1).lower() or '(empty)'}"]

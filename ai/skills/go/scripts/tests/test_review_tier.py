@@ -1727,6 +1727,45 @@ class ReviewDepthTests(TierFixture):
                 self.assertTier(result, "deep")
                 self.assertHasReason(result, "plan-depth", "deep")
 
+    def test_longer_fence_does_not_close_at_a_shorter_fence_inside_it(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan(
+            "# Plan\n\n````markdown\n```\n- **Review depth**: standard\n```\n````\n\n"
+            "**Review depth**: deep\n\n```bash\necho hi\n```\n"
+        )
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_deletion_line_counts_from_a_subdirectory_with_relative_diffs(self):
+        self.write("docs/readme.md", "docs\n")
+        base = self.change({"bin/cleanup.sh": "rm -rf build\n"})
+        self.git("config", "diff.relative", "true")
+
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPT), "--purpose", "review-depth", "--base", base],
+            cwd=self.repo / "docs",
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertHasReason(json.loads(completed.stdout), "risky-data-deletion")
+
+    def test_path_batches_measure_bytes_not_characters(self):
+        wide = "\U0001f600" * 60
+        paths = [f"src/{index:03d}{wide}.py" for index in range(300)]
+
+        for batch in review_tier.path_batches(paths):
+            self.assertLessEqual(
+                sum(len(os.fsencode(path)) + 1 for path in batch),
+                review_tier.PATHSPEC_BATCH_BYTES + 300,
+            )
+
     def test_hyphenated_depth_value_is_not_standard(self):
         plan = self.write_plan("- **Review depth**: standard-plus\n")
 
