@@ -538,12 +538,13 @@ python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose review-depth --base "$C
   --plan "$(awk '/^plan: /{sub(/^plan: /, ""); print; exit}' .notes/go-state.md)"
 ```
 
-Record `correctness-fix-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` from the printed JSON, replacing an earlier entry, and then start the review, which reads its effort from that entry:
+Record `correctness-fix-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` from the printed JSON, replacing an earlier entry, and then start the review, which reads its effort from that entry. A missing entry stops the block:
 
 ```bash
-EFFORT=$(awk '/^correctness-fix-tier: /{print ($2 == "standard" ? "high" : "max"); exit}' .notes/go-state.md)
-python3 "$GO_SKILL_DIR/scripts/correctness-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" --pr-url "$(gh pr view --json url -q .url)" \
-  --base "$CORRECTNESS_INPUT_SHA" --effort "${EFFORT:-max}" --intent "<intent path>"
+read -r TIER RANGE < <(awk '/^correctness-fix-tier: /{print $2, $3; exit}' .notes/go-state.md)
+[[ -n "$RANGE" ]] && python3 "$GO_SKILL_DIR/scripts/correctness-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
+  --pr-url "$(gh pr view --json url -q .url)" --base "$CORRECTNESS_INPUT_SHA" \
+  --effort "$([[ "$TIER" == standard ]] && echo high || echo max)" --intent "<intent path>"
 ```
 
 Handle the result the same way, from waiting for `phase: reviewed` through verify and fix, recording verdicts under the same `## Correctness findings` section with this run's ID. Leave `correctness-run` naming the first review's run. Commit any fixes with `Skill("commit", args: "--force Address findings in correctness fixes")` and leave the push to the CI step. These fixes start no further review, so the Report step lists them as changes no reviewer read. Then run `~/.dotfiles/ai/bin/log-step-done.sh correctness-review`.

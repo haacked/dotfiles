@@ -1529,6 +1529,7 @@ class ReviewDepthTests(TierFixture):
             ("space in path", {"tests/my fixture/SKILL.md": "Run rm -rf build first.\n"}),
             ("non-ASCII path", {"src/cl\xe9anup.py": "rm -rf build\n"}),
             ("glob characters in path", {"src/[ab].py": "rm -rf build\n", "src/a.py": "keep\n"}),
+            ("path that starts with a colon", {":cleanup.py": "rm -rf build\n"}),
             (
                 "test file sorts first",
                 {"a_tests/test_x.py": "keep\n", "b/cleanup.py": 'sql = "DELETE FROM users"\n'},
@@ -1552,6 +1553,11 @@ class ReviewDepthTests(TierFixture):
 
                 self.assertTier(result, "standard")
                 self.assertLacksReason(result, "risky-data-deletion")
+
+    def test_code_path_with_glob_characters_does_not_match_a_docs_file(self):
+        base = self.change({"notes[.]md": "keep\n", "notes.md": "rm -rf build\n"})
+
+        self.assertLacksReason(self.depth(base), "risky-data-deletion")
 
     def test_removed_data_deletion_line_gives_standard(self):
         base = self.change(
@@ -1739,6 +1745,24 @@ class ReviewDepthTests(TierFixture):
         self.assertTier(result, "deep")
         self.assertHasReason(result, "plan-depth", "deep")
 
+    def test_fence_with_an_info_string_does_not_close_an_open_block(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan("```\n```bash\n- **Review depth**: standard\n```\n\n**Review depth**: deep\n")
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_inline_triple_backticks_do_not_open_a_block(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan("```x``` is inline code\n\n**Review depth**: deep\n")
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
     def test_deletion_line_counts_from_a_subdirectory_with_relative_diffs(self):
         self.write("docs/readme.md", "docs\n")
         base = self.change({"bin/cleanup.sh": "rm -rf build\n"})
@@ -1765,6 +1789,27 @@ class ReviewDepthTests(TierFixture):
                 sum(len(os.fsencode(path)) + 1 for path in batch),
                 review_tier.PATHSPEC_BATCH_BYTES + 300,
             )
+
+    def test_unclosed_fence_does_not_hide_a_later_deep_line(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan(
+            "# Plan\n\n```markdown\n- **Review depth**: standard\n\n"
+            "## Risk\n\n- **Review depth**: deep, it touches auth\n"
+        )
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_any_non_standard_depth_line_raises_the_depth(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan("- **Review depth**: standard\n\n- **Review depth**: deep\n")
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
 
     def test_hyphenated_depth_value_is_not_standard(self):
         plan = self.write_plan("- **Review depth**: standard-plus\n")

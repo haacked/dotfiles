@@ -354,15 +354,17 @@ def without_fenced_blocks(text):
     """Drop fenced code blocks, so an example in the plan is not read as its Review depth line.
 
     A block closes at a fence of the same character that is at least as long as the one that opened it.
-    A block that never closes runs to the end of the text.
+    A block that never closes is kept, so a stray fence cannot hide a Review depth line after it.
     """
     kept = []
     opener = None
+    held = []
     for line in text.split("\n"):
         fence = FENCE_LINE.fullmatch(line)
         if opener is None:
             if fence and not (fence.group(1)[0] == "`" and "`" in fence.group(2)):
                 opener = fence.group(1)
+                held = [line]
             else:
                 kept.append(line)
         elif (
@@ -372,6 +374,10 @@ def without_fenced_blocks(text):
             and not fence.group(2).strip()
         ):
             opener = None
+        else:
+            held.append(line)
+    if opener is not None:
+        kept += held
     return "\n".join(kept)
 
 
@@ -379,8 +385,8 @@ def plan_reasons(plan):
     """Return the reasons the plan's Review depth line adds to review-depth.
 
     `plan` is go's state-file entry: a plan path, or `brief`.
-    A brief, a plan with no Review depth line, and a `standard` value add nothing.
-    Any other value raises the depth. A plan that cannot be read also raises it.
+    A brief, a plan with no Review depth line, and `standard` values add nothing.
+    Any Review depth line with another value raises the depth. A plan that cannot be read also raises it.
     """
     if plan is None or plan == "brief":
         return []
@@ -388,10 +394,11 @@ def plan_reasons(plan):
         text = Path(plan).expanduser().read_text(errors="replace")
     except (OSError, RuntimeError):
         return [f"uncertain-plan-unreadable: {plan or '(empty)'}"]
-    match = REVIEW_DEPTH_LINE.search(without_fenced_blocks(text))
-    if not match or match.group(1).lower() == "standard":
-        return []
-    return [f"plan-depth: {match.group(1).lower() or '(empty)'}"]
+    for match in REVIEW_DEPTH_LINE.finditer(without_fenced_blocks(text)):
+        value = match.group(1).lower()
+        if value != "standard":
+            return [f"plan-depth: {value or '(empty)'}"]
+    return []
 
 
 def review_depth_tier(entries, counts, deletions, plan):
