@@ -172,7 +172,7 @@ class PositionTest(unittest.TestCase):
 
     def test_report_at_head_hands_back_new_open_items(self):
         result, _ = decide(facts())
-        self.assertIn("Run Report again", result["handback"][0].replace("run Report", "Run Report"))
+        self.assertIn("run Report again", result["handback"][0])
 
     def test_checklist_marks_done_and_resume_rows(self):
         result, _ = decide(facts(entries_before("reviews-addressed", review_code=O)))
@@ -265,7 +265,7 @@ class PositionTest(unittest.TestCase):
 
     def ci_repairs(self, **kwargs):
         header = {"active-stage": "wait-for-ci", "next-action": "watch-ci", **kwargs.pop("header", {})}
-        entries = done_entries(ci_started=O, ci=None, test_plan=f"{O} passed", stamphog=O, report=O, **{k: v for k, v in kwargs.pop("entries", {}).items()})
+        entries = done_entries(ci_started=O, ci=None, test_plan=f"{O} passed", stamphog=O, report=O, **kwargs.pop("entries", {}))
         return facts(entries, header=header, ancestor=kwargs.pop("ancestor", True), **kwargs)
 
     def test_ci_repairs_run_bookkeeping_first(self):
@@ -385,9 +385,10 @@ class PositionTest(unittest.TestCase):
         result, _ = self.assert_next(facts(entries_before("review-code", reviewhog_requested=O)), "Review", github=FakeGitHub(in_flight=True))
         self.assertIn("✓ Request ReviewHog: bbbbbbb (a ReviewHog round is in flight)", result["steps"])
 
-    def test_skip_ci_with_ci_pending_stamphog_is_not_complete(self):
-        result, _ = decide(facts(done_entries(ci=None, stamphog=f"{H} ci-pending", merge=f"{H} merged")), skip_ci=True, merge_pr=True)
-        self.assertEqual(result["actions"], [])
+    def test_final_status_from_the_table_also_refreshes_stamphog(self):
+        result, _ = self.assert_next(facts(done_entries(ci=None, stamphog=f"{H} ci-pending", merge=f"{H} merged")), "Final status", skip_ci=True, merge_pr=True)
+        self.assertIn("no later step", result["reason"])
+        self.assertIn("stamphog[bot]", result["actions"][0])
 
     def test_merge_queue_error_raises(self):
         github = go_position.GitHub(Path("."), "feature")
@@ -402,12 +403,8 @@ class PositionTest(unittest.TestCase):
         self.assertIn("✓ Quality passes: aaaaaaa", result["steps"])
 
     def test_merge_state_is_read_once(self):
-        github = go_position.GitHub(Path("."), "feature")
-        reads = []
-        github.pr = lambda number=None: {"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}
-        github.read_merged_or_queued = lambda number: reads.append(number) or False
-        decide(facts(done_entries(merge=f"{H} enqueued")), github=github, merge_pr=True)
-        self.assertEqual(reads, ["7"])
+        _, github = decide(facts(done_entries(merge=f"{H} enqueued")), merge_pr=True)
+        self.assertEqual(github.calls.count("merged_or_queued"), 1)
 
     def test_merge_rows(self):
         cases = (
@@ -448,38 +445,48 @@ if sys.argv[1:3] == ["pr", "view"]:
 
 
 class EndToEndTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="go-position-tests-")
-        self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name).resolve()
-        self.repo = root / "repo"
-        self.repo.mkdir()
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix="go-position-tests-")
+        root = Path(cls.temp.name).resolve()
+        cls.repo = root / "repo"
+        cls.repo.mkdir()
         shims = root / "bin"
         shims.mkdir()
         gh = shims / "gh"
         gh.write_text(f"#!{sys.executable}\n" + GH_SHIM)
         gh.chmod(0o755)
-        self.calls = root / "calls.jsonl"
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        self.env.update({"PATH": f"{shims}:/usr/bin:/bin", "GH_CALLS": str(self.calls), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "Fixture")
-        self.git("config", "user.email", "fixture@example.com")
-        self.git("config", "commit.gpgsign", "false")
-        (self.repo / ".git/info/exclude").write_text(".notes/\n")
-        self.git("checkout", "-qb", "feature")
-        self.old = self.commit("one")
-        self.head = self.commit("two")
-        (self.repo / ".notes").mkdir()
+        cls.calls = root / "calls.jsonl"
+        cls.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        cls.env.update({"PATH": f"{shims}:/usr/bin:/bin", "GH_CALLS": str(cls.calls), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull})
+        cls.git("init", "-q", "-b", "main")
+        cls.git("config", "user.name", "Fixture")
+        cls.git("config", "user.email", "fixture@example.com")
+        cls.git("config", "commit.gpgsign", "false")
+        (cls.repo / ".git/info/exclude").write_text(".notes/\n")
+        cls.git("checkout", "-qb", "feature")
+        cls.old = cls.commit("one")
+        cls.head = cls.commit("two")
+        (cls.repo / ".notes").mkdir()
 
-    def git(self, *args):
-        return subprocess.run(["git", "-C", str(self.repo), *args], env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
 
-    def commit(self, text):
-        (self.repo / "app.txt").write_text(text)
-        self.git("add", "app.txt")
-        self.git("commit", "-qm", text)
-        return self.git("rev-parse", "HEAD")
+    def setUp(self):
+        for path in (self.repo / ".notes/go-state.md", self.calls):
+            path.unlink(missing_ok=True)
+
+    @classmethod
+    def git(cls, *args):
+        return subprocess.run(["git", "-C", str(cls.repo), *args], env=cls.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    @classmethod
+    def commit(cls, text):
+        (cls.repo / "app.txt").write_text(text)
+        cls.git("add", "app.txt")
+        cls.git("commit", "-qm", text)
+        return cls.git("rev-parse", "HEAD")
 
     def write_state(self, entries, branch="feature", header=()):
         lines = ["# /go state", f"branch: {branch}", "plan: brief", *header, ""]
