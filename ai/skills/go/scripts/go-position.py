@@ -362,6 +362,10 @@ class Position:
             return self.result("stop", None, why)
         return self.result(STEPS[index][0], None, f"{STEPS[index][1]} is {state}: {why}")
 
+    def on_commit(self, subject, parent):
+        """HEAD is the step's commit: its subject matches and its only parent is the sha the step started from."""
+        return bool(parent) and self.facts["head_subject"] == subject and self.facts["head_parents"] == [parent]
+
     def running_review(self):
         if self.facts["review"].get("phase") == "running":
             return self.result("Review", "wait", "run-review.py reports a running review; wait for it before editing or launching another review")
@@ -372,10 +376,7 @@ class Position:
             return None
         addressed = self.facts["resolved"].get(sha_token(self.entries.get("reviews-addressed")))
         head = self.facts["head"]
-        on_simplify_commit = (
-            self.facts["head_subject"] == SIMPLIFY_COMMIT
-            and self.facts["head_parents"] == [addressed]
-        )
+        on_simplify_commit = self.on_commit(SIMPLIFY_COMMIT, addressed)
         if addressed is None or not (head == addressed or on_simplify_commit):
             return None
         if self.facts["dirty"]:
@@ -400,12 +401,7 @@ class Position:
             if stage == "correctness-review" and self.header.get("correctness-run") != run_id:
                 self.actions.append(f"record correctness-run: {run_id}")
             return self.result(heading, "verify-and-fix", "the review finished and is not stale; ## Correctness findings says which findings already have a verdict")
-        if (
-            not self.facts["dirty"]
-            and review.get("input_sha")
-            and self.facts["head_subject"] == CORRECTNESS_COMMITS[stage]
-            and self.facts["head_parents"] == [review["input_sha"]]
-        ):
+        if not self.facts["dirty"] and self.on_commit(CORRECTNESS_COMMITS[stage], review.get("input_sha")):
             self.actions.append("run ~/.dotfiles/ai/bin/log-step-done.sh correctness-review")
             return self.result(heading, "bookkeeping", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the bookkeeping did not")
         if phase in {"failed", "interrupted"}:
@@ -430,7 +426,8 @@ class Position:
             return None
         review = self.facts["review"]
         reviewed = review.get("phase") == "reviewed"
-        in_review = self.header.get("active-stage") == "review-code" and self.header.get("next-action") in REVIEW_NEXT_ACTIONS
+        action = self.header.get("next-action")
+        in_review = self.header.get("active-stage") == "review-code" and action in REVIEW_NEXT_ACTIONS
         if not (in_review or self.review_fixes_in_tree()):
             return None
         evidence = {
@@ -448,14 +445,13 @@ class Position:
         if fresh(review):
             return self.result("Review", "validate-review-fixes", "the review finished and is not stale")
         # run-review.py refuses some launches before it saves running. The earlier pass's reviewed result then stays in place.
-        if self.header.get("next-action") == "run-review" and reviewed and review.get("input_sha") != self.facts["head"]:
+        if action == "run-review" and reviewed and review.get("input_sha") != self.facts["head"]:
             return None
         if (
-            self.header.get("next-action") == "commit-review-fixes"
+            action == "commit-review-fixes"
             and not self.facts["dirty"]
             and review.get("run_id") == self.header.get("review-run")
-            and self.facts["head_subject"] == REVIEW_COMMIT
-            and self.facts["head_parents"] == [self.header.get("review-validated-sha")]
+            and self.on_commit(REVIEW_COMMIT, self.header.get("review-validated-sha"))
         ):
             self.handback.append("verify that HEAD holds exactly the saved review fixes and that the saved test evidence still applies; rerun the review when that cannot be established")
             return self.result("Review", "bookkeeping", f"the {REVIEW_COMMIT} commit landed but review-code was not recorded")

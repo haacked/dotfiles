@@ -74,6 +74,23 @@ def facts(entries=None, header=None, dirty=False, review=None, correctness=None,
     }
 
 
+OPEN_PR = {"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}
+
+
+def graphql(state, queued):
+    return {"data": {"repository": {"pullRequest": {"state": state, "isInMergeQueue": queued}}}}
+
+
+def real_github(*replies, pr=OPEN_PR):
+    """A real GitHub whose gh and script calls return replies in order. pr=None makes it look the PR up too."""
+    github = go_position.GitHub(Path("."), "feature")
+    if pr is not None:
+        github.pr = lambda number=None: pr
+    answers = iter(replies)
+    github.run = lambda command, what: next(answers)
+    return github
+
+
 class FakeGitHub:
     def __init__(self, state="OPEN", number=7, in_flight=False, queued=False, error=None):
         self.state = state
@@ -90,7 +107,7 @@ class FakeGitHub:
         return value
 
     def pr(self, number=None):
-        found = {"number": self.number, "state": self.state, "url": "https://github.com/o/r/pull/7"} if self.number else None
+        found = dict(OPEN_PR, number=self.number, state=self.state) if self.number else None
         return self.call("pr", found)
 
     def reviewhog_in_flight(self, number):
@@ -288,6 +305,8 @@ class PositionTest(unittest.TestCase):
 
     REVIEWED = {"phase": "reviewed", "stale": False, "run_id": RUN, "artifact_valid": True, "current_sha": HEAD, "current_branch": "feature", "current_fingerprint": "f1"}
     EVIDENCE = {"review-run": RUN, "review-validated-sha": HEAD, "review-validated-branch": "feature", "review-validated-fingerprint": "f1"}
+    LANDED_HEADER = dict(EVIDENCE, **{"review-validated-sha": PARENT})
+    LANDED_REVIEW = dict(REVIEWED, stale=True, input_sha=PARENT, current_sha=HEAD)
 
     def test_review_matching_evidence_resumes_at_commit(self):
         self.assert_next(self.review("commit-review-fixes", header=self.EVIDENCE, review=dict(self.REVIEWED, stale=True), dirty=True), "Review", "commit-review-fixes")
@@ -309,14 +328,11 @@ class PositionTest(unittest.TestCase):
                 self.assert_next(self.review(review=review), "Review", "inspect-failure")
 
     def test_review_fix_commit_without_record_resumes_at_bookkeeping(self):
-        header = dict(self.EVIDENCE, **{"review-validated-sha": PARENT})
-        review = dict(self.REVIEWED, stale=True, input_sha=PARENT, current_sha=HEAD)
-        result, _ = self.assert_next(self.review("commit-review-fixes", header=header, review=review, subject="Address review findings"), "Review", "bookkeeping")
+        result, _ = self.assert_next(self.review("commit-review-fixes", header=self.LANDED_HEADER, review=self.LANDED_REVIEW, subject="Address review findings"), "Review", "bookkeeping")
         self.assertIn("exactly the saved review fixes", result["handback"][0])
 
     def test_review_fix_commit_bookkeeping_needs_its_evidence(self):
-        header = dict(self.EVIDENCE, **{"review-validated-sha": PARENT})
-        review = dict(self.REVIEWED, stale=True, input_sha=PARENT, current_sha=HEAD)
+        header = self.LANDED_HEADER
         cases = (
             ("dirty tree", {"dirty": True}),
             ("other subject", {"subject": "Some commit"}),
@@ -325,7 +341,7 @@ class PositionTest(unittest.TestCase):
         )
         for name, change in cases:
             with self.subTest(name):
-                kwargs = {"header": header, "review": review, "subject": "Address review findings", **change}
+                kwargs = {"header": header, "review": self.LANDED_REVIEW, "subject": "Address review findings", **change}
                 self.assert_next(self.review("commit-review-fixes", **kwargs), "Review", "inspect-failure")
 
     def test_review_launch_that_never_started_starts_over(self):
@@ -419,17 +435,11 @@ class PositionTest(unittest.TestCase):
         self.assertIn("stamphog[bot]", result["actions"][0])
 
     def test_merge_queue_error_raises(self):
-        github = go_position.GitHub(Path("."), "feature")
-        github.pr = lambda number=None: {"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}
-        answers = iter([{"data": {"repository": {"pullRequest": {"state": "OPEN", "isInMergeQueue": False}}}}, {"error": "Could not fetch PR #7"}])
-        github.run = lambda command, what: next(answers)
+        github = real_github(graphql("OPEN", False), {"error": "Could not fetch PR #7"})
         with self.assertRaises(go_position.InputError):
             decide(facts(done_entries(merge=f"{H} enqueued")), github=github, merge_pr=True)
 
     def test_merge_queue_states(self):
-        def graphql(state, queued):
-            return {"data": {"repository": {"pullRequest": {"state": state, "isInMergeQueue": queued}}}}
-
         open_pr = graphql("OPEN", False)
         cases = (
             (graphql("MERGED", False), None, "Final status"),
@@ -442,24 +452,16 @@ class PositionTest(unittest.TestCase):
         )
         for reply, queue, step in cases:
             with self.subTest(reply=reply, queue=queue):
-                github = go_position.GitHub(Path("."), "feature")
-                github.pr = lambda number=None: {"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}
-                answers = iter([reply, queue])
-                github.run = lambda command, what: next(answers)
-                self.assert_next(facts(done_entries(merge=f"{H} enqueued")), step, merge_pr=True, github=github)
+                self.assert_next(facts(done_entries(merge=f"{H} enqueued")), step, merge_pr=True, github=real_github(reply, queue))
 
     def test_reviewhog_in_flight_matches_only_reviewhog(self):
         for reviewer, step in (("copilot", "Request ReviewHog"), ("reviewhog", "Review")):
             with self.subTest(reviewer=reviewer):
-                github = go_position.GitHub(Path("."), "feature")
-                github.pr = lambda number=None: {"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}
-                github.run = lambda command, what: {"pending": [{"reviewer": reviewer}]}
+                github = real_github({"pending": [{"reviewer": reviewer}]})
                 self.assert_next(facts(entries_before("review-code", reviewhog_requested=O)), step, github=github)
 
     def test_unrecorded_pr_is_found_on_the_branch(self):
-        github = go_position.GitHub(Path("."), "feature")
-        answers = iter([[{"number": 7, "state": "OPEN", "url": "https://github.com/o/r/pull/7"}], {"pending": []}])
-        github.run = lambda command, what: next(answers)
+        github = real_github([OPEN_PR], {"pending": []}, pr=None)
         result, _ = self.assert_next(facts(entries_before("pr")), "Request ReviewHog", github=github)
         self.assertIn("record - pr: 7", result["actions"])
 
