@@ -524,7 +524,7 @@ class CodexReviewTests(unittest.TestCase):
         self.assertTrue(
             state["warning"].startswith("WARNING: The codex CLI is not installed")
         )
-        self.assertIn("claude reviewed in its place", state["warning"])
+        self.assertIn("The review falls back to claude.", state["warning"])
         again = self.assert_success(self.run_review("--fallback-reviewer", "claude"))
         self.assertEqual(again["run_id"], state["run_id"])
 
@@ -591,6 +591,36 @@ class CodexReviewTests(unittest.TestCase):
 
         self.assertEqual(state["branch"], "")
         self.assertFalse(self.output(self.invoke("status"))["stale"])
+        refused = self.run_review()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("detached HEAD", refused.stderr)
+
+    def test_cached_review_is_reused_only_for_the_same_request(self):
+        first = self.assert_success(self.run_review("--session-model", "gpt-5.6-sol"))
+        self.assertEqual(first["model"], "gpt-6.2-astra")
+        again = self.assert_success(self.run_review("--session-model", "gpt-5.6-sol"))
+        self.assertEqual(again["run_id"], first["run_id"])
+
+        for extra in (
+            ("--session-model", "gpt-6.2-astra"),
+            ("--fallback-reviewer", "claude"),
+        ):
+            with self.subTest(extra=extra):
+                state = self.assert_success(self.run_review(*extra))
+                self.assertNotEqual(state["run_id"], first["run_id"])
+
+    def test_claude_prompt_ignores_git_color_and_log_encoding(self):
+        self.git("config", "color.diff", "always")
+        self.git("config", "color.ui", "always")
+        self.git("config", "i18n.logOutputEncoding", "SHIFT_JIS")
+        self.commit("lowercase\n", "Fix the value → lowercase")
+
+        self.assert_success(self.run_review("--reviewer", "claude"))
+
+        prompt = self.reviews()[0]["prompt"]
+        self.assertNotIn("\x1b", prompt)
+        self.assertIn("-original\n+lowercase", prompt)
+        self.assertIn("Fix the value → lowercase", prompt)
 
     def test_namespace_keeps_its_review_apart_from_the_default(self):
         first = self.assert_success(self.run_review())

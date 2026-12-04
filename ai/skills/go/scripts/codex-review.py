@@ -16,6 +16,8 @@ import uuid
 
 # python3 -I leaves the script's own directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# A __pycache__ beside a vendored copy fails ai/bin/sync-portable-skills.sh --check.
+sys.dont_write_bytecode = True
 from review_runner import (  # noqa: E402
     PARENT_SESSION_VARIABLES,
     attempt_file_valid,
@@ -248,7 +250,7 @@ def available_reviewer(args, environment):
             check_reviewer(fallback, environment)
         except ValueError as fallback_error:
             raise ValueError(f"{error}. The fallback also failed: {fallback_error}")
-        return fallback, f"WARNING: {error}. {fallback} reviewed in its place."
+        return fallback, f"WARNING: {error}. The review falls back to {fallback}."
 
 
 def check_reviewer(reviewer, environment):
@@ -297,7 +299,7 @@ def pull_request(pr_url, environment):
 
 def inline_diff(root, base, head):
     """The diff for a reviewer without a shell, with each file whose diff does not fit left out and named."""
-    diff = git(root, "diff", f"{base}..{head}").decode(errors="replace")
+    diff = git(root, "diff", "--no-color", f"{base}..{head}").decode(errors="replace")
     files = re.split(r"(?m)^(?=diff --git )", diff)
     kept, omitted, size = [], [], 0
     for part in filter(None, files):
@@ -320,7 +322,15 @@ def change_text(root, reviewer, base, head):
             f"git log --format='%h %s' {base}..{head}\n"
             f"git diff {base}..{head}\n```\n"
         )
-    log = git(root, "log", "--format=%h %s", f"{base}..{head}").decode()
+    log = git(
+        root,
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
+        "log",
+        "--no-color",
+        "--format=%h %s",
+        f"{base}..{head}",
+    ).decode(errors="replace")
     diff, omitted = inline_diff(root, base, head)
     text = (
         "You cannot run commands. Read files with the Read, Grep, and Glob tools. "
@@ -419,11 +429,15 @@ def run(args, root, paths):
             raise ValueError("The previous review process is still running")
         before = snapshot(root)
         base_sha = resolve_base(root, args.base, before["input_sha"])
+        if not before["branch"] and not args.allow_detached:
+            raise ValueError("Review requires a branch, not a detached HEAD")
         if (
             previous["phase"] == "reviewed"
             and not before["dirty"]
             and previous.get("pr_url") == args.pr_url
             and previous.get("requested_reviewer", "codex") == args.reviewer
+            and previous.get("fallback_reviewer") == args.fallback_reviewer
+            and previous.get("session_model") == args.session_model
             and previous.get("effort", "max") == args.effort
             and previous.get("base_sha") == base_sha
             and not mark_stale(previous, root, before, paths)["stale"]
@@ -433,8 +447,6 @@ def run(args, root, paths):
             raise ValueError(
                 "Review requires a clean checkout; inspect and commit any partial fixes before retrying"
             )
-        if not before["branch"] and not args.allow_detached:
-            raise ValueError("Review requires a branch, not a detached HEAD")
         if args.intent and not Path(args.intent).expanduser().is_file():
             raise ValueError(f"--intent {args.intent} is not a file")
         return review_attempt(args, root, paths, lock, before, base_sha)
@@ -451,6 +463,8 @@ def review_attempt(args, root, paths, lock, before, base_sha):
         "phase": "running",
         "run_id": run_id,
         "requested_reviewer": args.reviewer,
+        "fallback_reviewer": args.fallback_reviewer,
+        "session_model": args.session_model,
         "effort": args.effort,
         "pr_url": args.pr_url,
         "base_sha": base_sha,

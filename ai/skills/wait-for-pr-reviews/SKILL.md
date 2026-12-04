@@ -88,6 +88,8 @@ Between checks the script blocks instead of polling GitHub every 30 seconds. Und
 
 ### Step 4: First pass while waiting
 
+First check that `git rev-parse HEAD` equals the PR head, `gh pr view <pr> --json headRefOid -q .headRefOid`. When it differs, stop and say why: under `--no-push`, `address-pr-reviews` accepts any descendant of the PR head, and Step 6 would push commits this run did not make.
+
 Invoke the `address-pr-reviews` skill with the PR URL, `--no-push`, and `--fixed-file "$fixed_file"`, mentioning the verdict at `$pending_file` so it skips its own pre-check. It runs its normal flow on the comments that already exist:
 
 - `--no-push` makes it commit without pushing — a push mid-review can retrigger reviewers and extend the wait. The single push happens in Step 6.

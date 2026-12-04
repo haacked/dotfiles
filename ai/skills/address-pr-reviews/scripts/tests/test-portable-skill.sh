@@ -229,4 +229,6 @@ assert_run 'review the same commit with Claude when Codex runs the skill' 0 \
     --allow-detached --pr-url https://github.com/PostHog/posthog/pull/98865 --base "$5"' \
   bash "$review_bin" "$python" "$scripts" "$review_repo" "$review_base"
 
+assert_run 'leave no bytecode beside the bundled runner' 0 '' '' find "$scripts" -name __pycache__
+
 print_results

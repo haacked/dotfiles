@@ -16,7 +16,7 @@ The `review-code` review runs in a fresh CLI process using the same harness as t
 
 ## Harness
 
-Set `HARNESS` from the harness running this skill: `claude` in Claude Code, `codex` in Codex. Pass it explicitly to the `review-code` runner. Set `REVIEWER` to `claude` when `HARNESS` is `codex`, and to `codex` otherwise, and pass it to the correctness review runner as `--reviewer`, so a second model reads the branch. Installed executables and inherited environment variables do not decide the harness. A missing CLI is an error, not a reason to switch providers. Each CLI uses its configured model and settings; the parent conversation is never passed to it.
+Set `HARNESS` from the harness running this skill: `claude` in Claude Code, `codex` in Codex. Pass it explicitly to the `review-code` runner. Set `REVIEWER` to `claude` when `HARNESS` is `codex`, and to `codex` otherwise, and pass it to the correctness review runner as `--reviewer`, so a second model reads the branch. Set `SESSION_MODEL` to the model this session runs on, such as `claude-opus-5-5`, and pass it as `--session-model`, so the runner never picks the model that writes the fixes. Installed executables and inherited environment variables do not decide the harness. A missing CLI is an error, not a reason to switch providers. Each CLI uses its configured model and settings; the parent conversation is never passed to it.
 
 Set `GO_SKILL_DIR` to the absolute directory containing this `SKILL.md`, using the path supplied by the invoking harness. Use it for runner commands while the working directory remains the implementation worktree.
 
@@ -529,8 +529,8 @@ Save `active-stage: correctness-review` and `next-action: run-review`. Pass the 
 ```bash
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
 echo "REF=$REF NOTES=$NOTES"
-python3 "$GO_SKILL_DIR/scripts/codex-review.py" run --reviewer "$REVIEWER" --pr-url "$(gh pr view --json url -q .url)" \
-  --base "$(git merge-base "$REF" HEAD)" --intent "<intent path>"
+python3 "$GO_SKILL_DIR/scripts/codex-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
+  --pr-url "$(gh pr view --json url -q .url)" --base "$(git merge-base "$REF" HEAD)" --intent "<intent path>"
 ```
 
 If `REF` comes back empty, say so and stop rather than guess, as Quality passes does.
@@ -563,7 +563,7 @@ The same reviewer reviews only the commit that Correctness review made, once. Sa
 CORRECTNESS_INPUT_SHA=$(jq -r .input_sha ".notes/go-codex-reviews/$CORRECTNESS_RUN/state.json")
 ```
 
-`$CORRECTNESS_RUN` is the header's `correctness-run`. The fix review keeps that run's reviewer, so a resume in the other harness does not have the fixes reviewed by the model that wrote them:
+`$CORRECTNESS_RUN` is the header's `correctness-run`. The fix review keeps that run's reviewer, so a resume in the other harness does not have the fixes reviewed by the model that wrote them. `--session-model` still names the current session, which covers a resume that switched harness before the fixes were written:
 
 ```bash
 REVIEWER=$(jq -r '.reviewer // "codex"' ".notes/go-codex-reviews/$CORRECTNESS_RUN/state.json")
