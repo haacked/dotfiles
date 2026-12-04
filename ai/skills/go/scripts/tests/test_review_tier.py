@@ -1570,6 +1570,17 @@ class ReviewDepthTests(TierFixture):
         self.assertTier(result, "deep")
         self.assertHasReason(result, "too-large", "301 code lines")
 
+    def test_removed_code_lines_count_toward_the_limit(self):
+        base = self.change(
+            {"src/shrink.py": numbered_lines(1)},
+            base_files={"src/shrink.py": numbered_lines(302)},
+        )
+
+        result = self.depth(base)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "too-large", "301 code lines")
+
     def test_code_line_limit_sums_code_files_and_counts_prompt_files(self):
         base = self.change(
             {"src/app.py": numbered_lines(200), "ai/skills/x/SKILL.md": numbered_lines(101)}
@@ -1603,6 +1614,9 @@ class ReviewDepthTests(TierFixture):
             "- **Review depth**: deep, because it crosses the cache boundary\n",
             "**Review depth**: `deep`\n",
             "- **Review depth**: Deep\n",
+            "**Review depth:** deep\n",
+            "1. **Review depth**: deep\n",
+            "| **Review depth** | deep |\n",
         ):
             with self.subTest(line=line):
                 plan = self.write_plan(f"# Plan\n\n## Risk\n\n{line}")
