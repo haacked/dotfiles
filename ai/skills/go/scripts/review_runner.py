@@ -183,6 +183,29 @@ def interrupt(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def claude_result(attempt):
+    """Reads a `claude -p --output-format json` run's result object, or None when stdout holds none."""
+    try:
+        output = json.loads((attempt / "stdout.jsonl").read_text())
+    except (OSError, ValueError):
+        return None
+    if isinstance(output, dict) and output.get("type") == "result":
+        return output
+    return None
+
+
+def claude_structured_output(attempt):
+    """Reads a successful `claude -p --json-schema` run's structured output."""
+    output = claude_result(attempt)
+    if (
+        output is None
+        or output.get("subtype") != "success"
+        or output.get("is_error") is not False
+    ):
+        raise ValueError("Claude did not report a successful review turn")
+    return output.get("structured_output")
+
+
 def codex_result(attempt):
     """Reads a `codex exec --json` run's final message from result.json once its events show a completed turn."""
     completed = False

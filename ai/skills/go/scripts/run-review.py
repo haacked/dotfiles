@@ -26,6 +26,8 @@ from claude_usage_limit import usage_limit_message  # noqa: E402
 from review_runner import (  # noqa: E402
     PARENT_SESSION_VARIABLES,
     attempt_file_valid,
+    claude_result,
+    claude_structured_output,
     codex_result,
     current_branch,
     git,
@@ -470,16 +472,6 @@ def check_review_support(harness, environment, review_root):
     return skill_dir
 
 
-def claude_result(attempt):
-    try:
-        output = json.loads((attempt / "stdout.jsonl").read_text())
-    except (OSError, ValueError):
-        return None
-    if isinstance(output, dict) and output.get("type") == "result":
-        return output
-    return None
-
-
 def check_usage_limit(attempt, claude_config_dir):
     message = usage_limit_message(claude_result(attempt))
     if message is not None:
@@ -491,14 +483,7 @@ def check_usage_limit(attempt, claude_config_dir):
 
 def completion(harness, attempt):
     if harness == "claude":
-        output = claude_result(attempt)
-        if (
-            output is None
-            or output.get("subtype") != "success"
-            or output.get("is_error") is not False
-        ):
-            raise ValueError("Claude did not report a successful review turn")
-        result = output.get("structured_output")
+        result = claude_structured_output(attempt)
     else:
         result = codex_result(attempt)
     if not isinstance(result, dict) or not all(

@@ -1,7 +1,7 @@
 ---
 name: wait-for-pr-reviews
 description: Wait for in-flight PR reviews — a ReviewHog round (`@posthog review` comment) or a requested bot reviewer like Copilot or Greptile — then chain address-pr-reviews before and after the wait so every review comment gets addressed.
-argument-hint: "[<pr-url>|<pr-number>] [--check-only] [--timeout <sec>] [--unattended]"
+argument-hint: "[<pr-url>|<pr-number>] [--check-only] [--timeout <sec>] [--no-correctness-review] [--unattended]"
 model: sonnet
 metadata:
   execution-tier: balanced
@@ -25,6 +25,7 @@ Comment processing also requires the installed `address-pr-reviews` skill and it
 - PR URL or number, as `address-pr-reviews` accepts
 - `--check-only`: report which reviews are in flight and stop — no waiting, no comment processing
 - `--timeout <sec>`: how long the wait may run (default 1800)
+- `--no-correctness-review`: pass `--no-correctness-review` to every `address-pr-reviews` call below, so none runs its correctness review. `go` passes it, because its own correctness review reads these commits later.
 - `--unattended`: nobody is watching this run, as when `go --unattended` invokes this skill. Every `address-pr-reviews` call below passes `--unattended`, so it applies every legit fix and posts and resolves bot replies without asking. Replies to human reviewers still stay drafts. Without this flag, no call passes `--unattended`.
 
 ## Your Task
@@ -33,7 +34,7 @@ Run `date -u +%Y-%m-%dT%H:%M:%SZ` just before each `address-pr-reviews` call and
 
 ### Step 1: Parse flags and detect PR
 
-Strip `--check-only`, `--timeout <sec>`, and `--unattended` from the arguments and remember them. Then run the detection script with whatever remains (possibly nothing) — it treats any non-flag token as the PR argument, so the flags must not reach it:
+Strip `--check-only`, `--timeout <sec>`, `--no-correctness-review`, and `--unattended` from the arguments and remember them. Then run the detection script with whatever remains (possibly nothing) — it treats any non-flag token as the PR argument, so the flags must not reach it:
 
 ```bash
 scripts/detect-pr.sh "<remaining args>"
@@ -42,6 +43,8 @@ scripts/detect-pr.sh "<remaining args>"
 When nothing remains after stripping, call it with no argument at all — an empty or whitespace-only token reads as an invalid PR argument.
 
 This outputs tab-separated: `owner\trepo_name\trepo\tpr_number`. Parse these into variables. If the script fails, report the error and stop.
+
+Then check that the checkout holds no other branch's commits. Read the PR head with `gh pr view <pr_number> --repo <repo> --json headRefName,headRefOid`. When `git rev-parse HEAD` differs from `headRefOid` and `git branch --show-current` prints a branch other than `headRefName`, stop and say why: Step 6 would push that branch's commits to this PR. Commits that the PR lacks on its own branch or on a detached checkout belong to the invoker, as `go`'s unpushed review fixes do, and Step 6 pushes them.
 
 ### Step 2: Check for in-flight reviews
 
@@ -87,6 +90,8 @@ Between checks the script blocks instead of polling GitHub every 30 seconds. Und
 
 ### Step 4: First pass while waiting
 
+Save `PASS_HEAD=$(git rev-parse HEAD)` before this call, and again after each `address-pr-reviews` call returns. Before Step 5's call and before Step 6's push, stop without pushing when `git rev-parse HEAD` differs from `PASS_HEAD`: another process committed during the wait, and the push would carry its commit.
+
 Invoke the `address-pr-reviews` skill with the PR URL, `--no-push`, and `--fixed-file "$fixed_file"`, mentioning the verdict at `$pending_file` so it skips its own pre-check. It runs its normal flow on the comments that already exist:
 
 - `--no-push` makes it commit without pushing — a push mid-review can retrigger reviewers and extend the wait. The single push happens in Step 6.
@@ -125,6 +130,7 @@ Then report across both passes:
 - Replies posted to fixed bot threads, from the script's output, or why none posted
 - Still open: unresolved human threads with drafted replies, fixes not pushed, and fixed bot threads whose reply failed or did not run
 - Reviewers that timed out or newly started
+- Each `Correctness review skipped` line an `address-pr-reviews` pass ended with, and the command it gave
 
 ## Security Note
 

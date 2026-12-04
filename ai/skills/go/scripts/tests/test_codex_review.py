@@ -40,6 +40,24 @@ if name == "gh":
         sys.exit(1)
     print(json.dumps({"title": os.environ["REVIEW_TEST_PR_TITLE"], "body": os.environ["REVIEW_TEST_PR_BODY"]}))
     sys.exit(0)
+if name == "claude":
+    if args[:2] == ["auth", "status"]:
+        print(json.dumps({"loggedIn": mode not in ("signed_out", "claude_signed_out")}))
+        sys.exit(0)
+    prompt = sys.stdin.read()
+    with open(os.environ["REVIEW_TEST_PROMPTS"], "a") as prompts:
+        prompts.write(json.dumps({"prompt": prompt, "args": args}) + "\n")
+    if mode == "edit":
+        (Path.cwd() / "app.txt").write_text("review edit\n")
+    if mode == "failure":
+        sys.exit(7)
+    print(json.dumps({
+        "type": "result",
+        "subtype": "error_during_execution" if mode == "turn_failed" else "success",
+        "is_error": mode == "turn_failed",
+        "structured_output": json.loads(os.environ["REVIEW_TEST_RESULT"]),
+    }))
+    sys.exit(0)
 if name != "codex":
     sys.exit(9)
 if args[:2] == ["login", "status"]:
@@ -130,7 +148,7 @@ class CodexReviewTests(unittest.TestCase):
                 ),
             }
         )
-        for tool in ("codex", "gh"):
+        for tool in ("codex", "claude", "gh"):
             self.add_shim(tool)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Fixture")
@@ -254,7 +272,7 @@ class CodexReviewTests(unittest.TestCase):
     def test_prompt_names_the_range_and_the_pull_request_intent(self):
         head = self.git("rev-parse", "HEAD")
         plan = self.root / "plan.md"
-        plan.write_text("# Plan\n")
+        plan.write_text("# Plan\n\nKeep the value lowercase.\n")
 
         self.assert_success(self.run_review("--intent", str(plan)))
 
@@ -262,7 +280,7 @@ class CodexReviewTests(unittest.TestCase):
         self.assertIn(f"git diff {self.base}..{head}", prompt)
         self.assertIn("Fix the value", prompt)
         self.assertIn("Makes app.txt hold the right value.", prompt)
-        self.assertIn(str(plan), prompt)
+        self.assertIn("<plan>\n# Plan\n\nKeep the value lowercase.\n\n</plan>", prompt)
         self.assertNotIn("{{", prompt)
         self.assertIn("Do not load or follow an installed skill", prompt)
 
@@ -371,11 +389,11 @@ class CodexReviewTests(unittest.TestCase):
                 self.assert_refused(self.run_review(base=base), message)
 
     def test_intent_path_may_start_with_a_tilde(self):
-        (self.home / "plan.md").write_text("# Plan\n")
+        (self.home / "plan.md").write_text("# Home plan\n")
 
         self.assert_success(self.run_review("--intent", "~/plan.md"))
 
-        self.assertIn(str(self.home / "plan.md"), self.reviews()[0]["prompt"])
+        self.assertIn("# Home plan", self.reviews()[0]["prompt"])
 
     def test_missing_intent_file_is_refused(self):
         self.assert_refused(
@@ -386,6 +404,265 @@ class CodexReviewTests(unittest.TestCase):
         (self.repo / "app.txt").write_text("uncommitted\n")
 
         self.assert_refused(self.run_review(), "clean checkout")
+
+    def test_claude_reviews_read_only_on_fable_without_skills(self):
+        state = self.assert_success(self.run_review("--reviewer", "claude"))
+
+        self.assertEqual(state["reviewer"], "claude")
+        self.assertEqual(state["model"], "fable")
+        self.assertEqual(state["findings_count"], 1)
+        self.assertEqual(
+            [call["tool"] for call in self.calls() if call["tool"] == "codex"], []
+        )
+        [review] = self.reviews()
+        args = review["args"]
+        self.assertEqual(args[:1], ["-p"])
+        self.assertEqual(args[args.index("--model") + 1], "fable")
+        self.assertEqual(args[args.index("--effort") + 1], "max")
+        self.assertEqual(args[args.index("--permission-prompts") + 1], "none")
+        for flag in (
+            "--restricted",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+        ):
+            self.assertIn(flag, args)
+        self.assertEqual(args[args.index("--tools") + 1], "Read,Grep,Glob")
+        self.assertEqual(args[args.index("--allowed-tools") + 1], "Read,Grep,Glob")
+        self.assertFalse(any("Bash" in arg for arg in args))
+        self.assertEqual(args[args.index("--output-format") + 1], "json")
+        schema = json.loads(args[args.index("--json-schema") + 1])
+        self.assertEqual(schema["required"], ["status", "summary", "findings"])
+        self.assertEqual(args[args.index("--fallback-model") + 1], "opus")
+        prompt = review["prompt"]
+        self.assertIn("You cannot run commands", prompt)
+        self.assertIn("Change the value", prompt)
+        self.assertIn("-original\n+changed", prompt)
+        self.assertNotIn("{{", prompt)
+
+    def test_claude_prompt_holds_a_plan_from_outside_the_checkout(self):
+        plan = self.root / "plan.md"
+        plan.write_text("# Plan\n\nKeep the value lowercase.\n")
+
+        self.assert_success(
+            self.run_review("--reviewer", "claude", "--intent", str(plan))
+        )
+
+        prompt = self.reviews()[0]["prompt"]
+        self.assertIn("<plan>\n# Plan\n\nKeep the value lowercase.\n\n</plan>", prompt)
+
+    def test_claude_prompt_leaves_out_a_diff_too_large_to_fit(self):
+        # The large file sorts before app.txt, so the kept diff comes after the omitted one.
+        (self.repo / "a-big.txt").write_text("x\n" * 200_000)
+        self.git("add", "a-big.txt")
+        self.git("commit", "-qm", "Add a large file")
+
+        self.assert_success(self.run_review("--reviewer", "claude"))
+
+        prompt = self.reviews()[0]["prompt"]
+        self.assertIn("-original\n+changed", prompt)
+        self.assertIn("leaves out these files", prompt)
+        self.assertIn("a/a-big.txt b/a-big.txt", prompt)
+        self.assertLess(len(prompt), 320_000)
+
+    def test_claude_failures_fail_the_review(self):
+        for name, mode, message in (
+            ("signed out", "signed_out", "claude is not signed in"),
+            ("nonzero exit", "failure", "claude exited with status 7"),
+            (
+                "failed turn",
+                "turn_failed",
+                "Claude did not report a successful review turn",
+            ),
+            ("edit", "edit", "changed the checkout"),
+        ):
+            with self.subTest(name):
+                self.git("checkout", "-q", "--", "app.txt")
+                self.state_path.unlink(missing_ok=True)
+
+                self.assert_failed(
+                    self.run_review("--reviewer", "claude", mode=mode), message
+                )
+
+    def test_missing_claude_names_the_claude_cli(self):
+        (self.shims / "claude").unlink()
+
+        self.assert_failed(
+            self.run_review("--reviewer", "claude"), "claude CLI is not installed"
+        )
+
+    def test_a_review_by_one_reviewer_is_not_reused_for_the_other(self):
+        first = self.assert_success(self.run_review())
+
+        second = self.assert_success(self.run_review("--reviewer", "claude"))
+
+        self.assertNotEqual(second["run_id"], first["run_id"])
+        self.assertEqual(len(self.reviews()), 2)
+
+    def test_effort_reaches_each_reviewer_and_a_new_effort_reviews_again(self):
+        first = self.assert_success(self.run_review("--effort", "high"))
+        second = self.assert_success(self.run_review("--effort", "high"))
+        third = self.assert_success(self.run_review())
+        self.assert_success(self.run_review("--reviewer", "claude", "--effort", "high"))
+
+        self.assertEqual(first["effort"], "high")
+        self.assertEqual(second["run_id"], first["run_id"])
+        self.assertNotEqual(third["run_id"], first["run_id"])
+        codex, codex_max, claude = (review["args"] for review in self.reviews())
+        self.assertIn('model_reasoning_effort="high"', codex)
+        self.assertIn('model_reasoning_effort="max"', codex_max)
+        self.assertEqual(claude[claude.index("--effort") + 1], "high")
+
+    def test_missing_reviewer_falls_back_with_a_warning(self):
+        (self.shims / "codex").unlink()
+
+        state = self.assert_success(self.run_review("--fallback-reviewer", "claude"))
+
+        self.assertEqual(state["reviewer"], "claude")
+        self.assertEqual(state["requested_reviewer"], "codex")
+        self.assertEqual(state["model"], "fable")
+        self.assertTrue(
+            state["warning"].startswith("WARNING: The codex CLI is not installed")
+        )
+        self.assertIn("The review falls back to claude.", state["warning"])
+        again = self.assert_success(self.run_review("--fallback-reviewer", "claude"))
+        self.assertEqual(again["run_id"], state["run_id"])
+
+    def test_signed_out_reviewer_falls_back(self):
+        state = self.assert_success(
+            self.run_review(
+                "--reviewer",
+                "claude",
+                "--fallback-reviewer",
+                "codex",
+                mode="claude_signed_out",
+            )
+        )
+
+        self.assertEqual(state["reviewer"], "codex")
+        self.assertIn("claude is not signed in", state["warning"])
+
+    def test_available_reviewer_ignores_the_fallback(self):
+        state = self.assert_success(self.run_review("--fallback-reviewer", "claude"))
+
+        self.assertEqual(state["reviewer"], "codex")
+        self.assertNotIn("warning", state)
+
+    def test_review_fails_when_the_fallback_is_missing_too(self):
+        (self.shims / "codex").unlink()
+        (self.shims / "claude").unlink()
+
+        state = self.assert_failed(
+            self.run_review("--fallback-reviewer", "claude"),
+            "codex CLI is not installed",
+        )
+
+        self.assertIn(
+            "The fallback also failed: The claude CLI is not installed", state["error"]
+        )
+
+    def test_review_avoids_the_model_the_session_runs_on(self):
+        for reviewer, session, expected in (
+            ("claude", "claude-fable-5-2", "opus"),
+            ("claude", "claude-opus-5-5", "fable"),
+            ("codex", "gpt-6.2-astra", "gpt-5.6-sol"),
+            ("codex", "claude-fable-5-2", "gpt-6.2-astra"),
+        ):
+            with self.subTest(reviewer=reviewer, session=session):
+                self.state_path.unlink(missing_ok=True)
+
+                state = self.assert_success(
+                    self.run_review("--reviewer", reviewer, "--session-model", session)
+                )
+
+                self.assertEqual(state["model"], expected)
+                args = self.reviews()[-1]["args"]
+                self.assertEqual(args[args.index("--model") + 1], expected)
+        for review in self.reviews()[:2]:
+            args = review["args"]
+            self.assertEqual(args[args.index("--fallback-model") + 1], "sonnet")
+
+    def test_detached_head_is_refused_unless_allowed(self):
+        self.git("checkout", "-q", "--detach")
+
+        self.assert_refused(self.run_review(), "detached HEAD")
+
+        state = self.assert_success(self.run_review("--allow-detached"))
+
+        self.assertEqual(state["branch"], "")
+        self.assertFalse(self.output(self.invoke("status"))["stale"])
+        refused = self.run_review()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("detached HEAD", refused.stderr)
+
+    def test_cached_review_is_reused_only_for_the_same_request(self):
+        first = self.assert_success(self.run_review("--session-model", "gpt-5.6-sol"))
+        self.assertEqual(first["model"], "gpt-6.2-astra")
+        again = self.assert_success(self.run_review("--session-model", "gpt-5.6-sol"))
+        self.assertEqual(again["run_id"], first["run_id"])
+
+        for extra in (
+            ("--session-model", "gpt-6.2-astra"),
+            ("--session-model", "gpt-5.6-sol", "--fallback-reviewer", "claude"),
+        ):
+            with self.subTest(extra=extra):
+                cached = self.assert_success(
+                    self.run_review("--session-model", "gpt-5.6-sol")
+                )
+                state = self.assert_success(self.run_review(*extra))
+                self.assertNotEqual(state["run_id"], cached["run_id"])
+
+    def test_claude_prompt_ignores_git_color_and_log_encoding(self):
+        self.git("config", "color.diff", "always")
+        self.git("config", "color.ui", "always")
+        self.git("config", "i18n.logOutputEncoding", "SHIFT_JIS")
+        self.commit("lowercase\n", "Fix the value → lowercase")
+
+        self.assert_success(self.run_review("--reviewer", "claude"))
+
+        prompt = self.reviews()[0]["prompt"]
+        self.assertNotIn("\x1b", prompt)
+        self.assertIn("-original\n+lowercase", prompt)
+        self.assertIn("Fix the value → lowercase", prompt)
+
+    def test_namespace_keeps_its_review_apart_from_the_default(self):
+        first = self.assert_success(self.run_review())
+
+        other = self.assert_success(
+            self.run_review("--namespace", "address-pr-reviews")
+        )
+
+        self.assertNotEqual(other["run_id"], first["run_id"])
+        self.assertEqual(self.state()["run_id"], first["run_id"])
+        notes = self.repo / ".notes"
+        self.assertEqual(
+            json.loads(
+                (notes / "address-pr-reviews-codex-review-state.json").read_text()
+            )["run_id"],
+            other["run_id"],
+        )
+        self.assertEqual(
+            other["findings_file"],
+            str(
+                notes
+                / "address-pr-reviews-codex-reviews"
+                / other["run_id"]
+                / "findings.json"
+            ),
+        )
+        status = self.output(self.invoke("status", "--namespace", "address-pr-reviews"))
+        self.assertEqual(status["run_id"], other["run_id"])
+        self.assertTrue(status["artifact_valid"])
+        self.assertEqual(self.output(self.invoke("status"))["run_id"], first["run_id"])
+
+    def test_namespace_that_could_leave_the_notes_directory_is_refused(self):
+        for namespace in ("../escape", "Upper", "a/b", ""):
+            with self.subTest(namespace):
+                result = self.run_review("--namespace", namespace)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--namespace", result.stderr)
+                self.assertEqual(self.reviews(), [])
 
     def test_same_range_reuses_the_review(self):
         first = self.assert_success(self.run_review())

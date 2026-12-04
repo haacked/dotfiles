@@ -2,12 +2,7 @@ You are reviewing a code change for correctness. Do the review yourself in this 
 
 ## The change
 
-Review the commits in `{{BASE}}..{{HEAD}}` in this checkout. Start with:
-
-```bash
-git log --format='%h %s' {{BASE}}..{{HEAD}}
-git diff {{BASE}}..{{HEAD}}
-```
+Review the commits in `{{BASE}}..{{HEAD}}` in this checkout. {{CHANGE}}
 
 The repository is checked out at `{{HEAD}}`. Read files as they are on disk.
 
