@@ -29,6 +29,7 @@ UNCERTAIN_KINDS = (
     "uncertain-submodule",
     "uncertain-symlink",
     "uncertain-diff-failed",
+    "uncertain-plan-unreadable",
 )
 REASON_KINDS = RISKY_KINDS + UNCERTAIN_KINDS + (
     "code-file",
@@ -40,6 +41,7 @@ REASON_KINDS = RISKY_KINDS + UNCERTAIN_KINDS + (
     "trivial",
     "covered-by-tests",
     "no-signal",
+    "plan-depth",
 )
 REASON_PATTERN = re.compile(
     r"^(?:%s)(?:: .+)?$" % "|".join(re.escape(kind) for kind in REASON_KINDS)
@@ -299,7 +301,7 @@ class TierFixture(unittest.TestCase):
         self.assertEqual(
             set(result), {"purpose", "base", "head", "tier", "reasons", "stats"}
         )
-        self.assertIn(result["tier"], {"skip", "full"})
+        self.assertIn(result["tier"], {"skip", "full", "standard", "deep"})
         self.assertIsInstance(result["reasons"], list)
         for reason in result["reasons"]:
             self.assertIsInstance(reason, str)
@@ -1426,6 +1428,551 @@ class TestPlanTierTests(TierFixture):
             (result["purpose"], result["base"], result["head"]),
             ("test-plan", "deadbeef", "HEAD"),
         )
+
+
+class ReviewDepthTests(TierFixture):
+    def depth(self, base, *extra):
+        completed = self.invoke("--purpose", "review-depth", "--base", base, *extra)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertValidSchema(result)
+        self.assertIn(result["tier"], {"standard", "deep"})
+        return result
+
+    def test_small_code_change_gives_standard_with_no_reasons(self):
+        base = self.change({"src/app.py": numbered_lines(10)})
+
+        result = self.depth(base)
+
+        self.assertTier(result, "standard")
+        self.assertEqual(result["reasons"], [])
+
+    def test_docs_only_change_gives_standard_not_skip(self):
+        base = self.change({"notes.md": numbered_lines(5)})
+
+        self.assertTier(self.depth(base), "standard")
+
+    def test_empty_range_gives_standard(self):
+        self.assertTier(self.depth(self.head()), "standard")
+
+    def test_each_risky_path_gives_deep_with_its_risk(self):
+        cases = (
+            ("risky-migration", "app/migrations/0002_add_column.py"),
+            ("risky-api", "app/api/views.py"),
+            ("risky-wire-format", "schema/events.proto"),
+            ("risky-auth", "app/auth/session.py"),
+            ("risky-infra", "charts/app/templates/deploy.yaml"),
+            ("risky-dependency", "pyproject.toml"),
+        )
+        for kind, path in cases:
+            with self.subTest(path=path):
+                base = self.change({path: numbered_lines(3, path)})
+
+                result = self.depth(base)
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, kind, path)
+
+    def test_risky_test_and_docs_paths_give_deep(self):
+        for path in ("app/migrations/tests/test_backfill.py", "docs/migrations/overview.md"):
+            with self.subTest(path=path):
+                base = self.change({path: numbered_lines(3, path)})
+
+                result = self.depth(base)
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "risky-migration", path)
+
+    def test_rename_gives_deep(self):
+        self.write("src/old.py", numbered_lines(10))
+        base = self.commit("Base")
+        self.git("mv", "src/old.py", "src/new.py")
+        self.commit("Rename")
+
+        result = self.depth(base)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "uncertain-rename", "src/new.py")
+
+    def test_deleted_file_gives_deep(self):
+        base = self.change(base_files={"src/gone.py": numbered_lines(3)}, removed=("src/gone.py",))
+
+        result = self.depth(base)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "uncertain-deleted-file", "src/gone.py")
+
+    def test_binary_file_gives_deep(self):
+        base = self.change({"assets/logo.bin": b"\x00\x01\x02"})
+
+        result = self.depth(base)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "uncertain-binary")
+
+    def test_data_deletion_line_in_code_file_gives_deep(self):
+        for statement in DATA_DELETION_STATEMENTS:
+            with self.subTest(statement=statement):
+                base = self.change({"src/cleanup.py": f'sql = "{statement}"\n'})
+
+                result = self.depth(base)
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "risky-data-deletion")
+
+    def test_data_deletion_in_any_code_file_gives_deep(self):
+        cases = (
+            ("prompt file", {"ai/skills/x/SKILL.md": "Run rm -rf build first.\n"}),
+            ("line starting with ++", {"src/cleanup.sql.txt": "++ DROP TABLE users;\n"}),
+            ("carriage returns", {"src/cr.py": "a = 1\rDROP TABLE users\r"}),
+            ("form feed", {"src/ff.py": "x = 1\fDELETE FROM users\n"}),
+            ("space in path", {"tests/my fixture/SKILL.md": "Run rm -rf build first.\n"}),
+            ("non-ASCII path", {"src/cl\xe9anup.py": "rm -rf build\n"}),
+            ("glob characters in path", {"src/[ab].py": "rm -rf build\n", "src/a.py": "keep\n"}),
+            ("path that starts with a colon", {":cleanup.py": "rm -rf build\n"}),
+            (
+                "test file sorts first",
+                {"a_tests/test_x.py": "keep\n", "b/cleanup.py": 'sql = "DELETE FROM users"\n'},
+            ),
+        )
+        for label, files in cases:
+            with self.subTest(label):
+                base = self.change(files)
+
+                result = self.depth(base)
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "risky-data-deletion")
+
+    def test_data_deletion_line_in_test_or_docs_file_gives_standard(self):
+        for path in ("tests/test-cleanup.sh", "src/cleanup_test.go", "notes.md"):
+            with self.subTest(path=path):
+                base = self.change({path: "trap 'rm -rf \"$TMP\"' EXIT\n"})
+
+                result = self.depth(base)
+
+                self.assertTier(result, "standard")
+                self.assertLacksReason(result, "risky-data-deletion")
+
+    def test_code_path_with_glob_characters_does_not_match_a_docs_file(self):
+        base = self.change({"notes[.]md": "keep\n", "notes.md": "rm -rf build\n"})
+
+        self.assertLacksReason(self.depth(base), "risky-data-deletion")
+
+    def test_removed_data_deletion_line_gives_standard(self):
+        base = self.change(
+            {"src/cleanup.py": "SELECT 1\nkeep\n"},
+            base_files={"src/cleanup.py": "DELETE FROM users\nkeep\n"},
+        )
+
+        self.assertTier(self.depth(base), "standard")
+
+    def test_300_code_lines_give_standard_and_301_give_deep(self):
+        base = self.change({"src/app.py": numbered_lines(300)})
+        self.assertTier(self.depth(base), "standard")
+
+        base = self.change({"src/other.py": numbered_lines(301)})
+        result = self.depth(base)
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "too-large", "301 code lines")
+
+    def test_removed_code_lines_count_toward_the_limit(self):
+        base = self.change(
+            {"src/shrink.py": numbered_lines(1)},
+            base_files={"src/shrink.py": numbered_lines(302)},
+        )
+
+        result = self.depth(base)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "too-large", "301 code lines")
+
+    def test_code_line_limit_sums_code_files_and_counts_prompt_files(self):
+        base = self.change(
+            {"src/app.py": numbered_lines(200), "ai/skills/x/SKILL.md": numbered_lines(101)}
+        )
+
+        result = self.depth(base)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "too-large", "301 code lines")
+
+    def test_test_docs_and_snapshot_lines_do_not_count_toward_the_limit(self):
+        base = self.change(
+            {
+                "src/app.py": numbered_lines(300),
+                "tests/test_app.py": numbered_lines(500),
+                "notes.md": numbered_lines(500),
+                "src/__snapshots__/app.ambr": numbered_lines(500),
+            }
+        )
+
+        self.assertTier(self.depth(base), "standard")
+
+    def write_plan(self, content):
+        path = self.root / "plan.md"
+        path.write_text(content)
+        return str(path)
+
+    def test_plan_review_depth_deep_raises_a_small_change(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        for line in (
+            "- **Review depth**: deep, because it crosses the cache boundary\n",
+            "**Review depth**: `deep`\n",
+            "- **Review depth**: Deep\n",
+            "**Review depth:** deep\n",
+            "1. **Review depth**: deep\n",
+            "| **Review depth** | deep |\n",
+        ):
+            with self.subTest(line=line):
+                plan = self.write_plan(f"# Plan\n\n## Risk\n\n{line}")
+
+                result = self.depth(base, "--plan", plan)
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_plan_review_depth_with_an_unknown_or_empty_value_raises_the_depth(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        for line in ("- **Review depth**: thorough\n", "- **Review depth**:\n"):
+            with self.subTest(line=line):
+                result = self.depth(base, "--plan", self.write_plan(line))
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "plan-depth")
+
+    def test_standard_plan_brief_or_plan_without_the_line_lets_the_diff_decide(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plans = (
+            self.write_plan("- **Review depth**: standard, a small local fix\n"),
+            "brief",
+        )
+        for plan in plans:
+            with self.subTest(plan=plan):
+                result = self.depth(base, "--plan", plan)
+
+                self.assertTier(result, "standard")
+                self.assertEqual(result["reasons"], [])
+        no_line = self.write_plan("# Plan from Plan Mode\n\nNo depth here.\n")
+        self.assertTier(self.depth(base, "--plan", no_line), "standard")
+
+    def test_shell_test_script_cleanup_does_not_count_as_a_deletion(self):
+        base = self.change({"bin/lib/test-cleanup.sh": 'trap \'rm -rf "$tmp"\' EXIT\n'})
+
+        result = self.depth(base)
+
+        self.assertTier(result, "standard")
+        self.assertEqual(review_tier.file_class("bin/lib/test-cleanup.sh"), "test")
+
+    def test_deletion_line_counts_when_run_from_a_subdirectory(self):
+        self.write("docs/readme.md", "docs\n")
+        base = self.change({"bin/cleanup.sh": "rm -rf build\n"})
+
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPT), "--purpose", "review-depth", "--base", base],
+            cwd=self.repo / "docs",
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertHasReason(json.loads(completed.stdout), "risky-data-deletion")
+
+    def test_path_batches_keep_every_path_and_stay_under_the_limit(self):
+        paths = [f"src/{index:05d}/{'x' * 200}.py" for index in range(1000)]
+
+        batches = list(review_tier.path_batches(paths))
+
+        self.assertGreater(len(batches), 1)
+        self.assertEqual([path for batch in batches for path in batch], paths)
+        for batch in batches:
+            self.assertLessEqual(
+                sum(len(path) + 1 for path in batch), review_tier.PATHSPEC_BATCH_BYTES + 300
+            )
+
+    def test_deletion_line_counts_when_code_paths_span_several_batches(self):
+        files = {f"src/{index:04d}_{'x' * 90}.py": "x = 1\n" for index in range(800)}
+        files["src/zzzz_cleanup.py"] = "db.execute('DELETE FROM records')\n"
+        base = self.change(files)
+
+        self.assertHasReason(self.depth(base), "risky-data-deletion")
+
+    def test_deletion_line_counts_in_a_file_whose_name_is_not_utf8(self):
+        base = self.head()
+        path = b"src/cleanup_\xff.py"
+        blob = subprocess.run(
+            ["git", "-C", str(self.repo), "hash-object", "-w", "--stdin"],
+            input=b"db.execute('DELETE FROM records')\n",
+            env=self.env,
+            check=True,
+            capture_output=True,
+        ).stdout.strip()
+        subprocess.run(
+            [b"git", b"-C", str(self.repo).encode(), b"update-index", b"--add", b"--cacheinfo", b"100644," + blob + b"," + path],
+            env=self.env,
+            check=True,
+            capture_output=True,
+        )
+        self.git("commit", "-qm", "Add a file with a non-UTF-8 name")
+
+        self.assertHasReason(self.depth(base), "risky-data-deletion")
+
+    def test_review_depth_inside_a_fenced_block_is_not_the_plan_line(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                plan = self.write_plan(
+                    f"# Plan\n\n{fence}markdown\n- **Review depth**: standard\n{fence}\n\n"
+                    "- **Review depth**: deep, it touches the cache\n"
+                )
+
+                result = self.depth(base, "--plan", plan)
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_longer_fence_does_not_close_at_a_shorter_fence_inside_it(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan(
+            "# Plan\n\n````markdown\n```\n- **Review depth**: standard\n```\n````\n\n"
+            "**Review depth**: deep\n\n```bash\necho hi\n```\n"
+        )
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_fence_with_an_info_string_does_not_close_an_open_block(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan("```\n```bash\n- **Review depth**: standard\n```\n\n**Review depth**: deep\n")
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_inline_triple_backticks_do_not_open_a_block(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan("```x``` is inline code\n\n**Review depth**: deep\n")
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_deletion_line_counts_from_a_subdirectory_with_relative_diffs(self):
+        self.write("docs/readme.md", "docs\n")
+        base = self.change({"bin/cleanup.sh": "rm -rf build\n"})
+        self.git("config", "diff.relative", "true")
+
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPT), "--purpose", "review-depth", "--base", base],
+            cwd=self.repo / "docs",
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertHasReason(json.loads(completed.stdout), "risky-data-deletion")
+
+    def test_path_batches_measure_bytes_not_characters(self):
+        wide = "\U0001f600" * 60
+        paths = [f"src/{index:03d}{wide}.py" for index in range(300)]
+
+        for batch in review_tier.path_batches(paths):
+            self.assertLessEqual(
+                sum(len(os.fsencode(path)) + 1 for path in batch),
+                review_tier.PATHSPEC_BATCH_BYTES + 300,
+            )
+
+    def test_unclosed_fence_does_not_hide_a_later_deep_line(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan(
+            "# Plan\n\n```markdown\n- **Review depth**: standard\n\n"
+            "## Risk\n\n- **Review depth**: deep, it touches auth\n"
+        )
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_any_non_standard_depth_line_raises_the_depth(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan("- **Review depth**: standard\n\n- **Review depth**: deep\n")
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_fenced_deep_example_raises_the_depth(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan(
+            "# Plan\n\n- ```sh\n  echo one\n\n```markdown\n**Review depth**: deep\n```\n\n"
+            "**Review depth**: standard\n"
+        )
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_dotted_depth_value_is_not_standard(self):
+        plan = self.write_plan("**Review depth**: `standard.preview`\n")
+
+        result = self.depth(self.head(), "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "standard.preview")
+
+    def test_carriage_return_line_endings_keep_the_depth_line(self):
+        plan = self.write_plan("# Plan\r**Review depth**: deep\r")
+
+        result = self.depth(self.head(), "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_unusable_state_files_give_deep(self):
+        cases = (
+            ("plan without a space", b"# /go state\nplan:\n"),
+            ("not UTF-8", "# /go state\nplan: /missing\n".encode("utf-16")),
+            ("NUL in the plan path", b"# /go state\nplan: notes/\x00plan.md\n"),
+        )
+        for label, content in cases:
+            with self.subTest(label):
+                state = self.root / "go-state.md"
+                state.write_bytes(content)
+
+                result = self.depth(self.head(), "--state", str(state))
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "uncertain-plan-unreadable")
+
+    def test_depth_value_with_punctuation_is_not_standard(self):
+        plan = self.write_plan("**Review depth**: `standard+`\n")
+
+        result = self.depth(self.head(), "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "standard+")
+
+    def test_plan_that_is_not_utf8_gives_deep(self):
+        path = self.root / "plan.md"
+        path.write_bytes("**Review depth**: deep\n".encode("utf-16"))
+
+        result = self.depth(self.head(), "--plan", str(path))
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "uncertain-plan-unreadable")
+
+    def test_state_file_plan_line_names_the_plan(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan("- **Review depth**: deep\n")
+        cases = (
+            (f"# /go state\nplan: {plan}\n", "deep", "plan-depth"),
+            ("# /go state\nplan: brief\n", "standard", None),
+            ("# /go state\nbranch: x\n", "standard", None),
+            ("# /go state\nplan: \n", "deep", "uncertain-plan-unreadable"),
+        )
+        for content, tier, reason in cases:
+            with self.subTest(content=content):
+                state = self.root / "go-state.md"
+                state.write_text(content)
+
+                result = self.depth(base, "--state", str(state))
+
+                self.assertTier(result, tier)
+                if reason:
+                    self.assertHasReason(result, reason)
+                else:
+                    self.assertEqual(result["reasons"], [])
+
+    def test_missing_state_file_gives_deep(self):
+        result = self.depth(self.head(), "--state", str(self.root / "missing.md"))
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "uncertain-plan-unreadable")
+
+    def test_hyphenated_depth_value_is_not_standard(self):
+        plan = self.write_plan("- **Review depth**: standard-plus\n")
+
+        result = self.depth(self.head(), "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "standard-plus")
+
+    def test_plan_under_an_unknown_home_directory_gives_deep(self):
+        result = self.depth(self.head(), "--plan", "~nosuchuser725943/plan.md")
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "uncertain-plan-unreadable")
+
+    def test_review_depth_mentioned_inside_a_sentence_is_not_the_plan_line(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        plan = self.write_plan(
+            "Set the plan's **Review depth** to deep only for risky work.\n"
+            "- **Review depth**: standard, a small local fix\n"
+        )
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "standard")
+        self.assertEqual(result["reasons"], [])
+
+    def test_standard_plan_does_not_lower_a_risky_change(self):
+        base = self.change({"app/auth/session.py": numbered_lines(3)})
+        plan = self.write_plan("- **Review depth**: standard\n")
+
+        result = self.depth(base, "--plan", plan)
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "risky-auth")
+        self.assertLacksReason(result, "plan-depth")
+
+    def test_unreadable_or_empty_plan_gives_deep(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        for plan in (str(self.root / "missing.md"), "", "pending"):
+            with self.subTest(plan=plan):
+                result = self.depth(base, "--plan", plan)
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "uncertain-plan-unreadable")
+
+    def test_plan_path_with_a_tilde_expands_to_home(self):
+        base = self.change({"src/app.py": numbered_lines(3)})
+        home = self.root / "home"
+        home.mkdir()
+        (home / "plan.md").write_text("- **Review depth**: deep\n")
+        self.env["HOME"] = str(home)
+
+        result = self.depth(base, "--plan", "~/plan.md")
+
+        self.assertTier(result, "deep")
+        self.assertHasReason(result, "plan-depth", "deep")
+
+    def test_unresolvable_or_empty_base_gives_deep_with_diff_failed(self):
+        for base in ("no-such-ref", ""):
+            with self.subTest(base=base):
+                result = self.depth(base)
+
+                self.assertTier(result, "deep")
+                self.assertHasReason(result, "uncertain-diff-failed")
+
+    def test_plan_depth_is_rejected_for_other_purposes(self):
+        for option in ("--plan", "--state"):
+            with self.subTest(option=option):
+                completed = self.invoke(
+                    "--purpose", "fix-review", "--base", self.head(), option, "brief"
+                )
+
+                self.assertEqual(completed.returncode, 2)
 
 
 class PathRuleTests(unittest.TestCase):

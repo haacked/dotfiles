@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Decide whether go's fix-commit review, Final simplify, or Test plan runs over a commit range.
+"""Decide whether go's fix-commit review, Final simplify, or Test plan runs over a commit range, and how deep go's reviews go.
 
 For the test-plan purpose, `full` means the change warrants a manual test plan.
+The review-depth purpose never skips. It returns `deep` or `standard`, and each reviewer maps that to its own setting.
 """
 
 import argparse
 import fnmatch
 import json
+import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 
 
 FIX_REVIEW_MAX_LINES = 100
+REVIEW_DEPTH_MAX_CODE_LINES = 300
 FINAL_SIMPLIFY_MAX_LINES = 20
 TEST_PLAN_MIN_CODE_LINES = 20
 TEST_PLAN_MIN_COMPONENTS = 3
@@ -39,7 +43,7 @@ PROMPT_SEGMENTS = {
 }
 TEST_SEGMENTS = {"test", "tests", "__tests__", "spec", "testdata"}
 TEST_NAME = re.compile(
-    r"test_.*\.py|conftest\.py|.*_test\.go|.*_spec\.rb|.*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)"
+    r"test_.*\.py|test-.*\.(sh|bash)|conftest\.py|.*_test\.go|.*_spec\.rb|.*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)"
 )
 DOCS_EXTENSIONS = (".md", ".mdx", ".rst", ".adoc")
 DOCS_PREFIXES = ("README", "CHANGELOG", "LICENSE")
@@ -114,19 +118,44 @@ COMPONENT_CONTAINERS = {
     "plugins",
 }
 SNAPSHOT_EXTENSIONS = (".ambr", ".snap")
+REVIEW_DEPTH_LINE = re.compile(
+    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?\*\*Review depth:?\*\*[ \t:*`|]*([^\s`*|,]*)",
+    re.IGNORECASE | re.MULTILINE,
+)
+PATHSPEC_BATCH_BYTES = 64_000
 SUBMODULE_MODE = "160000"
 SYMLINK_MODE = "120000"
 
 
 def git(*args):
+    # surrogateescape lets a path that is not valid UTF-8 go back to git as the same bytes.
     return subprocess.run(
         ["git", *args], check=True, capture_output=True
-    ).stdout.decode(errors="replace")
+    ).stdout.decode(errors="surrogateescape")
 
 
-def git_diff(*args):
+def git_diff(*args, top=None):
     # A user's external diff driver or textconv filter would change the output this script parses.
-    return git("diff", "--no-ext-diff", "--no-textconv", *args)
+    # Literal pathspecs keep a path that holds glob characters from matching other files.
+    # Diff paths are relative to the repository root, so a diff that takes paths runs from there.
+    # --no-relative keeps diff.relative from printing paths relative to the current directory.
+    location = ["-C", top] if top else []
+    return git(
+        *location, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-relative", *args
+    )
+
+
+def path_batches(paths):
+    """Split paths into groups whose command line stays far below the system's limit."""
+    batch, size = [], 0
+    for path in paths:
+        if batch and size + len(os.fsencode(path)) > PATHSPEC_BATCH_BYTES:
+            yield batch
+            batch, size = [], 0
+        batch.append(path)
+        size += len(os.fsencode(path)) + 1
+    if batch:
+        yield batch
 
 
 def split_path(path):
@@ -222,15 +251,24 @@ def line_counts(base, head):
     return counts
 
 
-def added_lines(base, head):
-    in_hunk = False
-    for line in git_diff("--unified=0", "--no-color", base, head).splitlines():
-        if line.startswith("diff --git "):
-            in_hunk = False
-        elif line.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and line.startswith("+"):
-            yield line[1:]
+def added_lines(base, head, paths=None):
+    """Yield each added line, from every file or only from `paths`."""
+    args = ["--unified=0", "--no-color", base, head]
+    if paths is None:
+        diffs = [git_diff(*args)]
+    else:
+        top = git("rev-parse", "--show-toplevel").removesuffix("\n")
+        diffs = (git_diff(*args, "--", *batch, top=top) for batch in path_batches(paths))
+    for diff in diffs:
+        in_hunk = False
+        # str.splitlines also splits on \r, \f, and other separators inside a line, which would hide added text.
+        for line in diff.split("\n"):
+            if line.startswith("diff --git "):
+                in_hunk = False
+            elif line.startswith("@@"):
+                in_hunk = True
+            elif in_hunk and line.startswith("+"):
+                yield line[1:]
 
 
 def uncertain_reasons(entry, counts):
@@ -311,19 +349,74 @@ def test_plan_tier(entries, counts):
     return "full", file_signals + [cross]
 
 
-def decide(purpose, base, head):
+def read_utf8(path):
+    """Read a file as UTF-8 with every line ending turned into a newline.
+
+    A file that is not UTF-8 raises UnicodeDecodeError, because decoding it with replacements could hide a line the caller looks for.
+    """
+    text = path.read_bytes().decode("utf-8-sig")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def plan_reasons(plan):
+    """Return the reasons the plan's Review depth line adds to review-depth.
+
+    `plan` is go's state-file entry: a plan path, or `brief`.
+    A brief, a plan with no Review depth line, and `standard` values add nothing.
+    Any Review depth line with another value raises the depth. A plan that cannot be read also raises it.
+    Lines inside code fences count too, so an example can raise the depth but cannot hide a real line.
+    """
+    if plan is None or plan == "brief":
+        return []
+    try:
+        text = read_utf8(Path(plan).expanduser())
+    except (OSError, RuntimeError, ValueError):
+        return [f"uncertain-plan-unreadable: {plan or '(empty)'}"]
+    for match in REVIEW_DEPTH_LINE.finditer(text):
+        value = match.group(1).lower().rstrip(".;:")
+        if value != "standard":
+            return [f"plan-depth: {value or '(empty)'}"]
+    return []
+
+
+def review_depth_tier(entries, counts, deletions, plan):
+    reasons = []
+    code_lines = 0
+    for entry in entries:
+        path = entry["path"]
+        reasons += path_risks(path)
+        reasons += uncertain_reasons(entry, counts)
+        if file_class(path) == "code" and not is_snapshot(path):
+            code_lines += sum(counts.get(path) or (0, 0))
+    if deletions:
+        reasons.append("risky-data-deletion")
+    if code_lines > REVIEW_DEPTH_MAX_CODE_LINES:
+        reasons.append(
+            f"too-large: {code_lines} code lines, over {REVIEW_DEPTH_MAX_CODE_LINES}"
+        )
+    reasons += plan_reasons(plan)
+    return ("deep" if reasons else "standard"), reasons
+
+
+def decide(purpose, base, head, plan=None):
     result = {"purpose": purpose, "base": base, "head": head}
     try:
         entries = raw_entries(base, head)
         counts = line_counts(base, head)
-        deletions = purpose == "fix-review" and any(
-            DATA_DELETION.search(line) for line in added_lines(base, head)
-        )
-    except (subprocess.CalledProcessError, ValueError, IndexError) as error:
+        if purpose == "fix-review":
+            added = added_lines(base, head)
+        elif purpose == "review-depth":
+            # Only code files count, because test scripts often add `rm -rf` to clean up a temp directory.
+            code = [entry["path"] for entry in entries if file_class(entry["path"]) == "code"]
+            added = added_lines(base, head, code)
+        else:
+            added = ()
+        deletions = any(DATA_DELETION.search(line) for line in added)
+    except (subprocess.CalledProcessError, ValueError, IndexError, OSError) as error:
         message = getattr(error, "stderr", None) or str(error).encode()
         first_line = message.decode(errors="replace").strip().partition("\n")[0]
         return result | {
-            "tier": "full",
+            "tier": "deep" if purpose == "review-depth" else "full",
             "reasons": [f"uncertain-diff-failed: {first_line}"],
             "stats": {"lines": 0, "files": 0},
         }
@@ -331,6 +424,9 @@ def decide(purpose, base, head):
     result["stats"] = {"lines": lines, "files": len(entries)}
     if purpose == "test-plan":
         tier, reasons = test_plan_tier(entries, counts)
+        return result | {"tier": tier, "reasons": reasons}
+    if purpose == "review-depth":
+        tier, reasons = review_depth_tier(entries, counts, deletions, plan)
         return result | {"tier": tier, "reasons": reasons}
 
     uncertain = []
@@ -364,17 +460,42 @@ def decide(purpose, base, head):
     return result | {"tier": "full" if reasons else "skip", "reasons": reasons}
 
 
+def plan_entry(state):
+    """Return the `plan:` value of go's state file, or None when the file has no `plan:` line.
+
+    A state file that cannot be read returns an empty value, which plan_reasons treats as an unreadable plan.
+    """
+    try:
+        text = read_utf8(Path(state))
+    except (OSError, ValueError):
+        return ""
+    match = re.search(r"^plan:[ \t]*(.*)$", text, re.MULTILINE)
+    return match.group(1).strip() if match else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--purpose",
-        choices=["fix-review", "final-simplify", "test-plan"],
+        choices=["fix-review", "final-simplify", "test-plan", "review-depth"],
         required=True,
     )
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", default="HEAD")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--plan",
+        help="review-depth only: go's state-file plan entry, a plan path or `brief`",
+    )
+    source.add_argument(
+        "--state",
+        help="review-depth only: go's state file, whose `plan:` line names the plan",
+    )
     args = parser.parse_args()
-    print(json.dumps(decide(args.purpose, args.base, args.head)))
+    if (args.plan is not None or args.state is not None) and args.purpose != "review-depth":
+        parser.error("--plan and --state apply only to --purpose review-depth")
+    plan = plan_entry(args.state) if args.state is not None else args.plan
+    print(json.dumps(decide(args.purpose, args.base, args.head, plan)))
     return 0
 
 
