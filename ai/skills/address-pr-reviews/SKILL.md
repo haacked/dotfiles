@@ -248,7 +248,7 @@ A second model reviews the commits this run made, `$START_SHA..HEAD`, for correc
 - The invoker passed `--no-correctness-review`. The reason is `the invoker reviews these commits`.
 - The checkout carries changes this run did not make. Substep 1 finds them.
 - The runner's `error` says that both CLIs are missing or signed out. Never review with a subagent or in this session instead.
-- The runner failed twice. The reason is the second `error`.
+- The runner failed twice on `REVIEWER`, and then once on `HARNESS`'s own CLI as substep 2 describes, or it failed twice on that CLI when it was already the one reviewing. The reason is the last `error`.
 
 1. **Commit what the reviewer reads.** The runner reviews commits, and it refuses a checkout with uncommitted changes outside `.notes/`, because the reviewer reads files from disk. Run `git status --porcelain --untracked-files=all -- . ':(exclude).notes'` every round. When it lists a file that is not one of this round's staged fixes, or a fixed file with unstaged changes (a second status column other than a space), skip the review and name that file in the reason. Otherwise, under `--no-commit` only, skip the review when `git rev-parse HEAD` differs from `START_SHA`, because someone else committed during the run. Then commit the staged fixes with `git -c commit.gpgSign=false commit --no-verify -m 'Fixes under review' -- <each fixed file>`, and save `REVIEW_SHA=$(git rev-parse HEAD)`. That commit exists only for the review, and substep 3 removes it.
 
@@ -264,7 +264,7 @@ A second model reviews the commits this run made, `$START_SHA..HEAD`, for correc
 
    Start the command with the harness's background or yielding execution support and poll it. A review can take 10 minutes or more, and the runner's default timeout is 90 minutes. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, base, and `--fixes-run` and a clean checkout reuses a finished review.
 
-   Go on only when the runner prints `phase: reviewed` without `stale: true`. For a failure that **Skipping** does not list, read `error` and `error_log`, then retry once.
+   Go on only when the runner prints `phase: reviewed` without `stale: true`. For a failure that **Skipping** does not list, read `error` and `error_log`, then retry once. When the retry fails too and the runner's `reviewer` is not `HARNESS`, the reviewer may be over its usage limit. Run the command once more with `--reviewer "$HARNESS"` and without `--fallback-reviewer`, keeping every other argument, so the round still gets a review. The runner picks that CLI's strongest model other than `--session-model`: Fable when Claude runs this skill and Fable did not write the round's fixes, and Opus when it did. When that review finishes, set `REVIEWER` to `HARNESS` for the later rounds, and open the summary with the line `WARNING: <REVIEWER> could not review (<error>). <HARNESS> reviewed instead.`, where `<REVIEWER>` is the reviewer that failed.
 
 3. **Remove the review commit.** Under `--no-commit`, once the last runner attempt exits, whatever its outcome, run `git reset --soft "$START_SHA"` when `git rev-parse HEAD` still equals `REVIEW_SHA` and `git rev-parse "$REVIEW_SHA^"` equals `START_SHA`. HEAD is then where this run started, and the fixes stay staged for the invoker. Otherwise someone else committed around the review commit: leave HEAD alone, and say in the summary that `REVIEW_SHA` is still on the branch.
 
