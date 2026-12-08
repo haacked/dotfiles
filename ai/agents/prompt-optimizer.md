@@ -68,7 +68,7 @@ Exactly how the response should be structured
 **Add examples only to pin an output shape** (see Core Principles):
 
 ```text
-These examples are illustrative. Match their format, not their wording or length:
+Match these examples' format, not their wording or length:
 
 <example>
 User: [short sample input]
