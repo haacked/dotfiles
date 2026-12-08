@@ -127,7 +127,6 @@ CORRECTNESS_COMMITS = {
     "correctness-review": "Address correctness review findings",
     "correctness-fix-review": "Address findings in correctness fixes",
 }
-# Correctness review's fix commit counts as the first fix round.
 DEFAULT_CAP = 3
 SIMPLIFY_COMMIT = "Simplify review fixes"
 REVIEW_COMMIT = "Address review findings"
@@ -425,11 +424,11 @@ class Position:
                 self.handback.append(f"correctness-fix-rounds is {rounds}, the cap of {cap} or above: when this run has a confirmed line, record each one as unresolved, fix nothing, and stop as Stop at the cap describes; otherwise continue as step 6 of Correctness fix review says")
             return self.result(heading, "verify-and-fix", "the review finished and is not stale; ## Correctness findings says which findings already have a verdict")
         if phase == "reviewed" and not self.facts["dirty"] and self.on_commit(CORRECTNESS_COMMITS[stage], review.get("input_sha")):
-            if not fix_review:
+            if not fix_review or rounds < cap:
                 self.actions.append("run ~/.dotfiles/ai/bin/log-step-done.sh correctness-review")
+            if not fix_review:
                 return self.result(heading, "bookkeeping", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the bookkeeping did not")
             if rounds < cap:
-                self.actions.append("run ~/.dotfiles/ai/bin/log-step-done.sh correctness-review")
                 self.actions.append(f"record correctness-run: {run_id} and correctness-fix-rounds: {rounds + 1} in one write")
                 return self.result(heading, "next-round", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the round was not recorded")
             # At the cap the step commits nothing, so this commit is the user's.
