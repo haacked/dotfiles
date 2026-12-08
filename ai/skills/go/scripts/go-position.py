@@ -28,12 +28,13 @@ The rules apply in this order. The first one that matches decides.
  4. active-stage is correctness-review or correctness-fix-review: a running review
     waits; in the fix review, a runner whose run_id equals correctness-run still
     reports the last finished review, so the step starts over, as it does when a
-    fresh result's fixes_run is not correctness-run; a reviewed result
+    fresh result's fixes_run is not correctness-run, unless it has none and the tree
+    is dirty; a reviewed result
     that is not stale resumes at verify and fix, and in the fix review with
     correctness-fix-rounds at the cap or above, it hands back the cap; a clean
     tree whose HEAD is the step's commit with the runner's input_sha as its parent
     resumes at the bookkeeping in Correctness review, at the next round in the fix
-    review below the cap, and starts the fix review over at the cap, because go
+    review below the cap when the result's fixes_run is correctness-run, and starts the fix review over at the cap, because go
     commits no fix there; a failed or interrupted run needs inspection; anything else
     starts the step over. A missing correctness-fix-rounds counts as 1, and a value
     that is not a count counts as the cap, so an unreadable count never allows a fix.
@@ -418,7 +419,10 @@ class Position:
             return self.result(heading, None, "the runner still holds the last finished review, so this round's review never launched")
         cap = self.fix_cap()
         rounds = self.fix_rounds(cap)
-        if fix_review and fresh(review) and review.get("fixes_run") != self.header.get("correctness-run"):
+        answers = review.get("fixes_run") == self.header.get("correctness-run")
+        # The runner on main saved no fixes_run. Its fix review resumes only to finish edits already in the tree.
+        older_partial = review.get("fixes_run") is None and self.facts["dirty"]
+        if fix_review and fresh(review) and not (answers or older_partial):
             return self.result(heading, None, "the runner's review does not answer the last finished review's findings, so this round's review never launched")
         if fresh(review):
             if stage == "correctness-review" and self.header.get("correctness-run") != run_id:
@@ -427,10 +431,12 @@ class Position:
                 self.handback.append(f"correctness-fix-rounds is {rounds}, the cap of {cap} or above: when this run has a confirmed line, record each one as unresolved, fix nothing, and stop as Stop at the cap describes; otherwise continue as step 6 of Correctness fix review says")
             return self.result(heading, "verify-and-fix", "the review finished and is not stale; ## Correctness findings says which findings already have a verdict")
         if phase == "reviewed" and not self.facts["dirty"] and self.on_commit(CORRECTNESS_COMMITS[stage], review.get("input_sha")):
-            if not fix_review or rounds < cap:
+            if not fix_review or (rounds < cap and answers):
                 self.actions.append("run ~/.dotfiles/ai/bin/log-step-done.sh correctness-review")
             if not fix_review:
                 return self.result(heading, "bookkeeping", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the bookkeeping did not")
+            if not answers:
+                return self.result(heading, None, "the commit landed on a review that does not answer the last finished review's findings, so the round starts over from the same base")
             if rounds < cap:
                 self.actions.append(f"record correctness-run: {run_id} and correctness-fix-rounds: {rounds + 1} in one write")
                 return self.result(heading, "next-round", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the round was not recorded")
@@ -445,7 +451,10 @@ class Position:
         value = self.header.get("max-fix-rounds")
         if value is None:
             return DEFAULT_MAX_FIX_ROUNDS
-        return int(value) if re.fullmatch(r"[1-9][0-9]{0,8}", value) else 1
+        if not re.fullmatch(r"[1-9][0-9]*", value):
+            return 1
+        # int() refuses a digit string past its conversion limit.
+        return int(value) if len(value) <= 9 else 10**9
 
     def fix_rounds(self, cap):
         """The header's correctness-fix-rounds: 1 when a state file from before the entry existed has none, and the cap when the value is not a count."""

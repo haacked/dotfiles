@@ -1001,6 +1001,21 @@ class CorrectnessReviewTests(unittest.TestCase):
             1,
         )
 
+    def test_fixes_run_matches_the_pull_request_in_any_case(self):
+        first = self.fixed_review()
+
+        self.assert_success(
+            self.invoke(
+                "run",
+                "--pr-url",
+                PR_URL.replace("org/repo", "Org/Repo"),
+                "--base",
+                first["input_sha"],
+                "--fixes-run",
+                first["run_id"],
+            )
+        )
+
     def test_fixes_run_carries_a_finding_with_a_lone_surrogate(self):
         finding = dict(FINDING, input="The byte \udcff breaks the read.")
         self.env["REVIEW_TEST_RESULT"] = json.dumps(

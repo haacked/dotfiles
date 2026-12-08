@@ -143,7 +143,7 @@ def fixed_findings(run_id, pr_url, paths, legacy):
         raise ValueError(
             f"--fixes-run {run_id} names a review whose phase is {state.get('phase')}, not reviewed"
         )
-    if state.get("pr_url") != pr_url:
+    if (state.get("pr_url") or "").lower() != pr_url.lower():
         raise ValueError(
             f"--fixes-run {run_id} names a review of another pull request"
         )
