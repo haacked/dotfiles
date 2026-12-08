@@ -47,6 +47,8 @@ alias ccm='claude-max'
 # ~/.claude-automation is signed in to the PostHog team seat. The scheduled jobs in bin/ run under it too.
 alias claude-team='CLAUDE_CONFIG_DIR="$HOME/.claude-automation" claude'
 alias cctm='claude-team'
+alias claude-work='CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude'
+alias ccw='claude-work'
 # aicommit [--push] [<message hint>] — headless /commit --force, optionally pushing after.
 aicommit() {
   local push=false
