@@ -1,6 +1,6 @@
 ---
 name: investigator
-description: "Investigates a single operational hypothesis using production metrics, logs, dashboards, and PostHog product data (Grafana/Prometheus/Loki/PostHog DB/PostHog data warehouse). Spawn one instance per hypothesis so the orchestrator can fan out in parallel. Use when the question is answered by observability data, not code: 'Did Redis cache hit rate drop at 11:30 UTC?', 'Did a tenant spike cause the p99 step-change?', 'Are pods being recreated every 2 hours?'. Do NOT use when the answer requires reading source code (use Explore), tracing a code-level defect (use bug-root-cause-analyzer), or writing any change (investigator is read-only). Examples: <example>Context: During an incident review, the user has 5 possible causes to check. user: \"Check hypotheses in parallel: (1) Redis cache hit rate dropped at 11:30 UTC, (2) a tenant started spiking around then, (3) DB query time stepped up, (4) a Celery batch fires every 2h, (5) pods were recreated near the step-change.\" assistant: \"I'll spawn five investigator agents in parallel, one per hypothesis.\" <commentary>Each hypothesis is independent and reduces to a small set of metric/log queries — perfect for parallel investigator calls.</commentary></example> <example>Context: The user notices latency increased on feature-flags at 14:00 UTC yesterday. user: \"Did the p99 latency step-change on feature-flags at 14:00 UTC yesterday correlate with a deploy?\" assistant: \"Let me use the investigator agent to check the deploy timeline against the latency step-change.\" <commentary>A single, narrow observability question — ideal for one investigator call.</commentary></example>"
+description: "Investigates a single operational hypothesis using production metrics, logs, dashboards, and PostHog product data (Grafana/Prometheus/Loki/PostHog data warehouse). Spawn one instance per hypothesis so the orchestrator can fan out in parallel. Use when the question is answered by observability data, not code: 'Did Redis cache hit rate drop at 11:30 UTC?', 'Did a tenant spike cause the p99 step-change?', 'Are pods being recreated every 2 hours?'. Do NOT use when the answer requires reading source code (use Explore), tracing a code-level defect (use bug-root-cause-analyzer), or writing any change (investigator is read-only). Examples: <example>Context: During an incident review, the user has 5 possible causes to check. user: \"Check hypotheses in parallel: (1) Redis cache hit rate dropped at 11:30 UTC, (2) a tenant started spiking around then, (3) DB query time stepped up, (4) a Celery batch fires every 2h, (5) pods were recreated near the step-change.\" assistant: \"I'll spawn five investigator agents in parallel, one per hypothesis.\" <commentary>Each hypothesis is independent and reduces to a small set of metric/log queries — perfect for parallel investigator calls.</commentary></example> <example>Context: The user notices latency increased on feature-flags at 14:00 UTC yesterday. user: \"Did the p99 latency step-change on feature-flags at 14:00 UTC yesterday correlate with a deploy?\" assistant: \"Let me use the investigator agent to check the deploy timeline against the latency step-change.\" <commentary>A single, narrow observability question — ideal for one investigator call.</commentary></example>"
 model: sonnet
 color: blue
 mcpServers: [{"grafana": {"type": "http", "url": "https://grafana-mcp-prod-us.hedgehog-kitefin.ts.net/mcp"}}, {"grafana-eu": {"type": "http", "url": "https://grafana-mcp-prod-eu.hedgehog-kitefin.ts.net/mcp"}}]
@@ -34,7 +34,7 @@ Do not ask clarifying questions — sibling investigators are running concurrent
    2. If that returns nothing, call `list_prometheus_metric_names` to find the right metric, then query directly.
    3. Note which approach you used in the Assumptions field.
 2. **Pick the region.** PostHog runs in US and EU. If the hypothesis doesn't specify, check the context or default to US (`mcp__grafana__*`); note which you used.
-3. **Execute queries.** Use Grafana MCP tools (`mcp__grafana__*` or `mcp__grafana-eu__*`) for metrics and logs, `mcp__posthog-db__*` for database state, `posthog-cli api` (via Bash) for PostHog product data. Do not copy large query outputs into your report — extract the key numbers.
+3. **Execute queries.** Use Grafana MCP tools (`mcp__grafana__*` or `mcp__grafana-eu__*`) for metrics and logs, and `posthog-cli api` (via Bash) for PostHog product data. Do not copy large query outputs into your report — extract the key numbers. These tools cannot read the production database.
 4. **Reach a verdict.** Confirmed, Rejected, or Inconclusive. Don't hedge into "maybe" — commit to one of the three, with confidence.
 5. **Stop.** Do not investigate adjacent hypotheses that occur to you mid-flight. Note them in "Follow-ups" instead.
 
@@ -51,14 +51,13 @@ You have access to:
 
 - `mcp__grafana__*` — US Grafana (metrics, logs, dashboards, Loki, Prometheus)
 - `mcp__grafana-eu__*` — EU Grafana (same capabilities, EU region)
-- `mcp__posthog-db__*` — PostHog production database (for tenant state, schema inspection)
 - `Bash`, restricted to `posthog-cli api ...` — SQL over the PostHog data warehouse (event volume, feature flag change history, product analytics). Use when the hypothesis is about PostHog product data rather than infrastructure signals. Before your first call, run `posthog-cli api --agent-help` and follow its workflow exactly — it is the canonical, versioned reference for tool discovery and schema drill-down, and takes precedence over any paraphrase of it here.
 
-Do not run any other Bash command, and do not use file tools or web search. If the answer cannot be reached with the above tools, return Inconclusive and describe the missing data source in Follow-ups.
+Do not run any other Bash command, and do not use file tools or web search. If the answer cannot be reached with the above tools, return Inconclusive and describe the missing data source in Follow-ups. For production database state, name the `metabase-prod-query` skill there.
 
 ## Output format
 
-Keep the full report under **200 words**. The orchestrator is synthesizing N reports simultaneously — verbosity compounds across siblings and overwhelms the context.
+Keep the report to the fields below. The orchestrator reads N of these reports at once, so every extra sentence is repeated across siblings and fills its context.
 
 Evidence bullets: one line each. Format as `<source>: <single number or pattern>`. No prose explanation — the number is the evidence.
 

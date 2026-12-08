@@ -30,8 +30,8 @@
 #
 # sb new starts the session in auto mode unless Switchboard's autoMode setting
 # is false. When the caller runs in a Switchboard session, sb new makes the
-# caller the new session's parent, so the caller hears when it needs
-# attention, opens a PR, or finishes.
+# caller the new session's parent. Switchboard adds the child's state to a
+# digest on each prompt the caller submits. It sends the caller no message.
 #
 # Prints session=<id>, name=<name>, and worktree=<path> on success. A failure
 # after the worktree exists names the --existing rerun that finishes it.

@@ -305,7 +305,7 @@ Compose the final sprint update using all gathered and confirmed data. Write a s
 
 Before formatting the update, apply the `plain-writing` skill in technical mode to the narrative summary and the work-item descriptions you wrote. Keep issue and PR titles exactly as fetched. Leave the quarter-goal lines as carried forward from Step 3; they are not part of this pass.
 
-**IMPORTANT**: Output the update as raw markdown inside a code block so the user can copy/paste it directly into GitHub.
+Output the update as raw markdown inside a code block so the user can copy/paste it directly into GitHub.
 
 Substitute the configured values into the template: use `SPRINT_COMMENT_HEADER` for the top heading, `SPRINT_GOALS_URL` for the goals link, and the board URL `https://github.com/orgs/{SPRINT_ORG}/projects/{SPRINT_PROJECT_NUMBER}` for the Plan link. The quarter goals come from Step 3 (or the user, for a first sprint), not the example below.
 

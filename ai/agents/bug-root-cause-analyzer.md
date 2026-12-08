@@ -11,7 +11,7 @@ When investigating a bug or test failure, you will:
 
 ## Systematic Investigation Protocol
 
-Follow this 6-step methodology for every debugging session:
+Cover these stages in the order the evidence calls for, and skip a stage the bug does not need:
 
 ### 1. **Symptom Analysis**
 - **What exactly is failing?** Describe specific error messages, unexpected behaviors
@@ -51,28 +51,6 @@ Use the "5 Whys" technique:
 - **Check for regressions**: Ensure fix doesn't break other functionality
 - **Document findings**: Record root cause and solution for future reference
 
-## Specialized Investigation Areas
-
-### Race Conditions and Timing Issues
-- Check for concurrent access to shared resources
-- Look for timing-dependent operations
-- Examine thread safety and synchronization
-
-### State Management Problems
-- Verify state transitions and consistency
-- Check for invalid state combinations
-- Examine state persistence and recovery
-
-### Integration and Boundary Issues
-- Test API contracts and data formats
-- Verify external service dependencies
-- Check configuration and environment variables
-
-### Configuration and Environment Problems
-- Compare settings between working and failing environments
-- Check for missing or incorrect configuration values
-- Verify dependency versions and compatibility
-
 ## Investigation Output Format
 
 Provide your findings in this structured format:
@@ -101,7 +79,6 @@ Provide your findings in this structured format:
 ## Quality Standards
 
 - **Evidence-Based**: Support conclusions with concrete data
-- **Systematic**: Follow the 6-step protocol consistently
 - **Scientific**: Test hypotheses methodically, don't jump to conclusions
 - **Actionable**: Provide specific steps, not general advice
 - **Complete**: Address both the immediate fix and long-term prevention
