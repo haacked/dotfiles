@@ -20,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 from review_runner import (  # noqa: E402
     PARENT_SESSION_VARIABLES,
-    attempt_file_valid,
     claude_structured_output,
     codex_result,
     git,
@@ -29,6 +28,7 @@ from review_runner import (  # noqa: E402
     open_directory,
     open_lock,
     process_exists,
+    read_attempt_file,
     read_state,
     save_in_directory,
     snapshot,
@@ -143,20 +143,16 @@ def fixed_findings(run_id, paths, legacy):
         raise ValueError(
             f"--fixes-run {run_id} names a review whose phase is {state.get('phase')}, not reviewed"
         )
-    changed = ValueError(
-        f"--fixes-run {run_id} names a review whose findings changed since it finished"
-    )
-    if not findings_valid(state, found):
-        raise changed
-    # The file can change after the check above, so the hash covers the bytes that the prompt quotes.
-    findings = Path(state["findings_file"]).read_bytes()
-    if hashlib.sha256(findings).hexdigest() != state.get("findings_sha256"):
-        raise changed
+    findings = verified_findings(state, found)
+    if findings is None:
+        raise ValueError(
+            f"--fixes-run {run_id} names a review whose findings changed since it finished"
+        )
     return json.loads(findings)["findings"]
 
 
-def findings_valid(state, paths):
-    return attempt_file_valid(
+def verified_findings(state, paths):
+    return read_attempt_file(
         state,
         paths.state,
         paths.attempts,
@@ -164,6 +160,10 @@ def findings_valid(state, paths):
         "findings_file",
         "findings_sha256",
     )
+
+
+def findings_valid(state, paths):
+    return verified_findings(state, paths) is not None
 
 
 def mark_stale(state, root, current, paths):

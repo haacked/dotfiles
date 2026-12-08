@@ -127,7 +127,7 @@ CORRECTNESS_COMMITS = {
     "correctness-review": "Address correctness review findings",
     "correctness-fix-review": "Address findings in correctness fixes",
 }
-DEFAULT_CAP = 3
+DEFAULT_MAX_FIX_ROUNDS = 3
 SIMPLIFY_COMMIT = "Simplify review fixes"
 REVIEW_COMMIT = "Address review findings"
 QUEUED_STATES = {"landed", "testing"}
@@ -441,7 +441,7 @@ class Position:
         """The header's max-fix-rounds: the default when the header has none, and 1 when the value is not a whole number of 1 or more."""
         value = self.header.get("max-fix-rounds")
         if value is None:
-            return DEFAULT_CAP
+            return DEFAULT_MAX_FIX_ROUNDS
         return int(value) if re.fullmatch(r"[1-9][0-9]*", value) else 1
 
     def fix_rounds(self, cap):
