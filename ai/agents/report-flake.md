@@ -84,7 +84,7 @@ In `post` mode, send via `slack_send_message` to channel `C09ADEV3AJD`. Capture 
 
 ## Output contract
 
-Return this compact block (under ~120 words) so the caller can log it and move on:
+Return this block, one line per field, so the caller can log it and move on:
 
 ```text
 **Flake:** <test or failed step + one-line signature>

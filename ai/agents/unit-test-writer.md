@@ -169,7 +169,7 @@ def test_get_active_users_excludes_inactive():
     assert all(u.active for u in service.get_active_users())
 ```
 
-**Not isolating the unit under test** — mock external dependencies:
+**Not isolating the unit under test** — mock external dependencies. The exception is a parity test, which runs both of the paths it compares for real:
 
 ```python
 # ❌ Bad

@@ -70,7 +70,7 @@ Work cheapest-first. `gh` and `Bash` are always available.
 
 ## Output contract
 
-Return this compact block (under ~150 words) and nothing else before or after it:
+Return this block and nothing else before or after it:
 
 ```text
 **Fork PR:** <repo>#<pr> by <author> (<author_association>)

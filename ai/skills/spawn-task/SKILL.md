@@ -8,7 +8,7 @@ argument-hint: "[<task>] [--stack] [--existing <branch|PR>] [--account <dir>] [-
 
 Starts a separate Claude session on a task. The session runs in its own worktree as a Switchboard session, which appears in `sb ls` and the Switchboard app. This session stays where it is: do not enter the new worktree, and do not do the task here.
 
-When this session runs under Switchboard (`SB_SESSION_ID` is set), the new session is its child: Switchboard tells this session when the child needs attention, opens a PR, or finishes. From a plain terminal, the new session has no parent.
+When this session runs under Switchboard (`SB_SESSION_ID` is set), the new session is its child. Switchboard sends this session no message when the child changes state. When the child opens a PR, needs the user, becomes ready to merge, or finishes, the next prompt this session submits carries a digest line about it. The Operator and the Operator chat get no digest. `sb wait $SB_SESSION_ID --here --kind session --target <child> --state done` resumes this session when the child finishes. Without `--here`, a wait set in a Manager conversation goes to the Operator, and the Operator gets the message instead of this session. The Operator chat cannot hold a wait, so drop `--here` there. From a plain terminal, the new session has no parent.
 
 `scripts/spawn-task.sh` does the mechanical steps. This skill decides what goes into them: which repo, which branch and base, and what the brief says.
 
@@ -76,4 +76,4 @@ On success the script prints `session=`, `name=`, and `worktree=` lines. On fail
 
 ## Step 4: Report
 
-Tell the user, in two or three lines: the session's name (`sb get <session id>` shows it, using the printed `session=` id, because names can repeat), the worktree path, and the branch with its base. Under Switchboard, add that the session is this one's child, so its progress is reported here. Do not repeat the brief. Say where it is: the session's first prompt, or `.notes/brief.md` for `--existing`. Mention that `--plan` was only requested in the prompt when it was used.
+Tell the user, in two or three lines: the session's name (`sb get <session id>` shows it, using the printed `session=` id, because names can repeat), the worktree path, and the branch with its base. Under Switchboard, add that the session is this one's child. Do not repeat the brief. Say where it is: the session's first prompt, or `.notes/brief.md` for `--existing`. Mention that `--plan` was only requested in the prompt when it was used.
