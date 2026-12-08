@@ -1,7 +1,7 @@
 ---
 name: address-pr-reviews
 description: Evaluate a PR's unresolved inline review comments from bots and humans, plus the asks in review bodies and conversation comments from people other than the author; fix legitimate issues, reply to and resolve bot threads, and draft replies to human reviewers for the user to post.
-argument-hint: "[<pr-url>|<pr-number>] [--no-commit] [--no-push] [--no-correctness-review] [--unattended]"
+argument-hint: "[<pr-url>|<pr-number>] [--no-commit] [--no-push] [--no-correctness-review] [--max-fix-rounds <n>] [--unattended]"
 model: sonnet
 metadata:
   execution-tier: balanced
@@ -26,6 +26,7 @@ Requires Bash 4+, Git, jq, authenticated `gh` 2.53+, and Python 3.10 or later. T
 - `--no-push`: commit fixes as usual but never push — the invoker owns the push (`wait-for-pr-reviews` passes this while reviews are in flight)
 - `--fixed-file <path>`: under `--no-push`, append each fixed bot comment to this file, so the invoker can reply after its push (`wait-for-pr-reviews` passes this)
 - `--no-correctness-review`: skip the correctness review in Step 5, because the invoker reviews these commits itself later. `go` passes it.
+- `--max-fix-rounds <n>`: the most commits of correctness fixes the review in Step 5 makes, a whole number of 1 or more. The default is 3. Every such commit is reviewed, so the review runs at most `n` + 1 times.
 - `--unattended`: nobody is watching this run, so treat this skill's approval gates as approved and never ask. `babysit-prs` passes it on every dispatch. Each gate below states the default it takes.
 
 Example invocations:
@@ -45,7 +46,7 @@ Under `--unattended`, do not ask at all. Take the default each gate names.
 
 ### Step 1: Detect PR
 
-Remember and strip `--no-commit`, `--no-push`, `--fixed-file <path>`, `--no-correctness-review`, and `--unattended` — the detection script treats any non-flag token as the PR argument. Then run it with what remains, or with no argument at all when nothing remains:
+Remember and strip `--no-commit`, `--no-push`, `--fixed-file <path>`, `--no-correctness-review`, `--max-fix-rounds <n>`, and `--unattended` — the detection script treats any non-flag token as the PR argument. Then run it with what remains, or with no argument at all when nothing remains:
 
 ```bash
 scripts/detect-pr.sh --json "<remaining args>"
@@ -199,7 +200,7 @@ Make every reply file with `mktemp`, outside the checkout. A new file in the che
    ```
 
    Write it after the commit, or after staging under `--no-commit`, so the log never joins the staged fixes. An unattended `babysit-prs` sweep has no one watching the summary, and `explain-open` reads that file.
-7. If this run made a commit, ask whether to push it, as **Asking the user** describes. Unattended default: push.
+7. If this run made a commit, ask whether to push it, as **Asking the user** describes. Unattended default: push. When `.notes/correctness-unresolved.md` is non-empty, follow the push rule in **Correctness review** instead: the question quotes the file, and the unattended default is not to push.
    - Push with `git push <remote> HEAD:refs/heads/$HEAD_BRANCH`, naming the ref. A worktree checked out at the PR head has no current branch, and a bare `git push` there fails with no upstream.
    - Push only when the PR's head repo is `$REPO`. A fork PR's head repo has no local remote, so report that and leave the commit unpushed.
    - Under `--no-push`, don't ask and don't push. Tell the user the invoker owns the push.
@@ -236,46 +237,58 @@ Skip it only if you stopped early without working the comments, which is exactly
 
 ### Correctness review
 
-A second model reviews the commits this run made, `$START_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer is the model that is not running this skill: set `HARNESS` to `codex` when Codex runs this skill and to `claude` in every other harness, and set `REVIEWER` to the other one. When the reviewer's CLI is missing or signed out, the runner reviews on `HARNESS`'s own CLI instead and returns a `warning`. `SESSION_MODEL` is the model this session runs on, such as `claude-sonnet-5-5`, and the runner picks a different model from it. [scripts/correctness-review-prompt.md](scripts/correctness-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
+A second model reviews the commits this run made, `$START_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer then reviews each commit of those fixes, until a review confirms nothing or `MAX_FIX_ROUNDS` commits of fixes exist. The reviewer is the model that is not running this skill: set `HARNESS` to `codex` when Codex runs this skill and to `claude` in every other harness, and set `REVIEWER` to the other one. When the reviewer's CLI is missing or signed out, the runner reviews on `HARNESS`'s own CLI instead and returns a `warning`. `SESSION_MODEL` is the model this session runs on, such as `claude-sonnet-5-5`, and the runner picks a different model from it. [scripts/correctness-review-prompt.md](scripts/correctness-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
 
 `scripts/correctness-review.py` is a copy of the `go` skill's correctness review runner. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. A Claude reviewer cannot run commands or tests, so substep 4 below runs a finding's breaking input before trusting it.
 
-**Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. Under `--no-commit`, run substep 3 below first when substep 1 made the review commit. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Under `--no-commit`, add that the command reviews the fixes only once they are committed. Skip the review in exactly these cases:
+**Rounds.** The review runs in rounds of substeps 1 through 5. Before the first round, set `REVIEW_BASE` to `START_SHA`, `FIX_ROUNDS` to 0, `PREVIOUS_RUN` to empty, `FIXED_BY` to `SESSION_MODEL`, and `MAX_FIX_ROUNDS` to the `--max-fix-rounds` value, or to 3 without the flag. When the value is not a whole number of 1 or more, use 3 and say so in the summary. Under `--no-commit`, the section runs one round, with its one review commit that substep 3 removes, and the summary names that round's fixes as fixes no reviewer read. More rounds there would need a chain of temporary commits, and an interruption would leave them on the branch with no record of where the run started.
+
+**Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. A skip in a later round ends the rounds and keeps the commits made so far, and the summary names the files of the last round's fixes as fixes no reviewer read. Under `--no-commit`, run substep 3 below first when substep 1 made the review commit. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Under `--no-commit`, add that the command reviews the fixes only once they are committed. Skip the review in exactly these cases:
 
 - The invoker passed `--no-correctness-review`. The reason is `the invoker reviews these commits`.
 - The checkout carries changes this run did not make. Substep 1 finds them.
 - The runner's `error` says that both CLIs are missing or signed out. Never review with a subagent or in this session instead.
-- The runner failed twice. The reason is the second `error`.
+- The runner failed twice on `REVIEWER`, and then once on `HARNESS`'s own CLI as substep 2 describes, or it failed twice on that CLI when it was already the one reviewing. The reason is the last `error`.
 
-1. **Commit what the reviewer reads.** The runner reviews commits, and it refuses a checkout with uncommitted changes outside `.notes/`, because the reviewer reads files from disk. Run `git status --porcelain --untracked-files=all -- . ':(exclude).notes'`. When it lists a file that is not one of this run's staged fixes, or a fixed file with unstaged changes (a second status column other than a space), skip the review and name that file in the reason. Otherwise, under `--no-commit` only, skip the review when `git rev-parse HEAD` differs from `START_SHA`, because someone else committed during the run. Then commit the staged fixes with `git -c commit.gpgSign=false commit --no-verify -m 'Fixes under review' -- <each fixed file>`, and save `REVIEW_SHA=$(git rev-parse HEAD)`. That commit exists only for the review, and substep 3 removes it.
+1. **Commit what the reviewer reads.** The runner reviews commits, and it refuses a checkout with uncommitted changes outside `.notes/`, because the reviewer reads files from disk. Run `git status --porcelain --untracked-files=all -- . ':(exclude).notes'` every round. When it lists a file that is not one of this round's staged fixes, or a fixed file with unstaged changes (a second status column other than a space), skip the review and name that file in the reason. Otherwise, under `--no-commit` only, skip the review when `git rev-parse HEAD` differs from `START_SHA`, because someone else committed during the run. Then commit the staged fixes with `git -c commit.gpgSign=false commit --no-verify -m 'Fixes under review' -- <each fixed file>`, and save `REVIEW_SHA=$(git rev-parse HEAD)`. That commit exists only for the review, and substep 3 removes it.
 
 2. **Run the review.** From the checkout, resolving the script against this skill's directory:
 
    ```bash
    python3 scripts/correctness-review.py run --reviewer "$REVIEWER" --fallback-reviewer "$HARNESS" \
-     --session-model "$SESSION_MODEL" --effort high --namespace address-pr-reviews --allow-detached \
-     --pr-url "https://github.com/$REPO/pull/$PR_NUMBER" --base "$START_SHA"
+     --session-model "$FIXED_BY" --effort high --namespace address-pr-reviews --allow-detached \
+     --pr-url "https://github.com/$REPO/pull/$PR_NUMBER" --base "$REVIEW_BASE"
    ```
 
-   Start the command with the harness's background or yielding execution support and poll it. A review can take 10 minutes or more, and the runner's default timeout is 90 minutes. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, and base and a clean checkout reuses a finished review.
+   From the second round on, add `--fixes-run "$PREVIOUS_RUN"` to the command. It puts the previous round's findings in the reviewer's prompt, so the reviewer checks each fix against the finding it answers and checks that a test covers it.
 
-   Go on only when the runner prints `phase: reviewed` without `stale: true`. For a failure that **Skipping** does not list, read `error` and `error_log`, then retry once.
+   Start the command with the harness's background or yielding execution support and poll it. A review can take 10 minutes or more, and the runner's default timeout is 90 minutes. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, base, and `--fixes-run` and a clean checkout reuses a finished review.
+
+   Go on only when the runner prints `phase: reviewed` without `stale: true`. For a failure that **Skipping** does not list, read `error` and `error_log`, then retry once. When the retry fails too and the runner's `reviewer` is not `HARNESS`, the reviewer may be over its usage limit. Run the command once more with `--reviewer "$HARNESS"` and without `--fallback-reviewer`, keeping every other argument, so the round still gets a review. The runner picks that CLI's strongest model other than `--session-model`: Fable when Claude runs this skill and Fable did not write the round's fixes, and Opus when it did. When that review finishes, set `REVIEWER` to `HARNESS` for the later rounds, and open the summary with the line `WARNING: <REVIEWER> could not review (<error>). <HARNESS> reviewed instead.`, where `<REVIEWER>` is the reviewer that failed.
 
 3. **Remove the review commit.** Under `--no-commit`, once the last runner attempt exits, whatever its outcome, run `git reset --soft "$START_SHA"` when `git rev-parse HEAD` still equals `REVIEW_SHA` and `git rev-parse "$REVIEW_SHA^"` equals `START_SHA`. HEAD is then where this run started, and the fixes stay staged for the invoker. Otherwise someone else committed around the review commit: leave HEAD alone, and say in the summary that `REVIEW_SHA` is still on the branch.
 
-4. **Verify and fix.** The parent, not the reviewer, applies the fixes. Read the runner's `findings_file`. For each finding, read the cited code and enough of its callers to confirm the breaking input, and run that input when it is cheap. Sort it as one of:
+4. **Verify and fix.** The reviewer never applies the fixes. Read the runner's `findings_file`. For each finding, read the cited code and enough of its callers to confirm the breaking input, and run that input when it is cheap. Sort it as one of:
 
    - `confirmed`: the input breaks the code as the finding says.
    - `dismissed`: the input does not break it. Give the reason, such as the guard that catches it or the caller that never passes it.
    - `deferred`: the problem is real, but this run's fixes neither introduced nor exposed it. Give the reason.
 
-   Fix every confirmed finding without asking, the way Step 4 fixes a legit comment: a failing test first when the code can exercise the bug, then the fix, then `git add` for each changed file. A finding that shows one breaking input stands for every input that reaches the same code, so fix and test them together.
+   When the review confirms no finding, the rounds end. When `FIX_ROUNDS` equals `MAX_FIX_ROUNDS`, each confirmed finding is unresolved: fix nothing, end the rounds, and report them as **Unresolved findings** below describes.
 
-5. **Commit the fixes.** When the fixes changed files, apply the `comment-cleanup` rules over them as Step 5 substep 3 does, `git add` each one again, and run the tests that cover them. Fix failures the fixes introduced. Then commit them by Step 5 substep 4's rules, which set the message and name each file, or leave them staged under `--no-commit`. The reviewer does not review these fixes again.
+   Otherwise fix every confirmed finding without asking, the way Step 4 fixes a legit comment: a failing test first when the code can exercise the bug, then the fix, then `git add` for each changed file. A finding that shows one breaking input stands for every input that reaches the same code, so fix and test them together. Note each fix's test, or the reason it has none, such as a fix to prose, a skill file, or a script with no test harness.
+
+   When `HARNESS` is `claude` and `SESSION_MODEL` does not name Fable, a fresh agent with model `fable` verifies and fixes the round's findings instead of the parent. Dispatch one agent for all of them, because their fixes can touch the same code. Its brief holds the runner's `findings_file` path, Step 4's fix rules, the verdicts above, the failing-test-first rule, and the fact that the tree may already hold part of an earlier attempt's fixes. The agent edits files and commits nothing. It returns each finding's verdict, its reason, and its test or the reason it has none. When `FIX_ROUNDS` equals `MAX_FIX_ROUNDS`, the brief says to verify only and edit nothing. Set `FIXED_BY` to `fable` when the agent wrote the fixes, and to `SESSION_MODEL` when the parent wrote them. When `HARNESS` is `codex`, the reviewer runs on Fable, so the parent fixes, because a fix by the reviewer's model would repeat that model's blind spots. When the review itself ran on Fable, as the fallback in substep 2 can, the parent fixes for the same reason. When the harness has no agent tool or refuses the model, the parent fixes and the summary says so.
+
+5. **Commit the fixes.** When the fixes changed files, apply the `comment-cleanup` rules over them as Step 5 substep 3 does, `git add` each one again, and run the tests that cover them. Fix failures the fixes introduced. Then commit them by Step 5 substep 4's rules, which set the message and name each file. Add 1 to `FIX_ROUNDS`, set `PREVIOUS_RUN` to this round's `run_id` and `REVIEW_BASE` to the runner's `input_sha`, and start the next round at substep 1. Under `--no-commit`, leave the fixes staged instead, and the rounds end, so the reviewer does not review these fixes.
+
+**Unresolved findings.** When the rounds end at the cap, open the summary with the line `Unresolved correctness findings:`, after the runner's `warning` line when there is one, and one line per finding with its file:line, title, and breaking input. Append each finding to `.notes/correctness-unresolved.md` as one block that holds the PR URL, the reviewed head sha, the file:line, the title, and the breaking input. That file is the only record that outlives the run, and a later run starts at the new HEAD and never reviews these commits again. This skill never clears the file. The summary says that the user deletes it after fixing or accepting each finding.
+
+**Push rule.** A non-empty `.notes/correctness-unresolved.md` governs every push from this checkout, whichever run wrote it. In an attended run, the push question in Step 5 substep 7 quotes the file. Under `--unattended`, do not push, and say so in the summary. The consequences of an unpushed commit then apply: fixed bot comments get no reply, and items with a fixed ask stay unrecorded. A run that starts while the file is non-empty opens its summary with that fact. `wait-for-pr-reviews` and `babysit-prs` follow the same rule before they push.
 
 When the runner's output has a `warning`, the requested reviewer could not run. Open the summary with that `warning` line, word for word and on a line of its own, ahead of the fixed and dismissed counts, so the user installs or signs in to the missing CLI.
 
-Add the review to the summary: which reviewer and model ran, the count of findings for each verdict, what each fix changed, the reason for each dismissed or deferred finding, and the files whose fixes no reviewer read.
+Add the review to the summary: which reviewer and model ran, how many reviews and fix rounds ran, the count of findings for each verdict, what each fix changed, each fix that has no test that failed before it with the reason, the reason for each dismissed or deferred finding, and the files whose fixes no reviewer read.
 
 ## Security Note
 

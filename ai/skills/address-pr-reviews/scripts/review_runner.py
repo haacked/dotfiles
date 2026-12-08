@@ -232,16 +232,16 @@ def valid_run_id(run_id):
         return False
 
 
-def attempt_file_valid(state, state_path, attempts, name, path_key, sha_key):
-    """Checks that state names its own attempt's file and that the file still has the recorded hash.
+def read_attempt_file(state, state_path, attempts, name, path_key, sha_key):
+    """The bytes of state's own attempt file, or None when state names another path or the bytes lack the recorded hash.
 
-    The path walk follows no symlink, so a swapped directory or file fails the check.
+    The path walk follows no symlink, so a swapped directory or file returns None.
     """
     run_id = state.get("run_id")
     if not valid_run_id(run_id):
-        return False
+        return None
     if state.get(path_key) != str(state_path.parent / attempts / run_id / name):
-        return False
+        return None
     try:
         with ExitStack() as resources:
             directory = open_directory(state_path.parent)
@@ -256,10 +256,13 @@ def attempt_file_valid(state, state_path, attempts, name, path_key, sha_key):
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
             artifact = resources.enter_context(os.fdopen(descriptor, "rb"))
             if not stat.S_ISREG(os.fstat(artifact.fileno()).st_mode):
-                return False
-            digest = hashlib.sha256()
-            for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
-                digest.update(chunk)
-            return digest.hexdigest() == state.get(sha_key)
+                return None
+            data = artifact.read()
+            return data if hashlib.sha256(data).hexdigest() == state.get(sha_key) else None
     except OSError:
-        return False
+        return None
+
+
+def attempt_file_valid(state, state_path, attempts, name, path_key, sha_key):
+    """Checks that state names its own attempt's file and that the file still has the recorded hash."""
+    return read_attempt_file(state, state_path, attempts, name, path_key, sha_key) is not None

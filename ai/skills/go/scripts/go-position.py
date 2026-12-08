@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compute where a /go run resumes, from .notes/go-state.md, git, both review runners, and GitHub.
 
-The script is read-only. It reads the header's merge-pr, skip-ci, and
-skip-reviewhog fields, which Determine position writes before it runs. It prints one JSON object and exits 0 when it computed a
+The script is read-only. It reads the header's merge-pr, skip-ci,
+skip-reviewhog, and max-fix-rounds fields, which Determine position writes before it runs. It prints one JSON object and exits 0 when it computed a
 position, 1 when an input could not be read, and 2 on a usage error:
 
   next      the heading of the step to resume at, "Final status", "stop" when the
@@ -27,10 +27,19 @@ The rules apply in this order. The first one that matches decides.
     reviews-addressed at the start.
  4. active-stage is correctness-review or correctness-fix-review: a running review
     waits; in the fix review, a runner whose run_id equals correctness-run still
-    reports Correctness review's run, so the step starts over; a reviewed result
-    that is not stale resumes at verify and fix; a clean tree whose HEAD is the step's commit with the runner's input_sha
-    as its parent resumes at the bookkeeping; a failed or interrupted run needs
-    inspection; anything else starts the step over.
+    reports the last finished review, so the step starts over, as it does when a
+    fresh result's fixes_run is not correctness-run, unless it has none and the tree
+    is dirty; a reviewed result
+    that is not stale resumes at verify and fix, and in the fix review with
+    correctness-fix-rounds at the cap or above, it hands back the cap; a clean
+    tree whose HEAD is the step's commit with the runner's input_sha as its parent
+    resumes at the bookkeeping in Correctness review, at the next round in the fix
+    review below the cap when the result's fixes_run is correctness-run, and starts the fix review over at the cap, because go
+    commits no fix there; a failed or interrupted run needs inspection; anything else
+    starts the step over. A missing correctness-fix-rounds counts as 1, and a value
+    that is not a count counts as the cap, so an unreadable count never allows a fix.
+    The cap is the header's max-fix-rounds: 3 when it is missing, and 1 when it is not
+    a whole number of 1 or more.
  5. active-stage is wait-for-ci, next-action is watch-ci, the tree is clean, and
     ci-started is a strict ancestor of HEAD: run Wait for CI's Repairs move HEAD
     bookkeeping, then this script again.
@@ -120,6 +129,7 @@ CORRECTNESS_COMMITS = {
     "correctness-review": "Address correctness review findings",
     "correctness-fix-review": "Address findings in correctness fixes",
 }
+DEFAULT_MAX_FIX_ROUNDS = 3
 SIMPLIFY_COMMIT = "Simplify review fixes"
 REVIEW_COMMIT = "Address review findings"
 QUEUED_STATES = {"landed", "testing"}
@@ -404,18 +414,54 @@ class Position:
         if phase == "running":
             return self.result(heading, "wait", "correctness-review.py reports a running review; wait for it")
         run_id = review.get("run_id")
-        if stage == "correctness-fix-review" and run_id and run_id == self.header.get("correctness-run"):
-            return self.result(heading, None, "the runner still holds Correctness review's run, so the fix review never launched")
+        fix_review = stage == "correctness-fix-review"
+        if fix_review and run_id and run_id == self.header.get("correctness-run"):
+            return self.result(heading, None, "the runner still holds the last finished review, so this round's review never launched")
+        cap = self.fix_cap()
+        rounds = self.fix_rounds(cap)
+        answers = review.get("fixes_run") == self.header.get("correctness-run")
+        # The runner on main saved no fixes_run. Its fix review resumes only to finish edits already in the tree.
+        older_partial = review.get("fixes_run") is None and self.facts["dirty"]
+        if fix_review and fresh(review) and not (answers or older_partial):
+            return self.result(heading, None, "the runner's review does not answer the last finished review's findings, so this round's review never launched")
         if fresh(review):
             if stage == "correctness-review" and self.header.get("correctness-run") != run_id:
                 self.actions.append(f"record correctness-run: {run_id}")
+            if fix_review and rounds >= cap:
+                self.handback.append(f"correctness-fix-rounds is {rounds}, the cap of {cap} or above: when this run has a confirmed line, record each one as unresolved, fix nothing, and stop as Stop at the cap describes; otherwise continue as step 6 of Correctness fix review says")
             return self.result(heading, "verify-and-fix", "the review finished and is not stale; ## Correctness findings says which findings already have a verdict")
         if phase == "reviewed" and not self.facts["dirty"] and self.on_commit(CORRECTNESS_COMMITS[stage], review.get("input_sha")):
-            self.actions.append("run ~/.dotfiles/ai/bin/log-step-done.sh correctness-review")
-            return self.result(heading, "bookkeeping", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the bookkeeping did not")
+            if not fix_review or (rounds < cap and answers):
+                self.actions.append("run ~/.dotfiles/ai/bin/log-step-done.sh correctness-review")
+            if not fix_review:
+                return self.result(heading, "bookkeeping", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the bookkeeping did not")
+            if not answers:
+                return self.result(heading, None, "the commit landed on a review that does not answer the last finished review's findings, so the round starts over from the same base")
+            if rounds < cap:
+                self.actions.append(f"record correctness-run: {run_id} and correctness-fix-rounds: {rounds + 1} in one write")
+                return self.result(heading, "next-round", f"the {CORRECTNESS_COMMITS[stage]} commit landed but the round was not recorded")
+            # At the cap the step commits nothing, so this commit is the user's.
+            return self.result(heading, None, f"correctness-fix-rounds is at the cap of {cap}, so the commit on the last reviewed head is the user's: the round starts over from the same base")
         if phase in {"failed", "interrupted"}:
             return self.result(heading, "inspect-failure", f"the review is {phase}{diagnostics(review)}: inspect its error, its error_log, and any partial fixes")
         return self.result(heading, None, "the step stopped before its review launched")
+
+    def fix_cap(self):
+        """The header's max-fix-rounds: the default when the header has none, and 1 when the value is not a whole number of 1 or more."""
+        value = self.header.get("max-fix-rounds")
+        if value is None:
+            return DEFAULT_MAX_FIX_ROUNDS
+        if not re.fullmatch(r"[1-9][0-9]*", value):
+            return 1
+        # int() refuses a digit string past its conversion limit.
+        return int(value) if len(value) <= 9 else 10**9
+
+    def fix_rounds(self, cap):
+        """The header's correctness-fix-rounds: 1 when a state file from before the entry existed has none, and the cap when the value is not a count."""
+        value = self.header.get("correctness-fix-rounds")
+        if value is None:
+            return 1
+        return int(value) if re.fullmatch(r"[0-9]{1,9}", value) else cap
 
     def ci_repairs(self):
         if not (

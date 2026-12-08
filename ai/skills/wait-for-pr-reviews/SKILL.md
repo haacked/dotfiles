@@ -1,7 +1,7 @@
 ---
 name: wait-for-pr-reviews
 description: Wait for in-flight PR reviews — a ReviewHog round (`@posthog review` comment) or a requested bot reviewer like Copilot or Greptile — then chain address-pr-reviews before and after the wait so every review comment gets addressed.
-argument-hint: "[<pr-url>|<pr-number>] [--check-only] [--timeout <sec>] [--no-correctness-review] [--unattended]"
+argument-hint: "[<pr-url>|<pr-number>] [--check-only] [--timeout <sec>] [--no-correctness-review] [--max-fix-rounds <n>] [--unattended]"
 model: sonnet
 metadata:
   execution-tier: balanced
@@ -26,6 +26,7 @@ Comment processing also requires the installed `address-pr-reviews` skill and it
 - `--check-only`: report which reviews are in flight and stop — no waiting, no comment processing
 - `--timeout <sec>`: how long the wait may run (default 1800)
 - `--no-correctness-review`: pass `--no-correctness-review` to every `address-pr-reviews` call below, so none runs its correctness review. `go` passes it, because its own correctness review reads these commits later.
+- `--max-fix-rounds <n>`: pass `--max-fix-rounds <n>` to every `address-pr-reviews` call below. That skill describes it.
 - `--unattended`: nobody is watching this run, as when `go --unattended` invokes this skill. Every `address-pr-reviews` call below passes `--unattended`, so it applies every legit fix and posts and resolves bot replies without asking. Replies to human reviewers still stay drafts. Without this flag, no call passes `--unattended`.
 
 ## Your Task
@@ -34,7 +35,7 @@ Run `date -u +%Y-%m-%dT%H:%M:%SZ` just before each `address-pr-reviews` call and
 
 ### Step 1: Parse flags and detect PR
 
-Strip `--check-only`, `--timeout <sec>`, `--no-correctness-review`, and `--unattended` from the arguments and remember them. Then run the detection script with whatever remains (possibly nothing) — it treats any non-flag token as the PR argument, so the flags must not reach it:
+Strip `--check-only`, `--timeout <sec>`, `--no-correctness-review`, `--max-fix-rounds <n>`, and `--unattended` from the arguments and remember them. Then run the detection script with whatever remains (possibly nothing) — it treats any non-flag token as the PR argument, so the flags must not reach it:
 
 ```bash
 scripts/detect-pr.sh "<remaining args>"
@@ -114,7 +115,7 @@ Overwrite `$pending_file` with the wait script's stdout (its final verdict), the
 
 Run `check-pending-reviews.sh` once more. If new reviews started meanwhile, mention them and finish this step without waiting for them — one wait cycle per invocation; never loop back to Step 3.
 
-If any commits were made, offer the single deferred push to the PR branch. Under `--unattended`, push without asking. Follow the push rules in `address-pr-reviews` Step 5.
+If any commits were made, offer the single deferred push to the PR branch. Under `--unattended`, push without asking. Follow the push rules in `address-pr-reviews` Step 5. A non-empty `.notes/correctness-unresolved.md` in the checkout changes both cases, as the push rule in that skill's **Correctness review** section describes: the offer quotes the file, and under `--unattended` this step does not push and says so.
 
 Once that push succeeds, reply to the fixed bot comments in `$fixed_file` and resolve their threads. Run the script from the checkout you pushed, because it reads HEAD for the short hash:
 

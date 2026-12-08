@@ -1,12 +1,12 @@
 ---
 name: go
-description: Plan, implement, and review a task end-to-end. Staged plans are implemented one stage at a time by fresh agents, review-code and ReviewHog run in parallel, every review is addressed, then a correctness review's confirmed findings get fixed and the reviewer reviews those fixes once more. Codex reviews when Claude runs go, and Claude reviews when Codex runs it. The PR is pushed and marked ready, and while CI runs, a test plan runs, stamphog is asked to approve when its approval alone can unblock the merge, and open items are explained. Then CI is watched to green. With --merge-pr or --yolo, runs unattended and merges the PR once it is approved and CI is green at its head. With --skip-ci as well, it merges without waiting for CI, and a failed check still blocks the merge. Idempotent, so re-running reports where the pipeline stands and resumes from the first incomplete step.
-argument-hint: "<task description> [--skip-planner] [--skip-reviewhog] [--plan-file <path>] [--staged|--single-pass] [--unattended] [--merge-pr] [--yolo] [--skip-ci]"
+description: Plan, implement, and review a task end-to-end. Staged plans are implemented one stage at a time by fresh agents, review-code and ReviewHog run in parallel, every review is addressed, then a correctness review's confirmed findings get fixed and the reviewer reviews each round of fixes until it confirms nothing, for up to three rounds or the number --max-fix-rounds gives. Codex reviews when Claude runs go, and Claude reviews when Codex runs it. The PR is pushed and marked ready, and while CI runs, a test plan runs, stamphog is asked to approve when its approval alone can unblock the merge, and open items are explained. Then CI is watched to green. With --merge-pr or --yolo, runs unattended and merges the PR once it is approved and CI is green at its head. With --skip-ci as well, it merges without waiting for CI, and a failed check still blocks the merge. Idempotent, so re-running reports where the pipeline stands and resumes from the first incomplete step.
+argument-hint: "<task description> [--skip-planner] [--skip-reviewhog] [--plan-file <path>] [--staged|--single-pass] [--unattended] [--merge-pr] [--yolo] [--skip-ci] [--max-fix-rounds <n>]"
 ---
 
 # /go
 
-End-to-end orchestrator: plan → implement (one stage at a time when the plan is staged) → simplify → commit → open draft PR → request a ReviewHog round → run `review-code --fix` while ReviewHog works → address every review comment → simplify the review fixes → run a correctness review over the branch on the other model and fix what it confirms → run a second correctness review over those fixes and fix what it confirms → push the branch and mark the PR ready, which starts CI → while CI runs, write a manual test plan when the change warrants one (on PostHog/posthog, run it in a browser against the branch's devbox), request a stamphog approval unless a code owner has to review the PR, and explain the open items that need the user's judgment → unless `--skip-ci` skips the wait, wait for CI to finish, repairing failures; a repair moves HEAD, so the test plan and the stamphog verdict run again at the new head → with `--merge-pr`, merge the approved PR once CI is green at its head, or with `--skip-ci` as well, merge it without waiting for CI → give the final CI and merge status.
+End-to-end orchestrator: plan → implement (one stage at a time when the plan is staged) → simplify → commit → open draft PR → request a ReviewHog round → run `review-code --fix` while ReviewHog works → address every review comment → simplify the review fixes → run a correctness review over the branch on the other model and fix what it confirms → review each commit of those fixes and fix what that review confirms, until a review confirms nothing or the cap of fix commits exists (three, or the number `--max-fix-rounds` gives), and stop before the push when the review of the last one still confirms a finding → push the branch and mark the PR ready, which starts CI → while CI runs, write a manual test plan when the change warrants one (on PostHog/posthog, run it in a browser against the branch's devbox), request a stamphog approval unless a code owner has to review the PR, and explain the open items that need the user's judgment → unless `--skip-ci` skips the wait, wait for CI to finish, repairing failures; a repair moves HEAD, so the test plan and the stamphog verdict run again at the new head → with `--merge-pr`, merge the approved PR once CI is green at its head, or with `--skip-ci` as well, merge it without waiting for CI → give the final CI and merge status.
 
 The run ends with a PR that the user can merge when CI is green and stamphog approves it, or keep working on when either is not. When the base branch requires code-owner review and the PR touches a path that CODEOWNERS assigns to a team or person, the run reports the PR as waiting on that code owner instead. Without `--merge-pr`, `/go` never merges or enqueues the PR. With it, the Merge step merges or enqueues the PR, and only when the merge gate finds it approved at its current head with CI green. With `--skip-ci` as well, the gate also accepts checks that are still running. A failed, cancelled, or unrecognized check still refuses the merge.
 
@@ -31,6 +31,7 @@ The `Skill(...)` and `Agent tool` examples below describe operations. In Claude,
 - `--merge-pr`: implies `--unattended`. After Wait for CI, or in its place with `--skip-ci`, the Merge step merges the PR, or adds it to the repository's merge queue, when the merge gate passes.
 - `--yolo`: shorthand for `--unattended --merge-pr`.
 - `--skip-ci`: with `--yolo` or `--merge-pr`, Wait for CI does not watch CI, and the Merge step merges the PR while checks are still running. A check that failed, was cancelled, or is in a state the gate does not recognize still refuses the merge. `/go` does not repair it. Without `--yolo` or `--merge-pr`, `/go` ignores `--skip-ci` and says so in the position report.
+- `--max-fix-rounds <n>`: the most fix commits the two correctness steps make, a whole number of 1 or more. The default is 3. Every fix commit is reviewed, so the steps run at most `n` + 1 reviews. A finding that the review of the last fix commit confirms is not fixed and stops the run, as Correctness fix review describes.
 - `--attended`: turn off `--unattended`, `--merge-pr`, and `--skip-ci` that an earlier run saved in the state file.
 
 ## Run to the end
@@ -41,7 +42,7 @@ The `Skill(...)` and `Agent tool` examples below describe operations. In Claude,
 - When any skill or agent returns, its result is input to the next step, not the end of the run. Read the state file's next step and continue.
 - Never end the turn to wait on a background command. Block on it with a Monitor until-loop, or poll its status, until it exits. The harness's completion notice is not a reliable wake-up for a long review, ReviewHog round, or CI run. A skill that sets an `sb wait` under Switchboard and ends the turn is the one exception, because `sbd` resumes the session when the wait resolves.
 - Decide instead of asking, except for the questions Judgment calls says to stop on. Everything else gets the best judgment the plan, the codebase, and that rule support, recorded under `## Flagged calls` as Judgment calls describes.
-- Stop early only where a step says to stop or no safe choice exists, such as when there is nothing to resume and no task, the base ref can't be resolved, docket's `config.toml` is broken, every review account is over its limit, the PR is closed or merged, a command needs credentials or approval the harness denied, a Judgment calls question needs the user, or a step failed after two attempts and `bug-root-cause-analyzer` found no fix. Say what is blocked and what would unblock it.
+- Stop early only where a step says to stop or no safe choice exists, such as when there is nothing to resume and no task, the base ref can't be resolved, docket's `config.toml` is broken, every review account is over its limit, the PR is closed or merged, a command needs credentials or approval the harness denied, a Judgment calls question needs the user, a correctness fix review confirmed a finding after the last fix commit the cap allows, or a step failed after two attempts and `bug-root-cause-analyzer` found no fix. Say what is blocked and what would unblock it.
 - A reviewer, bot, or check that has not answered after its wait is not a blocker. Record it and continue with the next step.
 - Replies to human reviewers stay drafts for Report.
 - A step or reference file that says to read a file under `references/` needs that file in context. When a run resumes at such a step, or a compaction ran since the file was read, read it again and do not work from a summary of it.
@@ -50,7 +51,7 @@ The `Skill(...)` and `Agent tool` examples below describe operations. In Claude,
 
 When `UNATTENDED` is true, nobody answers a question. The places that would ask take a default instead: Plan, the dramatic-change rule in Judgment calls, Address reviews, and Wait for CI each say which. The stops in Run to the end still stop an unattended run, apart from a dramatic-change Judgment call, which takes its default.
 
-Before an unattended run stops, write an entry under a `## Blocked` section at the end of the state file. It names the step, what is blocked, the question and its options when there is one, and what would unblock it. Then end the turn with a message that opens with `Blocked:` and repeats that entry. A stopped run never reaches the Merge step, and the Merge step also refuses while `## Blocked` has an entry. The next `/go` removes the entry once the plan's `## Decisions` holds the answer or the cause is gone, and removes the section when no entry is left. The Test plan step writes the one entry that the run does not stop for, and only that step removes it, as the Test plan step describes.
+Before an unattended run stops, write an entry under a `## Blocked` section at the end of the state file. It names the step, what is blocked, the question and its options when there is one, and what would unblock it. Then end the turn with a message that opens with `Blocked:` and repeats that entry. Correctness fix review's **Stop at the cap** writes such an entry in attended runs too, and removes it only when no line under `## Correctness findings` reads `unresolved`. A stopped run never reaches the Merge step, and the Merge step also refuses while `## Blocked` has an entry. The next `/go` removes the entry once the plan's `## Decisions` holds the answer or the cause is gone, and removes the section when no entry is left. The Test plan step writes the one entry that the run does not stop for, and only that step removes it, as the Test plan step describes.
 
 ## State file
 
@@ -67,11 +68,13 @@ skip-reviewhog: false
 unattended: true
 merge-pr: true
 skip-ci: false
+max-fix-rounds: 3
 execution: plan
 active-stage: review-code
 next-action: validate-review-fixes
 review-state: .notes/go-review-state.json
 correctness-run: 0b6e4c2a-5d1f-4e8b-9a3c-7f2d1e6b8a40
+correctness-fix-rounds: 2
 reviewhog-tier: standard 7e8f9a0..a1b2c3d (212 lines)
 correctness-tier: deep 7e8f9a0..9c1d2e3 (risky-auth: app/auth/session.py)
 correctness-fix-tier: skip 9c1d2e3..f4a5b6c (14 lines)
@@ -91,7 +94,7 @@ Persist decisions and references as they arise: the original task or brief, user
 
 `scripts/run-review.py` owns `.notes/go-review-state.json` and per-attempt files under `.notes/go-reviews/`. Do not edit those files to mark work complete. They record the harness, PR, branch, full input SHA, process status, review artifact, and output fingerprint. The runner saves `running` before launching and `reviewed` only after validating a successful completion and copying the review artifact. `reviewed` means fixes await parent validation, not that the Review step is finished. Keep these files until the pipeline finishes; they let a fresh parent recover without the child conversation.
 
-`scripts/correctness-review.py` owns `.notes/go-correctness-review-state.json` and per-attempt files under `.notes/go-correctness-reviews/` in the same way. When only a review under the `go-codex-review` names exists, `status` reports it and `run` reuses it while HEAD, the branch, and its findings are unchanged. The next new review writes the new names. `reviewed` means its findings in `findings.json` await the parent's verification. The parent's uncommitted fixes do not make that result stale, but a new commit does.
+`scripts/correctness-review.py` owns `.notes/go-correctness-review-state.json` and per-attempt files under `.notes/go-correctness-reviews/` in the same way. When only a review under the `go-codex-review` names exists, `status` reports it and `run` reuses it while HEAD, the branch, and its findings are unchanged. The next new review writes the new names. `reviewed` means its findings in `findings.json` await the parent's verification. The parent's uncommitted fixes do not make that result stale, but a new commit does. The header's `correctness-run` names the newest correctness review whose findings were verified and fixed, and `correctness-fix-rounds` counts the fix commits the correctness steps made on this pass, as Correctness fix review describes.
 
 ## Steps
 
@@ -108,11 +111,12 @@ Extract from `$ARGUMENTS`:
 - `MERGE_PR`: boolean, true if `--merge-pr` or `--yolo` is present.
 - `UNATTENDED`: boolean, true if `--unattended`, `--merge-pr`, or `--yolo` is present.
 - `SKIP_CI`: boolean, true if `--skip-ci` is present.
+- `MAX_FIX_ROUNDS`: the number following `--max-fix-rounds`, if present. When that value is not a whole number of 1 or more, say so and stop.
 - `--attended` sets `MERGE_PR` and `UNATTENDED` to false. A saved `skip-ci` is not restored while `--attended` is present, and `--attended --skip-ci` reaches the ignore check below, which reports that `--skip-ci` was ignored.
 - `TASK` — everything else, joined with spaces.
 - `SLUG` — short kebab-case identifier derived from `TASK` (e.g. "add dark mode toggle" → "add-dark-mode-toggle"). Used in commit messages and planner descriptions. If `TASK` is empty, `SLUG` comes from the state file, the plan file's first heading, or the branch name — resolved in Determine position.
 
-When none of `--unattended`, `--merge-pr`, `--yolo`, and `--attended` is present and Determine position resumes, `MERGE_PR` and `UNATTENDED` come from the state file's `merge-pr` and `unattended`, whatever other options the invocation passes. A new cycle starts with both false, because the earlier task's opt-in to merging does not extend to the next task. When none of `--unattended`, `--merge-pr`, `--yolo`, `--attended`, and `--skip-ci` is present and Determine position resumes, `SKIP_CI` comes from the state file's `skip-ci`. A new cycle starts with it false. So `/go --skip-ci` on a resume keeps a saved `merge-pr: true`, and `/go --yolo` on a resume turns off a saved `skip-ci: true`. After those values are settled, when `SKIP_CI` is true and `MERGE_PR` is false, set `SKIP_CI` to false and say in the position report: "--skip-ci needs --yolo or --merge-pr; ignoring it, so /go waits for CI and does not merge." Once Determine position has decided between a resume and a new cycle, write the resulting values back to the state file's header.
+When none of `--unattended`, `--merge-pr`, `--yolo`, and `--attended` is present and Determine position resumes, `MERGE_PR` and `UNATTENDED` come from the state file's `merge-pr` and `unattended`, whatever other options the invocation passes. A new cycle starts with both false, because the earlier task's opt-in to merging does not extend to the next task. When none of `--unattended`, `--merge-pr`, `--yolo`, `--attended`, and `--skip-ci` is present and Determine position resumes, `SKIP_CI` comes from the state file's `skip-ci`. A new cycle starts with it false. So `/go --skip-ci` on a resume keeps a saved `merge-pr: true`, and `/go --yolo` on a resume turns off a saved `skip-ci: true`. After those values are settled, when `SKIP_CI` is true and `MERGE_PR` is false, set `SKIP_CI` to false and say in the position report: "--skip-ci needs --yolo or --merge-pr; ignoring it, so /go waits for CI and does not merge." When `--max-fix-rounds` is not present, `MAX_FIX_ROUNDS` comes from the state file's `max-fix-rounds` on a resume, and is 3 on a new cycle or when the state file has none. Once Determine position has decided between a resume and a new cycle, write the resulting values back to the state file's header.
 
 ### Determine position
 
@@ -139,7 +143,7 @@ Substitute the default branch for `<default>`. In this step, the branch's commit
 
 **Work branch guard.** If HEAD is detached or the current branch is the repo's default branch, create and switch to `haacked/$SLUG` before anything commits — uncommitted work carries over with the checkout. If the default branch also had local commits its upstream lacks, they're on the new branch now; point the default branch back at its upstream (`git branch -f <default> origin/<default>`) so the work lives only on the feature branch, and say so in the position report. A branch created here has no PR yet — leave `pr` pending regardless of what the earlier lookup returned.
 
-**Compute the resume point.** Run the position script from the worktree. It reads `MERGE_PR`, `SKIP_CI`, and `SKIP_REVIEWHOG` from the header's `merge-pr`, `skip-ci`, and `skip-reviewhog`, so write them back first:
+**Compute the resume point.** Run the position script from the worktree. It reads `MERGE_PR`, `SKIP_CI`, and `SKIP_REVIEWHOG` from the header's `merge-pr`, `skip-ci`, and `skip-reviewhog`, and the correctness cap from `max-fix-rounds`, so write them back first:
 
 ```bash
 python3 "$GO_SKILL_DIR/scripts/go-position.py"
@@ -152,7 +156,7 @@ It reads the state file, Git, both runners' `status`, and GitHub where a rule ne
 - `handback`: judgments the script leaves to you, such as whether Report must run again for open items added since it ran.
 - `next: "stop"`: the PR is closed or merged. Report it and stop, because this branch is finished.
 - `next: "Final status"`: every step is recorded at HEAD. Give the Final status message and stop.
-- Any other `next` names the step to resume at, and `reason` says why. A non-null `substep` enters that step partway: `wait` blocks on the running review, and no other review launches and nothing edits the checkout meanwhile. `inspect-failure` inspects the runner's `error`, its logs, and the partial edits, preserves those edits, and leaves the step incomplete until the failure is resolved. `repairs-bookkeeping` is Wait for CI's **Repairs move HEAD** bookkeeping. For `commit`, `bookkeeping`, `verify-and-fix`, `validate-review-fixes`, and `commit-review-fixes`, `reason` names the point in the step to continue from.
+- Any other `next` names the step to resume at, and `reason` says why. A non-null `substep` enters that step partway: `wait` blocks on the running review, and no other review launches and nothing edits the checkout meanwhile. `inspect-failure` inspects the runner's `error`, its logs, and the partial edits, preserves those edits, and leaves the step incomplete until the failure is resolved. `repairs-bookkeeping` is Wait for CI's **Repairs move HEAD** bookkeeping. `next-round` follows a Correctness fix review round whose commit landed: the actions record the round, and the step then starts its next round at step 1. For `commit`, `bookkeeping`, `verify-and-fix`, `validate-review-fixes`, and `commit-review-fixes`, `reason` names the point in the step to continue from.
 
 `--after <step>`, with a step heading in kebab case such as `test-plan` or `wait-for-ci`, prints the first later step that the position table lists as missing or stale, or `Final status` when none is. Where another step continues at the first step after it, or the first later step, that the position table lists, run `go-position.py --after <that step>`. Where it continues at the first step the table lists, with no step to start after, run `go-position.py` without `--after`.
 
@@ -206,7 +210,7 @@ When the plan is settled — found, copied, generated, or a brief — record `pl
 
 When `EXECUTION` is `staged` but the run has only a brief or a plan with fewer than two `### Stage <N>:` headings, the flag cannot take effect. Take the single pass and flag the override under `## Flagged calls`.
 
-Two rules below, Judgment calls and Smallest complete change, govern the code edits. The single pass follows both in main context, and the stage loop gives both to each stage implementer. No other agent gets them, including the test writer, the `review-code --fix` agents, and the correctness reviewer. The parent's fixes in Correctness review and Correctness fix review follow both.
+Two rules below, Judgment calls and Smallest complete change, govern the code edits. The single pass follows both in main context, and the stage loop gives both to each stage implementer. The only other agent that gets them is the Fable agent that fixes correctness findings. The test writer, the `review-code --fix` agents, and the correctness reviewer do not get them. The fixes in Correctness review and Correctness fix review follow both.
 
 **Judgment calls.** Both paths meet decisions the plan doesn't settle. Sort each one with this rule:
 
@@ -319,7 +323,7 @@ On a resume, run `~/.dotfiles/ai/skills/wait-for-pr-reviews/scripts/check-pendin
 
 `scripts/review-tier.py --purpose review-depth` picks the round, the same decision that sets the Correctness review's effort. It returns `deep` for a risky path (such as a migration, auth, a public API, infra, or a dependency file), an uncertain change (such as a rename or a deleted file), an added data-deletion line in a code file, or more than 300 changed code lines, and `standard` otherwise. A failed diff also returns `deep`. `--state` passes the state file, and the script reads its `plan:` entry and that plan's `**Review depth**` line itself. The line can only raise the depth: `standard`, a brief, a plan with no such line (such as one from Plan Mode), or a state file with no `plan:` line lets the diff decide, and any other value forces `deep`. A plan the script cannot read, and an empty `REF`, also give `deep`. A Deep round takes about 14 minutes and runs the custom review skills and perspectives. A Standard round takes about 3 minutes and does not run them.
 
-Push any unpushed commits first so ReviewHog reviews the branch's current state. If the push fails, resolve it before posting the trigger comment, or the round reviews a stale head. Then post the trigger comment. Draft PRs are fine, because ReviewHog reviews drafts. A Standard request still posts `--deep` when the PR already has a Deep review, or when that check fails, because ReviewHog refuses a Standard request once a PR has a Deep review and the wait would run to its timeout:
+Push any unpushed commits first, after the `.notes/correctness-unresolved.md` check that the CI step describes, so ReviewHog reviews the branch's current state. If the push fails, resolve it before posting the trigger comment, or the round reviews a stale head. Then post the trigger comment. Draft PRs are fine, because ReviewHog reviews drafts. A Standard request still posts `--deep` when the PR already has a Deep review, or when that check fails, because ReviewHog refuses a Standard request once a PR has a Deep review and the wait would run to its timeout:
 
 ```bash
 git push
@@ -384,7 +388,7 @@ Record that the review step finished, so a later `/go` in a fresh session can te
 
 Pass `--no-correctness-review` to every `address-pr-reviews` and `wait-for-pr-reviews` call in this step. Correctness review reads every commit those calls make, so a review inside each call would read the same commits twice. When `UNATTENDED` is true, also pass `--unattended` to every `address-pr-reviews` and `wait-for-pr-reviews` call in this step. They then apply every legit fix, post replies to dismissed bot comments, resolve those bot threads, and push without asking. When `MERGE_PR` is true, add a flagged call tagged `merge-blocker` for each fix those calls made for a comment from a person other than the PR author. Nobody reviewed that change, and the person can delete their comment afterward, so the gate would no longer see it.
 
-If `SKIP_REVIEWHOG` is true, push first when `git rev-parse HEAD` differs from `gh pr view --json headRefOid -q .headRefOid`. Find the remote whose push URL, from `git remote get-url --push`, names the PR's head repository from `gh pr view --json headRepositoryOwner,headRepository,headRefName`, and run `git push -u <remote> HEAD:refs/heads/<headRefName>`. The refspec names the PR's branch, so a configured push refspec cannot send the commit elsewhere, and `-u` sets the upstream the CI step reads. When no remote names the head repository, report that and stop. The Review step's `Address review findings` commit is unpushed at this point, and `address-pr-reviews` aborts when local HEAD differs from the PR's pushed head. A failed push leaves the step incomplete: report its error and stop. Then invoke `Skill("address-pr-reviews", args: "--no-correctness-review")` once. A resumed PR can carry human or other-bot feedback, and the skill handles the no-comments case itself. Skip the wait and gap logging because there is no ReviewHog round to compare against. Run the test suite if it made fixes. Record `- reviews-addressed: <short HEAD sha>` either way, with `reviews-addressed-at` as described at the end of this step, and go to Final simplify.
+If `SKIP_REVIEWHOG` is true, push first, after the `.notes/correctness-unresolved.md` check that the CI step describes, when `git rev-parse HEAD` differs from `gh pr view --json headRefOid -q .headRefOid`. Find the remote whose push URL, from `git remote get-url --push`, names the PR's head repository from `gh pr view --json headRepositoryOwner,headRepository,headRefName`, and run `git push -u <remote> HEAD:refs/heads/<headRefName>`. The refspec names the PR's branch, so a configured push refspec cannot send the commit elsewhere, and `-u` sets the upstream the CI step reads. When no remote names the head repository, report that and stop. The Review step's `Address review findings` commit is unpushed at this point, and `address-pr-reviews` aborts when local HEAD differs from the PR's pushed head. A failed push leaves the step incomplete: report its error and stop. Then invoke `Skill("address-pr-reviews", args: "--no-correctness-review")` once. A resumed PR can carry human or other-bot feedback, and the skill handles the no-comments case itself. Skip the wait and gap logging because there is no ReviewHog round to compare against. Run the test suite if it made fixes. Record `- reviews-addressed: <short HEAD sha>` either way, with `reviews-addressed-at` as described at the end of this step, and go to Final simplify.
 
 Otherwise hand the wait and the comment processing to the skill built for it:
 
@@ -458,68 +462,91 @@ read -r TIER RANGE < <(awk '/^correctness-tier: /{print $2, $3; exit}' .notes/go
   --effort "$([[ "$TIER" == standard ]] && echo high || echo max)" --intent "<intent path>"
 ```
 
-Start it with the harness's background or yielding execution support and poll it, as the Review step does. A review can take over 20 minutes at max effort, and 10 minutes or more at high. The default timeout is 90 minutes, adjustable with `--timeout <seconds>`. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, and base and a clean tree reuses a finished review.
+Start it with the harness's background or yielding execution support and poll it, as the Review step does. A review can take over 20 minutes at max effort, and 10 minutes or more at high. The default timeout is 90 minutes, adjustable with `--timeout <seconds>`. In Codex, request host execution approval for the command, because the nested CLI needs the network and its own sign-in. Running the command again with the same reviewer, HEAD, base, and `--fixes-run` and a clean tree reuses a finished review.
 
-Proceed only when the runner reports `phase: reviewed` without `stale: true`. Record `correctness-run: <run_id>` in the header and `next-action: verify-findings`. A failure that does not name the CLI or its sign-in leaves the step incomplete: inspect `error` and `error_log`, and retry once. A second failure stops the run. A refusal before launch, such as a dirty checkout or a bad `--base`, prints only to stderr and leaves the earlier run's status in place.
+Proceed only when the runner reports `phase: reviewed` without `stale: true`. Record `correctness-run: <run_id>` in the header and `next-action: verify-findings`. A failure that does not name the CLI or its sign-in leaves the step incomplete: inspect `error` and `error_log`, and retry once. When the retry fails too and the runner's `reviewer` is not `HARNESS`, the reviewer may be over its usage limit. Run the command once more with `--reviewer "$HARNESS"`, keeping every other argument, so the change still gets a review. The runner picks that CLI's strongest model other than `--session-model`: Fable when Claude runs go and Fable did not write the commits under review, and Opus when it did. When that review finishes, add a line under `## Flagged calls` that names the reviewer that failed, its `error`, and the reviewer and model that reviewed instead. Correctness fix review reads its reviewer from that run, so the later rounds stay on it. A failure of that review stops the run. A refusal before launch, such as a dirty checkout or a bad `--base`, prints only to stderr and leaves the earlier run's status in place.
 
-**Verify and fix.** The parent, not the reviewer, applies the fixes. A failed or interrupted review then never leaves half-applied edits in the checkout, and each finding gets a second, independent check against the plan before it changes code. Read the runner's `findings_file`. For each finding, read the cited code and enough of its callers to confirm the breaking input, and run that input when it is cheap. Sort it as one of:
+**Verify and fix.** The reviewer never edits the checkout. A failed or interrupted review then never leaves half-applied edits in the checkout, and each finding gets a second, independent check against the plan before it changes code.
+
+In Claude, Fable verifies and fixes the findings. When `SESSION_MODEL` names Fable, the parent does the work below itself. Otherwise dispatch one fresh agent with model `fable` for the review, and give it all of the review's findings, because their fixes can touch the same code. Its brief holds the runner's `findings_file` path, the intent path, Judgment calls, Smallest complete change, the verdict definitions and the test rule below, and the fact that the tree may already hold part of an earlier attempt's fixes. The agent edits files and commits nothing. It returns each finding's verdict, its reason, and its test id or the reason it has no test. The parent writes the verdict lines from that answer, then runs the cleanup, the tests, and the commit below. In Codex, the reviewer runs on Fable, so the parent verifies and fixes, because a fix by the reviewer's model would repeat that model's blind spots. When the review itself ran on Fable, as the fallback to the harness's own CLI can, the parent verifies and fixes for the same reason. When the harness has no agent tool or refuses the model, the parent verifies and fixes, and records that under `## Flagged calls`.
+
+Read the runner's `findings_file`. For each finding, read the cited code and enough of its callers to confirm the breaking input, and run that input when it is cheap. When the tree is dirty on entry and a finding has no verdict line, an earlier attempt may have stopped after it edited the code. Verify that finding against the code at HEAD, read with `git show HEAD:<file>`, so a fix already in the working tree does not make the finding look dismissed. Sort it as one of:
 
 - `confirmed`: the input breaks the code as the finding says.
 - `dismissed`: the input does not break it. Give the reason, such as the guard that catches it or the caller that never passes it.
 - `deferred`: the problem is real, but this change neither introduced nor exposed it. Give the reason.
 
-Before editing any code, write each verdict under a `## Correctness findings` section at the end of the state file, one line each: `- <first 8 characters of run_id>#<n> <verdict> <file>:<line> <title>: <reason>`. A resume does not verify a finding again once it has a line, but it still fixes every finding whose line reads `confirmed`. Fix each confirmed finding under Judgment calls and Smallest complete change. A finding that shows one breaking input stands for every input that reaches the same code, so fix and test them together, and add a test that fails without the fix. Change the line's verdict to `fixed` when its fix is in.
+Before editing any code, write each verdict under a `## Correctness findings` section at the end of the state file, one line each: `- <first 8 characters of run_id>#<n> <verdict> <file>:<line> <title>: <reason>`. When the Fable agent does the work, the parent writes these lines from its answer, after the agent's edits. A resume does not verify a finding again once it has a line, but it still fixes every finding whose line reads `confirmed`. Fix each confirmed finding under Judgment calls and Smallest complete change. A finding that shows one breaking input stands for every input that reaches the same code, so fix and test them together. Before fixing, write a test that builds the finding's input, run it, and see it fail, then fix until it passes. When its fix is in, change the line's verdict to `fixed` and end the line with `[test: <test id>]`, or with `[untested: <reason>]` when the code cannot exercise the bug, as in prose, a skill file, or a script with no test harness.
 
-When the fixes changed the tree, run the default `comment-cleanup` over them, append what it holds back to `## Held comments`, and run the test suite. Fix failures the fixes introduced. Save `next-action: commit-correctness-fixes` and `correctness-fixed-by: $SESSION_MODEL` in the header, then commit with `Skill("commit", args: "--force Address correctness review findings")` and leave the push to the CI step. Then record that the review finished:
+When this run has no `confirmed` line and no `fixed` line, and `git status --porcelain --untracked-files=all -- . ':(exclude).notes'` prints nothing, the review asked for no change: run the `log-step-done.sh correctness-review` command and go to the bookkeeping. When that command lists a file and this run has no `fixed` line, the changes are not this step's fixes: stop, name the files, and commit nothing. Otherwise run the default `comment-cleanup` over the fixes, append what it holds back to `## Held comments`, and run the test suite. Fix failures the fixes introduced. Save `next-action: commit-correctness-fixes` and `correctness-fixed-by` in the header, where `correctness-fixed-by` is `fable` when the Fable agent wrote the fixes and `$SESSION_MODEL` otherwise. Then commit with `Skill("commit", args: "--force Address correctness review findings")` and leave the push to the CI step. Then record that the review finished:
 
 ```bash
 ~/.dotfiles/ai/bin/log-step-done.sh correctness-review
 ```
 
-**Bookkeeping.** Every exit from this step ends here. In one state-file write, move the review entries before `correctness-review` to HEAD, record `- correctness-review: <short HEAD sha>`, and set `active-stage: correctness-fix-review`.
+**Bookkeeping.** Every exit from this step ends here. In one state-file write, move the review entries before `correctness-review` to HEAD, record `- correctness-review: <short HEAD sha>`, set `correctness-fix-rounds: 1` when HEAD differs from this run's `input_sha` and `correctness-fix-rounds: 0` otherwise, and set `active-stage: correctness-fix-review`.
 
 ### Correctness fix review
 
-The same reviewer reviews only the commit that Correctness review made, once. Save `active-stage: correctness-fix-review`. Read the commit the first review read:
+The same reviewer reviews each commit of correctness fixes, one round per commit, until a review confirms nothing. `correctness-fix-rounds` counts the fix commits that the correctness steps made on this pass, and Correctness review's commit is the first. A missing `correctness-fix-rounds` counts as 1, for a state file written before the entry existed. The cap is the header's `max-fix-rounds`, which is 3 when the header has none, so with the default this step reviews at most three fix commits and commits at most two. A `correctness-fix-rounds` that is not a count counts as the cap, and a `max-fix-rounds` that is not a whole number of 1 or more counts as 1, so an unreadable value never allows another fix. Save `active-stage: correctness-fix-review`, then run a round from step 1:
 
-```bash
-CORRECTNESS_INPUT_SHA=$(set -o pipefail; python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er .input_sha)
-```
+1. Read the commit that the last finished review read. `$CORRECTNESS_RUN` is the header's `correctness-run`. Each round that commits moves it to that round's run, so a round's base is the head that the round before it reviewed:
 
-`$CORRECTNESS_RUN` is the header's `correctness-run`. The fix review keeps that run's reviewer, so a resume in the other harness does not have the fixes reviewed by the model that wrote them. Pass the model that wrote the fixes as `--session-model`. That is the header's `correctness-fixed-by`, because a resume can run the fix review in a session other than the one that fixed the findings:
+   ```bash
+   CORRECTNESS_INPUT_SHA=$(set -o pipefail; python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er .input_sha)
+   ```
 
-```bash
-REVIEWER=$(set -o pipefail; python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er '.reviewer // "codex"')
-SESSION_MODEL=<the header's correctness-fixed-by, or this session's model when the header has none>
-```
+   The round keeps that run's reviewer, so a resume in the other harness does not have the fixes reviewed by the model that wrote them. Pass the model that wrote the fixes as `--session-model`. That is the header's `correctness-fixed-by`, because a resume can run the round in a session other than the one that fixed the findings:
 
-If HEAD still equals `CORRECTNESS_INPUT_SHA`, Correctness review fixed nothing: remove any `correctness-fix-tier` entry from the header, so the Report step does not name an earlier pass's tier, and go to the bookkeeping below.
+   ```bash
+   REVIEWER=$(set -o pipefail; python3 "$GO_SKILL_DIR/scripts/correctness-review.py" status --run "$CORRECTNESS_RUN" | jq -er '.reviewer // "codex"')
+   FIXED_BY=<the header's correctness-fixed-by, or this session's model when the header has none>
+   ```
 
-Decide whether the fixes need a review. The script gives the same answer for the same range, so a resumed run makes the same decision:
+2. When a line under `## Correctness findings` reads `unresolved`, an earlier pass stopped at the cap and HEAD has moved since. Run each such finding's breaking input at HEAD. Change the line to `fixed [by <short HEAD sha>]` when the input no longer breaks the code. When any line still reads `unresolved`, stop again as **Stop at the cap** describes, without a review. A new review never clears an `unresolved` line by leaving its finding out.
 
-```bash
-python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose fix-review --base "$CORRECTNESS_INPUT_SHA"
-```
+3. If HEAD still equals `CORRECTNESS_INPUT_SHA`, the last review led to no commit: remove any `correctness-fix-tier` entry from the header, so the Report step does not name an earlier pass's tier, and go to the bookkeeping below.
 
-It prints JSON with `tier`, `reasons`, and `stats`. The script returns `skip` only for small changes to docs or tests. Record `correctness-fix-tier: skip <short base>..<short HEAD> (<reasons, or the line count>)` in the header for it, replacing an earlier entry, so the Report step can name the decision, and go to the bookkeeping below without a review. `full` runs the review. A small code change still gets the review, because a small change can carry a large bug. For `full`, save `next-action: run-review`, then size and run the review the way Correctness review does, over the fixes only:
+4. Decide whether the fixes need a review. The script gives the same answer for the same range, so a resumed run makes the same decision:
 
-```bash
-python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose review-depth --base "$CORRECTNESS_INPUT_SHA" \
-  --state .notes/go-state.md
-```
+   ```bash
+   python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose fix-review --base "$CORRECTNESS_INPUT_SHA"
+   ```
 
-Record `correctness-fix-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` from the printed JSON, replacing an earlier entry, and then start the review, which reads its effort from that entry. A missing entry, or one whose head is not HEAD, stops the block. Size the review again then:
+   It prints JSON with `tier`, `reasons`, and `stats`. The script returns `skip` only for small changes to docs or tests. Record `correctness-fix-tier: skip <short base>..<short HEAD> (<reasons, or the line count>)` in the header for it, replacing an earlier entry, so the Report step can name the decision, and go to the bookkeeping below without a review. `full` runs the review. A small code change still gets the review, because a small change can carry a large bug.
 
-```bash
-read -r TIER RANGE < <(awk '/^correctness-fix-tier: /{print $2, $3; exit}' .notes/go-state.md)
-[[ -n "$RANGE" && "$(git rev-parse "${RANGE##*..}")" == "$(git rev-parse HEAD)" ]] && python3 "$GO_SKILL_DIR/scripts/correctness-review.py" run --reviewer "$REVIEWER" --session-model "$SESSION_MODEL" \
-  --pr-url "$(gh pr view --json url -q .url)" --base "$CORRECTNESS_INPUT_SHA" \
-  --effort "$([[ "$TIER" == standard ]] && echo high || echo max)" --intent "<intent path>"
-```
+5. For `full`, save `next-action: run-review`, then size and run the review the way Correctness review does, over the fixes only:
 
-Handle the result the same way, from waiting for `phase: reviewed` through verify and fix, recording verdicts under the same `## Correctness findings` section with this run's ID. Leave `correctness-run` naming the first review's run. Commit any fixes with `Skill("commit", args: "--force Address findings in correctness fixes")` and leave the push to the CI step. These fixes start no further review, so the Report step lists them as changes no reviewer read. Then run `~/.dotfiles/ai/bin/log-step-done.sh correctness-review`.
+   ```bash
+   python3 "$GO_SKILL_DIR/scripts/review-tier.py" --purpose review-depth --base "$CORRECTNESS_INPUT_SHA" \
+     --state .notes/go-state.md
+   ```
 
-**Bookkeeping.** Every exit from this step ends here. In one state-file write, move the review entries before `correctness-fix-review` to HEAD, record `- correctness-fix-review: <short HEAD sha>`, and set `active-stage: ci`.
+   Record `correctness-fix-tier: <tier> <short base>..<short HEAD> (<reasons, or the line count for standard>)` from the printed JSON, replacing an earlier entry, and then start the review, which reads its effort from that entry. A missing entry, or one whose head is not HEAD, stops the block. Size the review again then:
+
+   ```bash
+   read -r TIER RANGE < <(awk '/^correctness-fix-tier: /{print $2, $3; exit}' .notes/go-state.md)
+   [[ -n "$RANGE" && "$(git rev-parse "${RANGE##*..}")" == "$(git rev-parse HEAD)" ]] && python3 "$GO_SKILL_DIR/scripts/correctness-review.py" run --reviewer "$REVIEWER" --session-model "$FIXED_BY" \
+     --pr-url "$(gh pr view --json url -q .url)" --base "$CORRECTNESS_INPUT_SHA" --fixes-run "$CORRECTNESS_RUN" \
+     --effort "$([[ "$TIER" == standard ]] && echo high || echo max)" --intent "<intent path>"
+   ```
+
+   `--fixes-run` puts the findings of `$CORRECTNESS_RUN` in the reviewer's prompt, so the reviewer checks each fix against the finding it answers and checks that a test covers it. The runner refuses a run whose findings file changed since that review finished.
+
+6. Handle the result the way Correctness review does, from waiting for `phase: reviewed` through writing the verdict lines, with this run's ID under the same `## Correctness findings` section. Leave `correctness-run` unchanged until step 8 moves it. When `correctness-fix-rounds` is at the cap or above, verify the findings and edit no code, and a Fable agent's brief says the same. After the verdict lines are written, when any line reads `unresolved`, stop again as **Stop at the cap** describes. When this run has no `confirmed` line and no `fixed` line, and `git status --porcelain --untracked-files=all -- . ':(exclude).notes'` prints nothing, the review asked for no change: run the `log-step-done.sh correctness-review` command and go to the bookkeeping. When that command lists a file and this run has no `fixed` line, the changes are not this step's fixes: stop, name the files, and commit nothing. A `fixed` line for this run while HEAD is still the reviewed commit means that an earlier pass stopped between the fix and the commit, so continue at step 8's cleanup, tests, and commit.
+
+7. When this run has a `confirmed` line and `correctness-fix-rounds` is at the cap or above, the step is at its cap. Change each of this run's `confirmed` lines to `unresolved`, edit no code, and stop as **Stop at the cap** describes.
+
+8. Otherwise fix the confirmed findings as Correctness review's verify and fix describes, run the default `comment-cleanup` over the fixes, append what it holds back to `## Held comments`, and run the test suite. Fix failures the fixes introduced. Save `next-action: commit-correctness-fixes` and `correctness-fixed-by` in the header, commit with `Skill("commit", args: "--force Address findings in correctness fixes")`, and leave the push to the CI step. Then run `~/.dotfiles/ai/bin/log-step-done.sh correctness-review`. In one state-file write, set `correctness-run` to this round's run ID and add 1 to `correctness-fix-rounds`. Then start the next round at step 1.
+
+**Stop at the cap.** In attended and unattended runs alike, write a `## Blocked` entry as Unattended runs describes. It names this step, each `unresolved` finding with its file:line, title, and breaking input, the fact that the fix commits are local and unpushed, and the two ways to unblock the run below. Leave `active-stage: correctness-fix-review`, and do not record `correctness-fix-review`. End the turn with a message that opens with `Blocked:` and repeats the entry. The run never reaches CI, so nothing is pushed, and the Merge step refuses while `## Blocked` has an entry. A resume that finds an `unresolved` line for the runner's current run stops again with the same entry and changes nothing.
+
+The next `/go` handles each way to unblock the run:
+
+- The user changes each `unresolved` line to `deferred` or `dismissed` with a reason. The review is still fresh, so the resume enters at step 6, finds no `unresolved` or `confirmed` line, and goes to the bookkeeping, which removes the `## Blocked` entry. The Report step lists those lines with the other `deferred` and `dismissed` lines.
+- The user commits a fix. HEAD moves, so the review is stale and the round starts over at step 1. Step 2 runs each `unresolved` finding's input at the new HEAD and stops again when one still breaks the code. Otherwise the round reviews from the same base, so the review reads the last fix commit and the user's commit. `correctness-fix-rounds` is still at the cap, so a finding that review confirms is `unresolved` too.
+
+**Bookkeeping.** Every exit from this step ends here, and no exit reaches it while a line under `## Correctness findings` reads `unresolved`. In one state-file write, move the review entries before `correctness-fix-review` to HEAD, record `- correctness-fix-review: <short HEAD sha>`, remove this step's `## Blocked` entry when there is one, and set `active-stage: ci`.
 
 ### CI
 
@@ -535,7 +562,7 @@ Do not invoke `ci-monitor` here. It blocks until the checks finish, and under Sw
 
 In Codex, read [references/codex-ci.md](references/codex-ci.md) and follow its Start CI section, including its queue check before pushing and the ready step after it. Do not invoke the excluded `ci-monitor` skill or switch to Claude for this stage.
 
-A failed push or `gh pr ready` leaves the step incomplete: save the error for the report and stop, because every later step reads the PR at its pushed head. Otherwise record `- ci-started: <short HEAD sha>`, set `active-stage: test-plan`, and continue to Test plan.
+Before this step pushes, and before the pushes in Request ReviewHog and Address reviews, check `.notes/correctness-unresolved.md`. When it is non-empty, an `address-pr-reviews` run confirmed findings in this checkout's commits and did not fix them. Do not push: stop the run with a `## Blocked` entry that quotes the file and says that the user deletes it after fixing or accepting each finding. A failed push or `gh pr ready` leaves the step incomplete: save the error for the report and stop, because every later step reads the PR at its pushed head. Otherwise record `- ci-started: <short HEAD sha>`, set `active-stage: test-plan`, and continue to Test plan.
 
 ### Test plan
 

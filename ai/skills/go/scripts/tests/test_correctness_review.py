@@ -899,6 +899,200 @@ class CorrectnessReviewTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
+    def fixed_review(self, **kwargs):
+        """Reviews the branch, then commits a fix for its finding."""
+        first = self.assert_success(self.run_review(**kwargs))
+        self.commit("fixed\n", "Fix the value")
+        return first
+
+    def fixed_findings(self, prompt):
+        start = prompt.index("<fixed-findings>")
+        return prompt[start : prompt.index("</fixed-findings>", start)]
+
+    def assert_refused_in_place(self, result, message, saved, reviews):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(len(self.reviews()), reviews)
+        self.assertEqual(self.state_path.read_bytes(), saved)
+
+    def test_fixes_run_puts_the_earlier_findings_in_the_prompt(self):
+        first = self.fixed_review()
+
+        for reviewer in ("codex", "claude"):
+            with self.subTest(reviewer=reviewer):
+                state = self.assert_success(
+                    self.run_review(
+                        "--reviewer",
+                        reviewer,
+                        "--fixes-run",
+                        first["run_id"],
+                        base=first["input_sha"],
+                    )
+                )
+
+                self.assertEqual(state["fixes_run"], first["run_id"])
+                prompt = self.reviews()[-1]["prompt"]
+                fixed = self.fixed_findings(prompt)
+                self.assertIn(FINDING["title"], fixed)
+                self.assertIn(FINDING["input"], fixed)
+                self.assertIn("a test that fails without the fix", prompt)
+                self.assertNotIn("{{", prompt)
+        self.assertNotIn("<fixed-findings>", self.reviews()[0]["prompt"])
+
+    def test_a_placeholder_in_an_earlier_finding_stays_as_written(self):
+        self.env["REVIEW_TEST_RESULT"] = json.dumps(
+            {
+                "status": "completed",
+                "summary": "One bug.",
+                "findings": [dict(FINDING, input="Run {{HEAD}} with {{BASE}}.")],
+            }
+        )
+        first = self.fixed_review()
+
+        self.assert_success(
+            self.run_review("--fixes-run", first["run_id"], base=first["input_sha"])
+        )
+
+        self.assertIn(
+            "Run {{HEAD}} with {{BASE}}.",
+            self.fixed_findings(self.reviews()[-1]["prompt"]),
+        )
+
+    def test_fixes_run_must_name_a_finished_review_with_unchanged_findings(self):
+        first = self.fixed_review()
+        failed = self.assert_failed(
+            self.run_review(base=first["input_sha"], mode="failure"),
+            "exited with status 7",
+        )
+        saved = self.state_path.read_bytes()
+        reviews = len(self.reviews())
+        Path(first["findings_file"]).write_text('{"findings": []}\n')
+
+        for run_id, message in (
+            ("00000000-0000-4000-8000-000000000000", "No review attempt"),
+            ("../escape", "not a review run id"),
+            (failed["run_id"], "phase is failed"),
+            (first["run_id"], "findings changed"),
+        ):
+            with self.subTest(run_id):
+                self.assert_refused_in_place(
+                    self.run_review("--fixes-run", run_id, base=first["input_sha"]),
+                    message,
+                    saved,
+                    reviews,
+                )
+
+    def test_fixes_run_from_another_pull_request_is_refused(self):
+        first = self.fixed_review()
+        saved = self.state_path.read_bytes()
+
+        self.assert_refused_in_place(
+            self.invoke(
+                "run",
+                "--pr-url",
+                "https://github.com/org/repo/pull/124",
+                "--base",
+                first["input_sha"],
+                "--fixes-run",
+                first["run_id"],
+            ),
+            "another pull request",
+            saved,
+            1,
+        )
+
+    def test_fixes_run_matches_the_pull_request_in_any_case(self):
+        first = self.fixed_review()
+
+        self.assert_success(
+            self.invoke(
+                "run",
+                "--pr-url",
+                PR_URL.replace("org/repo", "Org/Repo"),
+                "--base",
+                first["input_sha"],
+                "--fixes-run",
+                first["run_id"],
+            )
+        )
+
+    def test_fixes_run_carries_a_finding_with_a_lone_surrogate(self):
+        finding = dict(FINDING, input="The byte \udcff breaks the read.")
+        self.env["REVIEW_TEST_RESULT"] = json.dumps(
+            {"status": "completed", "summary": "One.", "findings": [finding]}
+        )
+        first = self.fixed_review()
+
+        self.assert_success(
+            self.run_review("--fixes-run", first["run_id"], base=first["input_sha"])
+        )
+
+        self.assertIn("\\udcff", self.fixed_findings(self.reviews()[-1]["prompt"]))
+
+    def test_a_finished_fix_review_is_refused_once_the_fixed_findings_change(self):
+        first = self.fixed_review()
+        command = ("--fixes-run", first["run_id"])
+        self.assert_success(self.run_review(*command, base=first["input_sha"]))
+        Path(first["findings_file"]).write_text('{"findings": []}\n')
+        saved = self.state_path.read_bytes()
+
+        self.assert_refused_in_place(
+            self.run_review(*command, base=first["input_sha"]),
+            "findings changed",
+            saved,
+            2,
+        )
+
+    def test_a_finished_review_is_reused_only_for_the_same_fixes_run(self):
+        first = self.fixed_review()
+        base = first["input_sha"]
+
+        plain = self.assert_success(self.run_review(base=base))
+        fix = self.assert_success(
+            self.run_review("--fixes-run", first["run_id"], base=base)
+        )
+        again = self.assert_success(
+            self.run_review("--fixes-run", first["run_id"], base=base)
+        )
+        other = self.assert_success(
+            self.run_review("--fixes-run", plain["run_id"], base=base)
+        )
+
+        self.assertNotIn("fixes_run", plain)
+        self.assertNotEqual(fix["run_id"], plain["run_id"])
+        self.assertEqual(again["run_id"], fix["run_id"])
+        self.assertNotEqual(other["run_id"], fix["run_id"])
+        self.assertEqual(len(self.reviews()), 4)
+
+    def test_a_review_under_the_legacy_names_works_as_fixes_run(self):
+        first = self.fixed_review()
+        self.make_legacy(first)
+
+        self.assert_success(
+            self.run_review("--fixes-run", first["run_id"], base=first["input_sha"])
+        )
+
+        self.assertIn(
+            FINDING["title"], self.fixed_findings(self.reviews()[-1]["prompt"])
+        )
+        legacy_findings = (
+            self.repo / ".notes/go-codex-reviews" / first["run_id"] / "findings.json"
+        )
+        legacy_findings.write_text('{"findings": []}\n')
+        saved = self.state_path.read_bytes()
+        self.assert_refused_in_place(
+            self.run_review(
+                "--reviewer",
+                "claude",
+                "--fixes-run",
+                first["run_id"],
+                base=first["input_sha"],
+            ),
+            "findings changed",
+            saved,
+            2,
+        )
+
     def test_notes_symlink_is_refused(self):
         target = self.root / "elsewhere"
         target.mkdir()
