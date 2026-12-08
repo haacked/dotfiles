@@ -37,5 +37,7 @@ check "wait-for-pr-reviews clears its waits by id" wait-for-pr-reviews/SKILL.md 
 check "wait-for-pr-reviews keeps its script" wait-for-pr-reviews/SKILL.md 'scripts/wait-for-pending-reviews.sh'
 check "wait-for-pending-reviews blocks on sbd" wait-for-pr-reviews/scripts/wait-for-pending-reviews.sh 'sb wait --block'
 
+check "spawn-task resumes the Manager session that set the wait" spawn-task/SKILL.md 'sb wait $SB_SESSION_ID --here --kind session --target <child> --state done'
+
 echo "$passes passed, $failures failed"
 [[ $failures -eq 0 ]]
