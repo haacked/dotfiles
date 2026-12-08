@@ -982,6 +982,38 @@ class CorrectnessReviewTests(unittest.TestCase):
                     reviews,
                 )
 
+    def test_fixes_run_from_another_pull_request_is_refused(self):
+        first = self.fixed_review()
+        saved = self.state_path.read_bytes()
+
+        self.assert_refused_in_place(
+            self.invoke(
+                "run",
+                "--pr-url",
+                "https://github.com/org/repo/pull/124",
+                "--base",
+                first["input_sha"],
+                "--fixes-run",
+                first["run_id"],
+            ),
+            "another pull request",
+            saved,
+            1,
+        )
+
+    def test_fixes_run_carries_a_finding_with_a_lone_surrogate(self):
+        finding = dict(FINDING, input="The byte \udcff breaks the read.")
+        self.env["REVIEW_TEST_RESULT"] = json.dumps(
+            {"status": "completed", "summary": "One.", "findings": [finding]}
+        )
+        first = self.fixed_review()
+
+        self.assert_success(
+            self.run_review("--fixes-run", first["run_id"], base=first["input_sha"])
+        )
+
+        self.assertIn("\\udcff", self.fixed_findings(self.reviews()[-1]["prompt"]))
+
     def test_a_finished_fix_review_is_refused_once_the_fixed_findings_change(self):
         first = self.fixed_review()
         command = ("--fixes-run", first["run_id"])

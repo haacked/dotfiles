@@ -27,7 +27,8 @@ The rules apply in this order. The first one that matches decides.
     reviews-addressed at the start.
  4. active-stage is correctness-review or correctness-fix-review: a running review
     waits; in the fix review, a runner whose run_id equals correctness-run still
-    reports the last finished review, so the step starts over; a reviewed result
+    reports the last finished review, so the step starts over, as it does when a
+    fresh result's fixes_run is not correctness-run; a reviewed result
     that is not stale resumes at verify and fix, and in the fix review with
     correctness-fix-rounds at the cap or above, it hands back the cap; a clean
     tree whose HEAD is the step's commit with the runner's input_sha as its parent
@@ -417,6 +418,8 @@ class Position:
             return self.result(heading, None, "the runner still holds the last finished review, so this round's review never launched")
         cap = self.fix_cap()
         rounds = self.fix_rounds(cap)
+        if fix_review and fresh(review) and review.get("fixes_run") != self.header.get("correctness-run"):
+            return self.result(heading, None, "the runner's review does not answer the last finished review's findings, so this round's review never launched")
         if fresh(review):
             if stage == "correctness-review" and self.header.get("correctness-run") != run_id:
                 self.actions.append(f"record correctness-run: {run_id}")
@@ -442,14 +445,14 @@ class Position:
         value = self.header.get("max-fix-rounds")
         if value is None:
             return DEFAULT_MAX_FIX_ROUNDS
-        return int(value) if re.fullmatch(r"[1-9][0-9]*", value) else 1
+        return int(value) if re.fullmatch(r"[1-9][0-9]{0,8}", value) else 1
 
     def fix_rounds(self, cap):
         """The header's correctness-fix-rounds: 1 when a state file from before the entry existed has none, and the cap when the value is not a count."""
         value = self.header.get("correctness-fix-rounds")
         if value is None:
             return 1
-        return int(value) if re.fullmatch(r"[0-9]+", value) else cap
+        return int(value) if re.fullmatch(r"[0-9]{1,9}", value) else cap
 
     def ci_repairs(self):
         if not (

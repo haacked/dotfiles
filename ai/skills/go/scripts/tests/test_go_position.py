@@ -264,7 +264,7 @@ class PositionTest(unittest.TestCase):
         self.assertEqual(result["actions"], [])
 
     def test_fix_review_reviewed_records_no_run(self):
-        reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN}
+        reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN, "fixes_run": RUN}
         result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, correctness=reviewed), "Correctness fix review", "verify-and-fix")
         self.assertEqual(result["actions"], [])
 
@@ -294,7 +294,7 @@ class PositionTest(unittest.TestCase):
 
     def test_max_fix_rounds_sets_the_cap(self):
         stale = {"phase": "reviewed", "stale": True, "run_id": OTHER_RUN, "input_sha": PARENT}
-        reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN}
+        reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN, "fixes_run": RUN}
         # (max-fix-rounds, correctness-fix-rounds, whether the cap is reached)
         cases = (("5", "3", False), ("5", "5", True), ("1", "1", True), ("2", None, False), ("1", None, True), ("5", "abc", True))
         for cap, rounds, capped in cases:
@@ -311,13 +311,28 @@ class PositionTest(unittest.TestCase):
                 result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, rounds="1", cap=cap, correctness=stale, subject="Address findings in correctness fixes"), "Correctness fix review")
                 self.assertEqual(result["actions"], [])
 
+    def test_fix_review_ignores_a_review_that_fixes_another_run(self):
+        for fixes_run in (None, OTHER_RUN):
+            with self.subTest(fixes_run=fixes_run):
+                reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN, "fixes_run": fixes_run}
+                result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, correctness=reviewed), "Correctness fix review")
+                self.assertEqual(result["actions"], [])
+
+    def test_a_count_too_long_to_parse_still_gives_a_position(self):
+        huge = "9" * 4301
+        reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN, "fixes_run": RUN}
+        result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, rounds=huge, correctness=reviewed), "Correctness fix review", "verify-and-fix")
+        self.assertTrue(any("unresolved" in item for item in result["handback"]))
+        result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, rounds="1", cap=huge, correctness=reviewed), "Correctness fix review", "verify-and-fix")
+        self.assertTrue(any("unresolved" in item for item in result["handback"]))
+
     def test_fix_review_round_already_recorded_starts_over(self):
         stale = {"phase": "reviewed", "stale": True, "run_id": RUN, "input_sha": PARENT}
         result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, rounds="2", correctness=stale, subject="Address findings in correctness fixes"), "Correctness fix review")
         self.assertEqual(result["actions"], [])
 
     def test_fix_review_at_the_cap_hands_back_the_cap(self):
-        reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN}
+        reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN, "fixes_run": RUN}
         for rounds, capped in (("3", True), ("4", True), ("abc", True), ("", True), ("2", False), (None, False)):
             with self.subTest(rounds=rounds):
                 result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, rounds=rounds, correctness=reviewed), "Correctness fix review", "verify-and-fix")
