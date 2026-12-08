@@ -1,7 +1,7 @@
 ---
 name: address-pr-reviews
 description: Evaluate a PR's unresolved inline review comments from bots and humans, plus the asks in review bodies and conversation comments from people other than the author; fix legitimate issues, reply to and resolve bot threads, and draft replies to human reviewers for the user to post.
-argument-hint: "[<pr-url>|<pr-number>] [--no-commit] [--no-push] [--no-correctness-review] [--unattended]"
+argument-hint: "[<pr-url>|<pr-number>] [--no-commit] [--no-push] [--no-correctness-review] [--max-fix-rounds <n>] [--unattended]"
 model: sonnet
 metadata:
   execution-tier: balanced
@@ -26,6 +26,7 @@ Requires Bash 4+, Git, jq, authenticated `gh` 2.53+, and Python 3.10 or later. T
 - `--no-push`: commit fixes as usual but never push — the invoker owns the push (`wait-for-pr-reviews` passes this while reviews are in flight)
 - `--fixed-file <path>`: under `--no-push`, append each fixed bot comment to this file, so the invoker can reply after its push (`wait-for-pr-reviews` passes this)
 - `--no-correctness-review`: skip the correctness review in Step 5, because the invoker reviews these commits itself later. `go` passes it.
+- `--max-fix-rounds <n>`: the most commits of correctness fixes the review in Step 5 makes, a whole number of 1 or more. The default is 3. Every such commit is reviewed, so the review runs at most `n` + 1 times.
 - `--unattended`: nobody is watching this run, so treat this skill's approval gates as approved and never ask. `babysit-prs` passes it on every dispatch. Each gate below states the default it takes.
 
 Example invocations:
@@ -45,7 +46,7 @@ Under `--unattended`, do not ask at all. Take the default each gate names.
 
 ### Step 1: Detect PR
 
-Remember and strip `--no-commit`, `--no-push`, `--fixed-file <path>`, `--no-correctness-review`, and `--unattended` — the detection script treats any non-flag token as the PR argument. Then run it with what remains, or with no argument at all when nothing remains:
+Remember and strip `--no-commit`, `--no-push`, `--fixed-file <path>`, `--no-correctness-review`, `--max-fix-rounds <n>`, and `--unattended` — the detection script treats any non-flag token as the PR argument. Then run it with what remains, or with no argument at all when nothing remains:
 
 ```bash
 scripts/detect-pr.sh --json "<remaining args>"
@@ -236,11 +237,11 @@ Skip it only if you stopped early without working the comments, which is exactly
 
 ### Correctness review
 
-A second model reviews the commits this run made, `$START_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer then reviews each commit of those fixes, until a review confirms nothing or three commits of fixes exist. The reviewer is the model that is not running this skill: set `HARNESS` to `codex` when Codex runs this skill and to `claude` in every other harness, and set `REVIEWER` to the other one. When the reviewer's CLI is missing or signed out, the runner reviews on `HARNESS`'s own CLI instead and returns a `warning`. `SESSION_MODEL` is the model this session runs on, such as `claude-sonnet-5-5`, and the runner picks a different model from it. [scripts/correctness-review-prompt.md](scripts/correctness-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
+A second model reviews the commits this run made, `$START_SHA..HEAD`, for correctness, and the parent fixes each finding it confirms before the push. The reviewer then reviews each commit of those fixes, until a review confirms nothing or `MAX_FIX_ROUNDS` commits of fixes exist. The reviewer is the model that is not running this skill: set `HARNESS` to `codex` when Codex runs this skill and to `claude` in every other harness, and set `REVIEWER` to the other one. When the reviewer's CLI is missing or signed out, the runner reviews on `HARNESS`'s own CLI instead and returns a `warning`. `SESSION_MODEL` is the model this session runs on, such as `claude-sonnet-5-5`, and the runner picks a different model from it. [scripts/correctness-review-prompt.md](scripts/correctness-review-prompt.md) says what the reviewer checks and how far past the diff it reads. This review never asks the user anything, attended or not.
 
 `scripts/correctness-review.py` is a copy of the `go` skill's correctness review runner. This skill asks for high reasoning effort, not the runner's default of max, because its fixes are small. A Claude reviewer cannot run commands or tests, so substep 4 below runs a finding's breaking input before trusting it.
 
-**Rounds.** The review runs in rounds of substeps 1 through 5. Before the first round, set `REVIEW_BASE` to `START_SHA`, `FIX_ROUNDS` to 0, `PREVIOUS_RUN` to empty, and `FIXED_BY` to `SESSION_MODEL`. Under `--no-commit`, the section runs one round, with its one review commit that substep 3 removes, and the summary names that round's fixes as fixes no reviewer read. More rounds there would need a chain of temporary commits, and an interruption would leave them on the branch with no record of where the run started.
+**Rounds.** The review runs in rounds of substeps 1 through 5. Before the first round, set `REVIEW_BASE` to `START_SHA`, `FIX_ROUNDS` to 0, `PREVIOUS_RUN` to empty, `FIXED_BY` to `SESSION_MODEL`, and `MAX_FIX_ROUNDS` to the `--max-fix-rounds` value, or to 3 without the flag. When the value is not a whole number of 1 or more, use 3 and say so in the summary. Under `--no-commit`, the section runs one round, with its one review commit that substep 3 removes, and the summary names that round's fixes as fixes no reviewer read. More rounds there would need a chain of temporary commits, and an interruption would leave them on the branch with no record of where the run started.
 
 **Skipping.** The review never stops the run. When it cannot run, skip it: keep the fix commit, go on to substep 6 of Step 5, and push, reply, and record the pass as usual. A skip in a later round ends the rounds and keeps the commits made so far, and the summary names the files of the last round's fixes as fixes no reviewer read. Under `--no-commit`, run substep 3 below first when substep 1 made the review commit. End the summary with the line `Correctness review skipped: <reason>`, followed by the command from substep 2, so the user can run the review later. Under `--no-commit`, add that the command reviews the fixes only once they are committed. Skip the review in exactly these cases:
 
@@ -273,11 +274,11 @@ A second model reviews the commits this run made, `$START_SHA..HEAD`, for correc
    - `dismissed`: the input does not break it. Give the reason, such as the guard that catches it or the caller that never passes it.
    - `deferred`: the problem is real, but this run's fixes neither introduced nor exposed it. Give the reason.
 
-   When the review confirms no finding, the rounds end. When `FIX_ROUNDS` is 3, each confirmed finding is unresolved: fix nothing, end the rounds, and report them as **Unresolved findings** below describes.
+   When the review confirms no finding, the rounds end. When `FIX_ROUNDS` equals `MAX_FIX_ROUNDS`, each confirmed finding is unresolved: fix nothing, end the rounds, and report them as **Unresolved findings** below describes.
 
    Otherwise fix every confirmed finding without asking, the way Step 4 fixes a legit comment: a failing test first when the code can exercise the bug, then the fix, then `git add` for each changed file. A finding that shows one breaking input stands for every input that reaches the same code, so fix and test them together. Note each fix's test, or the reason it has none, such as a fix to prose, a skill file, or a script with no test harness.
 
-   When `HARNESS` is `claude` and `SESSION_MODEL` does not name Fable, a fresh agent with model `fable` verifies and fixes the round's findings instead of the parent. Dispatch one agent for all of them, because their fixes can touch the same code. Its brief holds the runner's `findings_file` path, Step 4's fix rules, the verdicts above, the failing-test-first rule, and the fact that the tree may already hold part of an earlier attempt's fixes. The agent edits files and commits nothing. It returns each finding's verdict, its reason, and its test or the reason it has none. When `FIX_ROUNDS` is 3, the brief says to verify only and edit nothing. Set `FIXED_BY` to `fable` when the agent wrote the fixes. When `HARNESS` is `codex`, the reviewer runs on Fable, so the parent fixes, because a fix by the reviewer's model would repeat that model's blind spots. When the harness has no agent tool or refuses the model, the parent fixes and the summary says so.
+   When `HARNESS` is `claude` and `SESSION_MODEL` does not name Fable, a fresh agent with model `fable` verifies and fixes the round's findings instead of the parent. Dispatch one agent for all of them, because their fixes can touch the same code. Its brief holds the runner's `findings_file` path, Step 4's fix rules, the verdicts above, the failing-test-first rule, and the fact that the tree may already hold part of an earlier attempt's fixes. The agent edits files and commits nothing. It returns each finding's verdict, its reason, and its test or the reason it has none. When `FIX_ROUNDS` equals `MAX_FIX_ROUNDS`, the brief says to verify only and edit nothing. Set `FIXED_BY` to `fable` when the agent wrote the fixes. When `HARNESS` is `codex`, the reviewer runs on Fable, so the parent fixes, because a fix by the reviewer's model would repeat that model's blind spots. When the harness has no agent tool or refuses the model, the parent fixes and the summary says so.
 
 5. **Commit the fixes.** When the fixes changed files, apply the `comment-cleanup` rules over them as Step 5 substep 3 does, `git add` each one again, and run the tests that cover them. Fix failures the fixes introduced. Then commit them by Step 5 substep 4's rules, which set the message and name each file. Add 1 to `FIX_ROUNDS`, set `PREVIOUS_RUN` to this round's `run_id` and `REVIEW_BASE` to the runner's `input_sha`, and start the next round at substep 1. Under `--no-commit`, leave the fixes staged instead, and the rounds end, so the reviewer does not review these fixes.
 
