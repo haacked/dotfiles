@@ -18,6 +18,8 @@ The pull request describes what the change is meant to do. Its title and body co
 
 {{INTENT}}
 
+{{FIXES}}
+
 ## What to look for
 
 Report only problems that make the code behave wrongly:
