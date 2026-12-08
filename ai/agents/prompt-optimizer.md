@@ -68,11 +68,16 @@ Exactly how the response should be structured
 **Add examples only to pin an output shape** (see Core Principles):
 
 ```text
-When the user asks about X, respond like this:
+These examples are illustrative. Match their format, not their wording or length:
 
 <example>
-User: [sample input]
-Assistant: [sample output demonstrating desired behavior]
+User: [short sample input]
+Assistant: [sample output in the target format]
+</example>
+
+<example>
+User: [a different, longer sample input]
+Assistant: [sample output in the same format with different content]
 </example>
 ```
 

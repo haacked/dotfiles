@@ -8,7 +8,7 @@ argument-hint: "[<task>] [--stack] [--existing <branch|PR>] [--account <dir>] [-
 
 Starts a separate Claude session on a task. The session runs in its own worktree as a Switchboard session, which appears in `sb ls` and the Switchboard app. This session stays where it is: do not enter the new worktree, and do not do the task here.
 
-When this session runs under Switchboard (`SB_SESSION_ID` is set), the new session is its child. Switchboard sends this session no message when the child changes state. Each prompt this session submits carries a digest of the child's current state. `sb wait $SB_SESSION_ID --kind session --target <child>` resumes this session when the child reaches the state the wait names. From a plain terminal, the new session has no parent.
+When this session runs under Switchboard (`SB_SESSION_ID` is set), the new session is its child. Switchboard sends this session no message when the child changes state. When the child opens a PR, needs the user, becomes ready to merge, or finishes, the next prompt this session submits carries a digest line about it. `sb wait $SB_SESSION_ID --kind session --target <child> --state done` resumes this session when the child reaches the state the wait names. From a plain terminal, the new session has no parent.
 
 `scripts/spawn-task.sh` does the mechanical steps. This skill decides what goes into them: which repo, which branch and base, and what the brief says.
 
