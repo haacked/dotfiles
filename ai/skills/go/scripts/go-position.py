@@ -17,9 +17,10 @@ position, 1 when an input could not be read, and 2 on a usage error:
 
 The rules apply in this order. The first one that matches decides.
 
- 1. Completion: ci-started, ci (unless skip-ci), test-plan (any outcome but
-    not-run), stamphog (skipped, or at HEAD without ci-pending), and report are at
-    HEAD, merge passes the Merge row under merge-pr, and the tree is clean.
+ 1. Completion: ci-started, veria (skipped, or at HEAD with any outcome), ci
+    (unless skip-ci), test-plan (any outcome but not-run), stamphog (skipped, or at
+    HEAD without ci-pending), and report are at HEAD, merge passes the Merge row
+    under merge-pr, and the tree is clean.
  2. run-review.py reports a running review: wait for it.
  3. active-stage is final-simplify and HEAD is the reviews-addressed commit or one
     "Simplify review fixes" commit on top of it: a dirty tree resumes at the commit,
@@ -43,7 +44,11 @@ The rules apply in this order. The first one that matches decides.
  5. active-stage is wait-for-ci, next-action is watch-ci, the tree is clean, and
     ci-started is a strict ancestor of HEAD: run Wait for CI's Repairs move HEAD
     bookkeeping, then this script again.
- 6. review-code is not at HEAD, and either active-stage is review-code with a
+ 6. active-stage is veria-review and next-action is address-veria: a dirty tree
+    resumes at the commit, and a clean tree whose ci-started is a strict ancestor of
+    HEAD at the bookkeeping. Each hands back a check that the edits or the commits
+    came from the step's address pass or its test fixes.
+ 7. review-code is not at HEAD, and either active-stage is review-code with a
     review next-action or the runner holds a reviewed result that is not stale:
     matching validation evidence resumes at the commit, a reviewed result that is
     not stale at validation, a run-review next-action whose reviewed result is from
@@ -51,7 +56,7 @@ The rules apply in this order. The first one that matches decides.
     "Address review findings" commit with review-validated-sha as its parent
     resumes at the bookkeeping, and a stale, failed, or interrupted result needs
     inspection.
- 7. Otherwise the position table: the first step in pipeline order that is missing
+ 8. Otherwise the position table: the first step in pipeline order that is missing
     or stale.
 
    Step (state key)                       Done when
@@ -69,6 +74,7 @@ The rules apply in this order. The first one that matches decides.
    Correctness review (correctness-review) at HEAD
    Correctness fix review (correctness-fix-review) at HEAD
    CI (ci-started)                        at HEAD
+   Veria review (veria)                   skipped, or at HEAD with any outcome
    Test plan (test-plan)                  at HEAD with any outcome but not-run
    Request stamphog (stamphog)            skipped, or at HEAD with any suffix
    Report (report)                        at HEAD
@@ -114,6 +120,7 @@ STEPS = [
     ("Correctness review", "correctness-review"),
     ("Correctness fix review", "correctness-fix-review"),
     ("CI", "ci-started"),
+    ("Veria review", "veria"),
     ("Test plan", "test-plan"),
     ("Request stamphog", "stamphog"),
     ("Report", "report"),
@@ -124,6 +131,8 @@ SLUGS = [re.sub(r"[^a-z0-9]+", "-", heading.lower()) for heading, _ in STEPS]
 HEADINGS = {key: heading for heading, key in STEPS}
 STEP_INDEX = {heading: index for index, (heading, _) in enumerate(STEPS)}
 AFTER_REPORT = {"Wait for CI", "Merge", "Final status"}
+# The resume rules that read whether ci-started is an ancestor of HEAD, keyed by active-stage, with the next-action each needs.
+ANCESTRY_STAGES = {"wait-for-ci": "watch-ci", "veria-review": "address-veria"}
 REVIEW_NEXT_ACTIONS = {"run-review", "validate-review-fixes", "commit-review-fixes"}
 CORRECTNESS_COMMITS = {
     "correctness-review": "Address correctness review findings",
@@ -263,7 +272,7 @@ class Position:
             if state == "done" and suffix(value) not in TEST_PLAN_OUTCOMES:
                 return "stale", f"the entry records no outcome the step defines: {value}"
             return state, why
-        if key == "stamphog":
+        if key in ("stamphog", "veria"):
             if value == "skipped":
                 return "done", ""
             return self.by_head(key)
@@ -367,6 +376,7 @@ class Position:
             or self.final_simplify()
             or self.correctness()
             or self.ci_repairs()
+            or self.veria_step()
             or self.review_substep()
         )
         if decided:
@@ -475,6 +485,17 @@ class Position:
             return None
         self.actions.append("run this script again after the bookkeeping")
         return self.result("Wait for CI", "repairs-bookkeeping", "HEAD moved past ci-started while Wait for CI watched CI, so the route may have committed a repair")
+
+    def veria_step(self):
+        if not (self.header.get("active-stage") == "veria-review" and self.header.get("next-action") == "address-veria"):
+            return None
+        if self.facts["dirty"]:
+            self.handback.append("verify that the uncommitted edits came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and record nothing, so the position table sends HEAD back through review")
+            return self.result("Veria review", "commit", "the dirty tree holds the Veria review step's uncommitted fixes: run the tests, commit, and push, then the bookkeeping")
+        if "ci-started" in self.entries and not self.at_head("ci-started") and self.facts["ci_started_is_ancestor"]:
+            self.handback.append("verify that every commit in ci-started..HEAD came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and move nothing, so the position table sends HEAD back through review")
+            return self.result("Veria review", "bookkeeping", "HEAD moved past ci-started while the Veria review step ran, so the step may have committed fixes without its bookkeeping")
+        return None
 
     def review_substep(self):
         if self.at_head("review-code"):
@@ -639,7 +660,7 @@ def gather(root, after=None):
     facts["head_subject"] = subject
     facts["resolved"] = resolve(root, {sha_token(value) for value in entries.values() if re.fullmatch(r"[0-9a-f]{4,40}", sha_token(value))})
     ci_started = facts["resolved"].get(sha_token(entries.get("ci-started")))
-    if after is None and stage == "wait-for-ci" and state["header"].get("next-action") == "watch-ci" and ci_started:
+    if after is None and stage in ANCESTRY_STAGES and ANCESTRY_STAGES[stage] == state["header"].get("next-action") and ci_started:
         ancestry = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ci_started, head], capture_output=True, text=True)
         if ancestry.returncode not in (0, 1):
             raise InputError(f"could not tell whether ci-started is an ancestor of HEAD: {ancestry.stderr.strip()}")

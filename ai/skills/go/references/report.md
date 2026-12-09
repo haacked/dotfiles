@@ -47,7 +47,7 @@ explain-open translates each open or skipped item, and each unanswered decision 
 gh api graphql -F n=<pr> -f query='query($n:Int!){repository(owner:"PostHog",name:"posthog"){pullRequest(number:$n){reviews(last:100){nodes{author{login}}} reviewRequests(first:50){nodes{requestedReviewer{... on Bot{login} ... on User{login}}}}}}}'
 ```
 
-For a tier skip, give the step's commit range and the reason from its `final-simplify-tier` or `correctness-fix-tier` entry. Offer to capture any items the user wants to keep for later as `/followup` entries.
+Add a Veria AI line worded from the `veria` entry. `skipped` says that Veria AI does not review this PR. `clean` says that Veria reviewed the head and nothing needed a fix. `fixed` says that the step fixed Veria's findings, that Veria reviews the fix commits, that `/go` does not wait for that review, and that the merge gate refuses while it runs. `timed-out` says that Veria was still reviewing the head when the wait ended, and `not-started` says that Veria did not start a review of the head. Both add that the merge gate refuses while Veria still reviews the head. `unchecked` says that the pending-review check failed twice, so the step did not wait for Veria, and that the merge gate still reads Veria's state. For a tier skip, give the step's commit range and the reason from its `final-simplify-tier` or `correctness-fix-tier` entry. Offer to capture any items the user wants to keep for later as `/followup` entries.
 
 Then add the Test plan line, built from `## Test plan run` and the `test-plan-tier` entry. Here `<n>` counts the browser items, which are the items with a `pass`, `fail`, or `not-run` verdict.
 
@@ -84,4 +84,4 @@ Otherwise give the CI line from `## CI`:
 - `timed-out`: "CI: still running at <sha> when the watch timed out." Say that Merge did not run, and that running `/go` again resumes at Wait for CI and keeps watching.
 - `waiting`: say what CI waits on, with the links. Say that Merge did not run, and that running `/go` again once that is resolved resumes at Wait for CI.
 
-Repeat the stamphog line, worded as the Report section words it for the CI state above, when Wait for CI asked stamphog again or when the CI state changes what the line says, such as an approval given while CI ran that now stands on a green or a red head. When Wait for CI committed repairs, list each repair commit with its files, because no reviewer read them.
+Repeat the stamphog line, worded as the Report section words it for the CI state above, when Wait for CI asked stamphog again or when the CI state changes what the line says, such as an approval given while CI ran that now stands on a green or a red head. When Wait for CI committed repairs, list each repair commit with its files, because no reviewer read them. When `veria` is not `skipped`, also say that Veria AI reviews the repair commits, that `/go` does not wait for that review, and that the merge gate refuses while it runs.
