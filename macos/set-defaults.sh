@@ -57,5 +57,30 @@ sudo pmset -c sleep 0          # never auto-sleep on AC → always reachable
 sudo pmset -c displaysleep 10  # screen off after 10 min (doesn't affect remote)
 sudo pmset -c womp 1           # wake for network access (backstop)
 
+# Keep Time Machine out of folders that agents churn constantly.
+# `tmutil addexclusion -p` requires root, so this uses the sticky form, which
+# stores the exclusion as an extended attribute on the folder itself.
+# Spotlight ignores .metadata_never_index on ordinary folders. Only root can
+# write Spotlight's exclusion list, so the script prints the folders to add by
+# hand.
+spotlight_dirs=""
+for dir in "$HOME/dev" "$HOME/.claude" "$HOME/.claude-automation" \
+  "$HOME/.claude-max" "$HOME/.claude-personal" "$HOME/.claude-work" \
+  "$HOME/.codex" "$HOME/.sb"; do
+  if [ ! -d "$dir" ]; then
+    echo "› skipping $dir (not found)"
+    continue
+  fi
+  if ! tmutil isexcluded "$dir" | grep -q '\[Excluded\]'; then
+    echo "› tmutil addexclusion $dir"
+    tmutil addexclusion "$dir"
+  fi
+  spotlight_dirs="$spotlight_dirs
+    $dir"
+done
+if [ -n "$spotlight_dirs" ]; then
+  echo "› Add these folders under System Settings > Spotlight > Search Privacy if they aren't there:$spotlight_dirs"
+fi
+
 # Apply the settings that need a relaunch to take effect.
 killall Finder Dock SystemUIServer 2>/dev/null || true
