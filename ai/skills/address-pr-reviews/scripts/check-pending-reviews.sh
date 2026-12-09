@@ -19,11 +19,18 @@
 #     as Bot nodes; REST `requested_reviewers` omits them entirely. Team entries
 #     linger until a human member reviews, which a bot never satisfies, so teams
 #     are excluded.
+#   - Veria AI: it reviews a ready PR after every push and keeps one overview
+#     comment whose line for each commit reads "In progress" until its review
+#     posts. Veria is pending at the head while its check run there is queued or
+#     in progress and that line is missing or in progress. It is also pending
+#     for 5 minutes after a push or a ready flip while no run exists yet. One
+#     GraphQL query (helpers/veria.graphql) fetches whether the repo uses Veria,
+#     the PR's draft, fork, and author state, and the head's check suites.
 #
 # READ-ONLY: never requests a review, comments, or labels anything.
 # The verdict is a pure function (helpers/pending-reviews.jq); this wrapper only
-# gathers inputs - five gh invocations, three of which paginate (timeline,
-# reviews, comments) at one request per 100-item page, so five requests is the
+# gathers inputs - six gh invocations, three of which paginate (timeline,
+# reviews, comments) at one request per 100-item page, so six requests is the
 # small-PR floor and an old PR with a long history issues many more per check.
 # Budget the wait loop's 30s cadence against gh's 5000/hour limit accordingly.
 #
@@ -31,8 +38,11 @@
 #
 # Usage: check-pending-reviews.sh <repo> <pr_number>
 #
-# Output: JSON { pending: [{reviewer, signal: "comment"|"requested_reviewer", since}],
+# Output: JSON { pending: [{reviewer, signal: "comment"|"requested_reviewer"|"check_run", since}],
+#                veria: {state, reason, head_sha, since},
 #                warnings: [<string>] }
+#   veria.state is "not_applicable", "pending", "done", or "not_started". go's
+#   Veria review step reads it.
 #   The jq's reviewhog field is dropped here. Only go's merge-gate.py reads it.
 # Exit: 0 when a verdict was computed (non-empty pending is not an error),
 #       1 when an input could not be fetched (message on stderr).
@@ -46,6 +56,7 @@ source "${SCRIPT_DIR}/lib/logging.sh"
 source "${SCRIPT_DIR}/lib/github.sh"
 
 PENDING_JQ="${SCRIPT_DIR}/helpers/pending-reviews.jq"
+VERIA_QUERY="${SCRIPT_DIR}/helpers/veria.graphql"
 
 if [[ $# -lt 2 ]]; then
   echo "Usage: $(basename "$0") <repo> <pr_number>" >&2
@@ -66,6 +77,14 @@ die() {
 
 head_sha=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" 2>/dev/null | jq -r '.head.sha // ""') \
   || die "could not fetch the head of ${REPO}#${PR_NUMBER}"
+
+# A null repository or pull request is a failed fetch, not a repo without Veria.
+veria_repo=$(gh api graphql -f query="$(cat "${VERIA_QUERY}")" \
+  -f owner="${REPO%%/*}" -f name="${REPO##*/}" -F number="${PR_NUMBER}" \
+  --jq '.data.repository' 2>/dev/null) \
+  || die "could not fetch Veria AI's state for ${REPO}#${PR_NUMBER}"
+jq -e '.pullRequest != null' <<< "${veria_repo}" >/dev/null 2>&1 \
+  || die "could not fetch Veria AI's state for ${REPO}#${PR_NUMBER}"
 
 # --slurp cannot be combined with --jq, so projection happens downstream. The
 # timeline dates review requests; everything else on it is dropped here.
@@ -107,7 +126,10 @@ jq -n \
   --argjson reviews "${reviews}" \
   --argjson comments "${comments}" \
   --argjson requested_users "${requested_users}" \
+  --argjson veria_repo "${veria_repo}" \
+  --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   '{head_sha: $head_sha, timeline: $timeline, reviews: $reviews,
-    comments: $comments, requested_users: $requested_users}' \
+    comments: $comments, requested_users: $requested_users,
+    veria_repo: $veria_repo, now: $now}' \
   | jq -f "${PENDING_JQ}" \
   | jq 'del(.reviewhog)'

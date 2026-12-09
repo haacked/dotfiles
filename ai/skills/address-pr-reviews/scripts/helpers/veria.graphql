@@ -1,0 +1,61 @@
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: MERGED, last: 10) {
+      nodes {
+        commits(last: 1) {
+          nodes {
+            commit {
+              checkSuites(first: 10, filterBy: {appId: 1723776}) {
+                nodes {
+                  checkRuns(first: 5, filterBy: {checkName: "Veria AI - PR Review", status: COMPLETED}) {
+                    totalCount
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    pullRequest(number: $number) {
+      isDraft
+      isCrossRepository
+      author {
+        __typename
+        login
+      }
+      timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) {
+        nodes {
+          ... on ReadyForReviewEvent {
+            createdAt
+          }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            veriaSuites: checkSuites(first: 5, filterBy: {appId: 1723776}) {
+              nodes {
+                createdAt
+                checkRuns(first: 10, filterBy: {checkName: "Veria AI - PR Review"}) {
+                  nodes {
+                    name
+                    status
+                    conclusion
+                    startedAt
+                  }
+                }
+              }
+            }
+            checkSuites(first: 1) {
+              nodes {
+                createdAt
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

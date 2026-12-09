@@ -29,10 +29,16 @@ stub() {
   chmod +x "$1"
 }
 
+DEFAULT_PENDING='{"reviewer": "copilot", "signal": "requested_reviewer", "since": null}'
+
 # run_case <sb exit code or "missing"> <gh-events exit code> [SB_SESSION_ID] [sb stdout] [sb seconds]
 # Prints the calls the stubs recorded, one per line, then the script's exit code.
+# CASE_PENDING sets the one pending entry the first check reports (a requested
+# reviewer by default). CASE_RECHECK sets --recheck (5 by default).
 run_case() {
   local sb_status="$1" events_status="$2" session="${3:-}" sb_out="${4:-}" sb_seconds="${5:-0}"
+  local pending="${CASE_PENDING:-$DEFAULT_PENDING}"
+  local recheck="${CASE_RECHECK:-5}"
   rm -rf "$dir"
   mkdir -p "$dir/lib" "$dir/bin"
   cp "${SKILL_SCRIPTS}/wait-for-pending-reviews.sh" "$dir/"
@@ -42,8 +48,9 @@ if [[ -e '$dir/checked' ]]; then
   echo '{\"pending\": [], \"warnings\": []}'
 else
   touch '$dir/checked'
-  echo '{\"pending\": [{\"reviewer\": \"copilot\", \"signal\": \"requested_reviewer\", \"since\": null}], \"warnings\": []}'
+  cat '$dir/pending.json'
 fi"
+  printf '{"pending": [%s], "warnings": []}\n' "$pending" > "$dir/pending.json"
   stub "$dir/gh-events" "echo \"gh-events \$*\" >> '$dir/calls'; exit $events_status"
   stub "$dir/bin/sleep" "echo \"sleep \$*\" >> '$dir/calls'"
   if [[ "$sb_status" != missing ]]; then
@@ -54,7 +61,7 @@ fi"
   touch "$dir/calls"
   local status=0
   SB_SESSION_ID="$session" PATH="$dir/bin:/usr/bin:/bin" \
-    bash "$dir/wait-for-pending-reviews.sh" owner/repo 7 --interval 30 --recheck 5 > /dev/null 2>&1 || status=$?
+    bash "$dir/wait-for-pending-reviews.sh" owner/repo 7 --interval 30 --recheck "$recheck" > /dev/null 2>&1 || status=$?
   cut -d' ' -f1-3 "$dir/calls"
   echo "exit $status"
 }
@@ -130,6 +137,23 @@ run_case 0 0 s1 '{"data":{"outcome":"the PR closed first"}}' 2 > /dev/null
 expect_sleep "a closed PR after a 2 s wait sleeps only the rest of the 5 s recheck" 'sleep 3' 'sleep 2'
 expect "without sb on PATH, SB_SESSION_ID alone sends the script to gh-events" \
   "$events_call${nl}exit 0" "$(run_case missing 0 s1)"
+
+# A clean Veria run submits no review, so no event wakes the wait. While a check_run
+# entry is pending, each block lasts at most 60 seconds, however long --recheck is.
+VERIA_PENDING='{"reviewer": "veria-ai[bot]", "signal": "check_run", "since": "2026-08-12T10:00:10Z"}'
+
+CASE_PENDING="$VERIA_PENDING" CASE_RECHECK=300 run_case 2 0 s1 > /dev/null
+expect_args sb '--timeout 60 '
+CASE_PENDING="$VERIA_PENDING" CASE_RECHECK=300 run_case missing 0 > /dev/null
+expect_args gh-events '--timeout 60'
+CASE_PENDING="$VERIA_PENDING, $DEFAULT_PENDING" CASE_RECHECK=300 run_case 2 0 s1 > /dev/null
+expect_args sb '--timeout 60 '
+CASE_PENDING="$DEFAULT_PENDING" CASE_RECHECK=300 run_case 2 0 s1 > /dev/null
+expect_args sb '--timeout 300 '
+CASE_PENDING="$DEFAULT_PENDING" CASE_RECHECK=300 run_case missing 0 > /dev/null
+expect_args gh-events '--timeout 300'
+CASE_PENDING="$VERIA_PENDING" CASE_RECHECK=5 run_case 2 0 s1 > /dev/null
+expect_args sb '--timeout 5 '
 
 echo "$passes passed, $failures failed"
 [[ $failures -eq 0 ]]

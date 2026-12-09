@@ -13,6 +13,8 @@
 # bot review, merge, or close arrives, and after --recheck seconds without one,
 # because ReviewHog can finish by editing its status comment, which produces no
 # event. With neither sbd nor the daemon, it checks every --interval seconds.
+# While Veria AI is pending (a check_run entry), each block lasts at most 60
+# seconds, because a clean Veria review submits no review and so sends no event.
 #
 # Usage: wait-for-pending-reviews.sh <repo> <pr_number> [--timeout <sec>] [--interval <sec>] [--recheck <sec>]
 #
@@ -81,10 +83,11 @@ fi
 start_seconds=$SECONDS
 consecutive_failures=0
 fallback_logged=false
+recheck=$RECHECK
 
 wait_budget() {
   local remaining=$((TIMEOUT - (SECONDS - start_seconds)))
-  local budget=$((remaining < RECHECK ? remaining : RECHECK))
+  local budget=$((remaining < recheck ? remaining : recheck))
   echo $((budget > 1 ? budget : 1))
 }
 
@@ -141,6 +144,10 @@ while true; do
   if verdict=$("$CHECK_SCRIPT" "$REPO" "$PR_NUMBER"); then
     consecutive_failures=0
     last_verdict="$verdict"
+    recheck=$RECHECK
+    if echo "$verdict" | jq -e 'any(.pending[]; .signal == "check_run")' >/dev/null; then
+      recheck=$((RECHECK < 60 ? RECHECK : 60))
+    fi
     if [[ "$(echo "$verdict" | jq '.pending | length')" -eq 0 ]]; then
       echo "$verdict"
       exit 0

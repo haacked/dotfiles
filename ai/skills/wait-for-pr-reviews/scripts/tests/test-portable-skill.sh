@@ -54,6 +54,19 @@ elif [[ "$1 $2" == 'api graphql' && "$*" == *reviewThreads* ]]; then
         comments: {nodes: [{databaseId: .[0], path: "bin/deploy.sh", line: 12, body: "Review comment.",
           diffHunk: "@@ -10,3 +10,3 @@", author: {login: .[1], __typename: .[2]}}]}}],
     pageInfo: {hasNextPage: false, endCursor: null}}}}}}' | jq -r "$projection"
+elif [[ "$1 $2" == 'api graphql' && "$*" == *checkSuites* ]]; then
+  [[ "$*" == *'owner=PostHog'* && "$*" == *'name=posthog'* && "$*" == *'number=98865'* ]]
+  [[ "$MOCK_STATE" != veria_failure ]] || exit 1
+  if [[ "$MOCK_STATE" == veria_null ]]; then echo '{"data":{"repository":null}}' | jq -r "$projection"; exit 0; fi
+  # Veria reviews this repo only in the veria_pending state, where its run at the head is IN_PROGRESS.
+  if [[ "$MOCK_STATE" == veria_pending ]]; then history=1 runs='[{"name":"Veria AI - PR Review","status":"IN_PROGRESS","conclusion":null,"startedAt":"2026-09-15T10:00:10Z"}]'; else history=0 runs='[]'; fi
+  jq -n --argjson history "$history" --argjson runs "$runs" '{data: {repository: {
+    pullRequests: {nodes: [{commits: {nodes: [{commit: {checkSuites: {nodes: [{checkRuns: {totalCount: $history}}]}}}]}}]},
+    pullRequest: {isDraft: false, isCrossRepository: false, author: {__typename: "User", login: "human"},
+      timelineItems: {nodes: []},
+      commits: {nodes: [{commit: {oid: "1f0a2b3c4d5e6f708192a3b4c5d6e7f809a1b2c3",
+        veriaSuites: {nodes: [{createdAt: "2026-09-15T10:00:00Z", checkRuns: {nodes: $runs}}]},
+        checkSuites: {nodes: [{createdAt: "2026-09-15T10:00:00Z"}]}}}]}}}}}' | jq -r "$projection"
 elif [[ "$1 $2" == 'api graphql' ]]; then
   [[ "$*" == *'owner=PostHog'* && "$*" == *'name=posthog'* && "$*" == *'pr=98865'* ]]
   if [[ "$MOCK_STATE" == clear ]]; then
@@ -132,7 +145,18 @@ assert_run_state 'compute pending reviews using the bundled libraries' pending 0
 assert_run_state 'count a published review of the head from before the trigger' reviewed_head 0 \
   '[.pending[].reviewer] | index("reviewhog")' 'null' \
   "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
-assert_run_state 'exit immediately when reviews have cleared' clear 0 '.' '{"pending":[],"warnings":[]}' \
+assert_run_state 'report Veria as not applicable in a repo it does not review' clear 0 '.veria.state' 'not_applicable' \
+  "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
+assert_run_state 'keep veria and drop reviewhog from the verdict' clear 0 '[has("veria"), has("reviewhog")]' '[true,false]' \
+  "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
+assert_run_state 'report Veria pending while its run at the head is in progress' veria_pending 0 \
+  '[.veria.state, [.pending[] | select(.reviewer == "veria-ai[bot]") | .signal]]' '["pending",["check_run"]]' \
+  "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
+assert_run_state 'fail when the Veria query fails' veria_failure 1 '' '' \
+  "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
+assert_run_state 'fail when the Veria query returns no repository' veria_null 1 '' '' \
+  "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
+assert_run_state 'exit immediately when reviews have cleared' clear 0 '{pending, warnings}' '{"pending":[],"warnings":[]}' \
   "$scripts/wait-for-pending-reviews.sh" PostHog/posthog 98865 --interval 0 --timeout 0
 assert_run_state 'preserve the pending verdict on timeout' pending 2 "$pending_filter" "$pending_verdict" \
   "$scripts/wait-for-pending-reviews.sh" PostHog/posthog 98865 --interval 0 --timeout 0

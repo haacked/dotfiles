@@ -1,6 +1,6 @@
 # pending-reviews.jq - Pure verdict for which reviewers are still mid-review on a PR.
 #
-# Two kinds of in-flight review are detected:
+# Three kinds of in-flight review are detected:
 #
 #   comment             ReviewHog: a person's `@posthog review` comment (optionally
 #                       with `--deep`) starts a round. The comment stays on the PR
@@ -12,6 +12,9 @@
 #                       review is submitted, so presence alone IS "pending". Teams
 #                       are excluded upstream: a team request lingers until a human
 #                       member reviews, which a bot's review never satisfies.
+#   check_run           Veria AI (GitHub App 1723776, REST login veria-ai[bot]). It
+#                       reviews a ready PR on every push and is never a requested
+#                       reviewer. See the Veria section below.
 #
 # ReviewHog posts as posthog[bot], not from a "reviewhog" login. Its reviews and
 # comments carry HTML markers (`<!-- reviewhog:published:…:<mode> -->` on the review,
@@ -43,25 +46,56 @@
 # forward hedge for ReviewHog ever gaining its own app identity. A bot's comment
 # never counts as a trigger, so ReviewHog's own replies cannot start a wait.
 #
-# Timestamps are the API's UTC `Z` strings, so ordering is a string compare.
+# Veria keeps one issue comment and edits it in place. Its "### Reviews" list has
+# one line per commit, `- [<short>](…/commits/<full sha>) — <status>`. The
+# status reads "In progress" until Veria posts its review. Veria is done at the
+# head when the newest-updated comment from veria-ai[bot] with type Bot has a head
+# line whose status is anything else, or when Veria's newest run at the head is
+# COMPLETED. The check run can stay IN_PROGRESS for an hour after the review
+# posts, so the comment line, not the run, is the main completion signal. Any
+# other status wording counts as done, so a wording change ends the wait instead
+# of hanging it.
 #
-# Input (stdin), one object (fields pre-projected by check-pending-reviews.sh):
+# Veria applies only when the repo uses it: a recent merged PR has a completed
+# Veria run, or this PR's head has a Veria run, or Veria commented on this PR.
+# Veria skips fork PRs and bot-authored PRs, and it reviews a draft only after
+# the draft is marked ready. Its run starts about 15 seconds after a push or a
+# ready flip. With no run at the head, Veria counts as pending for 300 seconds
+# after the anchor: the later of the head's Veria suite (or, without one, the
+# head's earliest suite) and the latest ready-for-review event. After that it is
+# not_started, with a warning and no pending entry. With no suite and no ready
+# event, GitHub has not registered the push yet, so Veria is pending. A query
+# head that differs from head_sha means a push landed between reads, so Veria is
+# pending until the next check.
+#
+# Timestamps are the API's UTC `Z` strings, so ordering is a string compare.
+# The jq never reads the clock: `now` is an input.
+#
+# Input (stdin), one object gathered by check-pending-reviews.sh:
 #   { head_sha: <the PR's head commit>,
 #     timeline: [{event: "review_requested", reviewer, created_at}],
 #     reviews: [{login, type, body, commit_id, submitted_at}],
 #     comments: [{login, type, body, created_at, updated_at}],
-#     requested_users: [{login, type}] }   # type: GraphQL __typename
-# Output: { pending: [{reviewer, signal: "comment"|"requested_reviewer", since}],
+#     requested_users: [{login, type}],   # type: GraphQL __typename
+#     veria_repo: <veria.graphql's data.repository, or null for a repo without Veria>,
+#     now: <the current time as an ISO UTC string> }
+# Output: { pending: [{reviewer, signal: "comment"|"requested_reviewer"|"check_run", since}],
 #           reviewhog: {requested_at, completed_at, triggers},
+#           veria: {state, reason, head_sha, since},
 #           warnings: [<string>] }
-#   since: when the trigger comment was posted (comment) or the review was
-#   requested (requested_reviewer); null when no timeline event dates it.
+#   since: when the trigger comment was posted (comment), the review was
+#   requested (requested_reviewer), or Veria's run started or its grace window
+#   opened (check_run); null when nothing dates it.
 #   reviewhog.requested_at: when the latest trigger comment was posted, or null.
 #   reviewhog.completed_at: the earliest completion marker, or null when the round
 #   has not finished. A published review of the head can predate requested_at. go's merge-gate.py compares it with the
 #   time reviews were addressed.
 #   reviewhog.triggers: the index in the input comments of every trigger comment.
 #   go's merge-gate.py does not refuse a merge over these comments.
+#   veria.state: "not_applicable", "pending", "done", or "not_started".
+#   veria.reason: why Veria does not apply ("no_veria", "cross_repository",
+#   "bot_author", or "draft"), else null.
+#   veria.since: the pending entry's since, else null. go reads veria.state.
 
 # lib/copilot-logins.json is a copy of bin/lib/copilot-logins.json, which
 # sync-portable-skills.sh writes. A data import binds the file's JSON texts as an
@@ -97,6 +131,51 @@ def is_deep_trigger: (.body // "") | ascii_downcase | test("\\s--deep(\\s|$)");
 def is_deep_review: (.body // "") | test("<!-- reviewhog:published:[^>]*:full -->");
 def is_published_review: (.body // "") | contains("<!-- reviewhog:published:");
 
+def VERIA_LOGIN: "veria-ai[bot]";
+def VERIA_CHECK: "Veria AI - PR Review";
+def VERIA_GRACE_SECONDS: 300;
+
+def is_veria_comment: .login == VERIA_LOGIN and .type == "Bot";
+
+# Whether the comment's line for the full head SHA shows a finished review, or
+# null when the comment has no line for it.
+def veria_line_done($head):
+  "/commits/\($head))" as $link
+  | [ (.body // "") | splits("\n") | select(contains($link))
+      | .[(index($link) + ($link | length)):] | test("in progress"; "i") | not ]
+  | if length == 0 then null else all end;
+
+def veria($in; $head):
+  ($in.veria_repo // null) as $repo
+  | ($repo.pullRequest // {}) as $pr
+  | ($pr.commits.nodes[0].commit // {}) as $commit
+  | [ $commit.veriaSuites.nodes[]? ] as $veria_suites
+  # A QUEUED run has no startedAt yet, so it sorts as the newest run.
+  | ([ $veria_suites[] | .checkRuns.nodes[]? | select(.name == VERIA_CHECK) ]
+     | max_by(.startedAt // "9999")) as $run
+  | ([ $in.comments[]? | select(is_veria_comment) ] | max_by(.updated_at)) as $comment
+  | (any($repo.pullRequests.nodes[]?.commits.nodes[]?.commit.checkSuites.nodes[]?;
+         (.checkRuns.totalCount // 0) > 0)
+     or $run != null or $comment != null) as $uses_veria
+  | (if $repo == null or ($uses_veria | not) then "no_veria"
+     elif $pr.isCrossRepository then "cross_repository"
+     elif $pr.author.__typename == "Bot" then "bot_author"
+     elif $pr.isDraft then "draft"
+     else null end) as $reason
+  | ([ $veria_suites[].createdAt ] | max // ([ $commit.checkSuites.nodes[]?.createdAt ] | min)) as $suite_at
+  | ([ $suite_at, $pr.timelineItems.nodes[0].createdAt? ] | map(select(. != null)) | max) as $anchor
+  | {reason: $reason, head_sha: $head}
+  + if $reason != null then {state: "not_applicable", since: null}
+    elif $commit.oid != $head then {state: "pending", since: null}
+    elif ($comment | veria_line_done($head)) == true or $run.status == "COMPLETED" then
+      {state: "done", since: null}
+    elif $run != null then {state: "pending", since: $run.startedAt}
+    elif $anchor == null then {state: "pending", since: null}
+    elif ($in.now | fromdateiso8601) - ($anchor | fromdateiso8601) <= VERIA_GRACE_SECONDS then
+      {state: "pending", since: $anchor}
+    else {state: "not_started", since: null} end
+  | {state, reason, head_sha, since};
+
 . as $in
 | ($in.head_sha // "") as $head
 | ([ $in.comments[]? | select(is_reviewhog_trigger and .created_at != null) ]
@@ -131,10 +210,20 @@ def is_published_review: (.body // "") | contains("<!-- reviewhog:published:");
                    | select(.event == "review_requested"
                             and same_reviewer(.reviewer; $bot.login))
                    | .created_at ] | max) })) as $requested_pending
-| {pending: ($reviewhog_pending + $requested_pending),
+| veria($in; $head) as $veria
+| (if $veria.state == "pending" then
+     [{reviewer: VERIA_LOGIN, signal: "check_run", since: $veria.since}]
+   else [] end) as $veria_pending
+| {pending: ($reviewhog_pending + $requested_pending + $veria_pending),
    reviewhog: {
      requested_at: $trigger.created_at,
      completed_at: $completed_at,
      triggers: [ $in.comments // [] | to_entries[] | select(.value | is_reviewhog_trigger) | .key ]
    },
-   warnings: []}
+   veria: $veria,
+   warnings: [
+     if $veria.reason == "draft" then
+       "Veria AI reviews this PR only after it is marked ready for review."
+     elif $veria.state == "not_started" then
+       "Veria AI did not start a review of \($head[:7])."
+     else empty end ]}

@@ -9,7 +9,7 @@ metadata:
 
 # Address PR Reviews
 
-Evaluate a pull request's review feedback interactively: its unresolved inline review comments, the bodies of submitted reviews, and the top-level comments in the PR conversation. Inline comments may come from any reviewer: humans, or bots such as Copilot, ReviewHog, Greptile, and Graphite. For each inline comment, and for each ask in a review body or conversation comment, determine whether it identifies a real issue or is a false positive, then fix or dismiss accordingly.
+Evaluate a pull request's review feedback interactively: its unresolved inline review comments, the bodies of submitted reviews, and the top-level comments in the PR conversation. Inline comments may come from any reviewer: humans, or bots such as Copilot, ReviewHog, Greptile, Graphite, and Veria AI. For each inline comment, and for each ask in a review body or conversation comment, determine whether it identifies a real issue or is a false positive, then fix or dismiss accordingly.
 
 This skill never requests a review from anyone, and never waits for one. It only evaluates comments that already exist on the PR — waiting for in-flight reviews and re-consolidating afterwards belongs to the `wait-for-pr-reviews` skill, which chains this one before and after the wait.
 
@@ -77,7 +77,7 @@ comments_file=$(mktemp)
 scripts/fetch-unaddressed-comments.sh <repo> <pr_number> > "$comments_file"
 ```
 
-This returns a JSON array of review feedback minus the items an earlier run recorded as dismissed or handled. Each item has `id`, `kind`, `path`, `line`, `body`, `diff_hunk`, `author` (the reviewer's login), `is_bot` (true when a bot authored it, such as Copilot, ReviewHog, Greptile, Graphite, or any other GitHub App; false for human reviewers), and `url`. `kind` is one of:
+This returns a JSON array of review feedback minus the items an earlier run recorded as dismissed or handled. Each item has `id`, `kind`, `path`, `line`, `body`, `diff_hunk`, `author` (the reviewer's login), `is_bot` (true when a bot authored it, such as Copilot, ReviewHog, Greptile, Graphite, Veria AI, or any other GitHub App; false for human reviewers), and `url`. `kind` is one of:
 
 - `inline`: the first comment of an **unresolved** review thread, from any reviewer. `url` is null.
 - `review_body`: the body of a submitted review in any state, including APPROVED. `path`, `line`, and `diff_hunk` are null.
@@ -165,7 +165,7 @@ Make every reply file with `mktemp`, outside the checkout. A new file in the che
 
 **For not-legit `inline` comments, branch on who authored the comment:**
 
-- **Bots (`is_bot` true: Copilot, ReviewHog, Greptile, Graphite, or any other GitHub App):** Write a short reply that gives the reason the code is correct to a file, so it survives quotes and newlines. Step 5 substep 8 posts it without asking, with this replies command: `gh api "repos/<repo>/pulls/<pr_number>/comments/<comment_id>/replies" --method POST -F body=@<reply-file>`.
+- **Bots (`is_bot` true: Copilot, ReviewHog, Greptile, Graphite, Veria AI, or any other GitHub App):** Write a short reply that gives the reason the code is correct to a file, so it survives quotes and newlines. Step 5 substep 8 posts it without asking, with this replies command: `gh api "repos/<repo>/pulls/<pr_number>/comments/<comment_id>/replies" --method POST -F body=@<reply-file>`.
 - **Human reviewers (`is_bot` false):** Never post anything. Draft the reply and hold it for the user to review and post themselves (see Step 5). Leave the thread unresolved so the reviewer gets the last word.
 
 ### Step 5: Finalize
