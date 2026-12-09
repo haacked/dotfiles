@@ -41,10 +41,7 @@ query($owner: String!, $name: String!, $number: Int!) {
                 checkRuns(first: 10, filterBy: {checkName: "Veria AI - PR Review"}) {
                   nodes {
                     name
-                    status
                     startedAt
-                    completedAt
-                    databaseId
                   }
                 }
               }

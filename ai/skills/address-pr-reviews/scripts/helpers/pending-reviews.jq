@@ -48,40 +48,33 @@
 #
 # Veria keeps one issue comment and edits it in place. Its "### Reviews" list has
 # one line per commit, `- [<short>](…/commits/<full sha>) — <status>`. The
-# status reads "In progress" until Veria posts its review. Veria is done at the
-# head when the newest-updated comment from veria-ai[bot] with type Bot has a head
-# line whose status is anything else, or when Veria's newest run at the head is
-# COMPLETED. The check run can stay IN_PROGRESS for an hour after the review
-# posts, so the comment line, not the run, is the main completion signal. Any
-# other status wording counts as done, so a wording change ends the wait instead
-# of hanging it. The head's line is a list line whose first link is the head
-# commit and that has status text after the link. A COMPLETED run does not count
-# when the head's line reads "In progress" in a comment updated after the run
-# completed, because a rerun at the same head started after that run.
+# status reads "In progress" until Veria posts its review. The head's line is a
+# list line under the "### Reviews" heading whose first link is the head commit
+# and that has status text after the link. The jq reads it from the
+# newest-updated comment from veria-ai[bot] with type Bot. Veria is done at the
+# head when the status is anything other than "In progress", so a wording change
+# ends the wait instead of hanging it. Veria is pending while the status reads
+# "In progress".
 #
-# A check suite belongs to an app and a commit, not to a PR. The head can carry
-# a run from another PR at the same SHA. A run counts only when it started
-# at or after the later of this PR's creation and its latest ready-for-review
-# event. A run that never started has no startedAt, so it counts by when it
-# completed. The newest run is the one with the highest databaseId. A done
-# head line counts only when the comment was updated at or after the newest run
-# started, because a rerun at the same head starts before Veria edits the line
-# back to "In progress". With no run that counts, the comment must be updated at
-# or after that same PR time. Beside a run that has not started, a done head
-# line does not count.
+# A check run never completes the review. A check suite belongs to an app and a
+# commit, not to a PR, so the head can carry a run from another PR at the same
+# SHA, and Veria's own run can stay IN_PROGRESS for an hour after its review
+# posts. With no head line, any Veria run at the head means pending. A review
+# whose line never leaves "In progress", or whose run never gets a line, stays
+# pending, so the wait times out and go's merge gate refuses.
 #
 # Veria applies only when the repo uses it: a recent merged PR has a completed
 # Veria run, or this PR's head has a Veria run, or Veria commented on this PR.
 # Veria skips fork PRs and bot-authored PRs, and it reviews a draft only after
 # the draft is marked ready. Its run starts about 15 seconds after a push or a
-# ready flip. With no run at the head, Veria counts as pending for 300 seconds
-# after the anchor: the latest of the head's Veria suite (or, without one, the
-# head's earliest suite), the PR's creation, and the latest ready-for-review
-# event. After that it is not_started, with a warning and no pending entry. With
-# no suite at the head, GitHub has not registered the push yet, so Veria is
-# pending, however old the ready event is. A query
-# head that differs from head_sha means a push landed between reads, so Veria is
-# pending until the next check.
+# ready flip. With no head line and no run at the head, Veria counts as pending
+# for 300 seconds after the anchor: the latest of the head's Veria suite (or,
+# without one, the head's earliest suite), the PR's creation, and the latest
+# ready-for-review event. After that it is not_started, with a warning and no
+# pending entry. With no suite at the head, GitHub has not registered the push
+# yet, so Veria is pending, however old the ready event is. A query head that
+# differs from head_sha means a push landed between reads, so Veria is pending
+# until the next check.
 #
 # Timestamps are the API's UTC `Z` strings, so ordering is a string compare.
 # The jq never reads the clock: `now` is an input.
@@ -99,8 +92,8 @@
 #           veria: {state, reason, head_sha, since},
 #           warnings: [<string>] }
 #   since: when the trigger comment was posted (comment), the review was
-#   requested (requested_reviewer), or Veria's run started or its grace window
-#   opened (check_run); null when nothing dates it.
+#   requested (requested_reviewer), or Veria's latest run at the head started or
+#   its grace window opened (check_run); null when nothing dates it.
 #   reviewhog.requested_at: when the latest trigger comment was posted, or null.
 #   reviewhog.completed_at: the earliest completion marker, or null when the round
 #   has not finished. A published review of the head can predate requested_at. go's merge-gate.py compares it with the
@@ -152,10 +145,12 @@ def VERIA_GRACE_SECONDS: 300;
 
 def is_veria_comment: .login == VERIA_LOGIN and .type == "Bot";
 
-# Whether the comment's line for the full head SHA shows a finished review, or
-# null when the comment has no line for it.
+# Whether the comment's "### Reviews" line for the full head SHA shows a finished
+# review, or null when that section has no line for it.
 def veria_line_done($head):
-  [ (.body // "") | splits("\n")
+  [ foreach ((.body // "") | splits("\r?\n")) as $text (false;
+      if $text | test("^#{1,6}\\s") then $text | test("^###\\s+Reviews\\s*$") else . end;
+      select(.) | $text)
     | capture("^\\s*[-*] \\[[^\\]]*\\]\\((?<url>[^)]*)\\)(?<status>.*)$")
     | select(.url | endswith("/commits/\($head)"))
     | .status | select(test("[[:alnum:]]"))
@@ -168,15 +163,8 @@ def veria($in; $head):
   | ($pr.commits.nodes[0].commit // {}) as $commit
   | [ $commit.veriaSuites.nodes[]? ] as $veria_suites
   | [ $veria_suites[] | .checkRuns.nodes[]? | select(.name == VERIA_CHECK) ] as $runs
-  | ([ $pr.createdAt, $pr.timelineItems.nodes[0].createdAt? ] | map(select(. != null)) | max) as $pr_at
-  | ($runs | map(select((.startedAt // .completedAt) as $at | $pr_at == null or $at == null or $at >= $pr_at))
-     | max_by(.databaseId)) as $run
   | ([ $in.comments[]? | select(is_veria_comment) ] | max_by(.updated_at)) as $comment
-  | ($comment | veria_line_done($head)) as $line
-  | ($line == true
-     and (if $run == null then $pr_at == null or $comment.updated_at >= $pr_at
-          else $run.startedAt != null and $comment.updated_at >= $run.startedAt end)) as $line_done
-  | ($line == false and $run.completedAt != null and $comment.updated_at > $run.completedAt) as $restarted
+  | ($comment | veria_line_done($head)) as $line_done
   | (any($repo.pullRequests.nodes[]?.commits.nodes[]?.commit.checkSuites.nodes[]?;
          (.checkRuns.totalCount // 0) > 0)
      or ($runs | length) > 0 or $comment != null) as $uses_veria
@@ -186,12 +174,12 @@ def veria($in; $head):
      elif $pr.isDraft then "draft"
      else null end) as $reason
   | ([ $veria_suites[].createdAt ] | max // ([ $commit.checkSuites.nodes[]?.createdAt ] | min)) as $suite_at
-  | ([ $suite_at, $pr_at ] | map(select(. != null)) | max) as $anchor
+  | ([ $suite_at, $pr.createdAt, $pr.timelineItems.nodes[0].createdAt? ] | map(select(. != null)) | max) as $anchor
   | if $reason != null then {state: "not_applicable", since: null}
     elif $commit.oid != $head then {state: "pending", since: null}
-    elif $line_done or ($run.status == "COMPLETED" and ($restarted | not)) then
-      {state: "done", since: null}
-    elif $run != null then {state: "pending", since: $run.startedAt}
+    elif $line_done == true then {state: "done", since: null}
+    elif $line_done == false or ($runs | length) > 0 then
+      {state: "pending", since: ([ $runs[].startedAt ] | max)}
     elif $suite_at == null then {state: "pending", since: null}
     elif ($in.now | fromdateiso8601) - ($anchor | fromdateiso8601) <= VERIA_GRACE_SECONDS then
       {state: "pending", since: $anchor}

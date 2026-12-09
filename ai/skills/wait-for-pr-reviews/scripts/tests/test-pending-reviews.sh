@@ -484,16 +484,10 @@ suite() {
         --args "$@"
 }
 
-# run '<status>' '<startedAt>' ['<conclusion>'] ['<databaseId>'] ['<completedAt>'] -> a check run named like Veria's
-# A COMPLETED run with no completedAt argument completed when it started.
+# run '<startedAt or "null">' -> a check run named like Veria's
 run() {
-    jq -c -n --arg check "${VERIA_CHECK}" --arg s "$1" --arg t "$2" --arg c "${3:-}" --argjson id "${4:-1}" --arg completed "${5:-}" \
-        '(if $t == "null" then null else $t end) as $started
-         | {name: $check, status: $s,
-            conclusion: (if $c == "" then null else $c end),
-            startedAt: $started,
-            completedAt: (if $completed != "" then $completed elif $s == "COMPLETED" then $started else null end),
-            databaseId: $id}'
+    jq -c -n --arg check "${VERIA_CHECK}" --arg t "$1" \
+        '{name: $check, startedAt: (if $t == "null" then null else $t end)}'
 }
 
 # veria_line '<full sha>' '<status>' -> one "### Reviews" line, with Veria's U+2014 separator
@@ -535,8 +529,8 @@ veria_suites() {
     jq -c -n --argjson s "$(suite "${VERIA_APP}" "${V_SUITE}" "$@")" '{suites: [$s]}'
 }
 
-IN_PROGRESS_RUN="$(run IN_PROGRESS "${V_STARTED}")"
-RUNNING_SPEC="$(veria_suites "${IN_PROGRESS_RUN}")"
+HEAD_RUN="$(run "${V_STARTED}")"
+RUNNING_SPEC="$(veria_suites "${HEAD_RUN}")"
 HEAD_IN_PROGRESS="$(veria_line "${HEAD_SHA}" "In progress")"
 HEAD_DONE="$(veria_line "${HEAD_SHA}" "1 new issue")"
 
@@ -574,7 +568,7 @@ assert "empty history and a Veria-login comment from a User -> no_veria" \
     '.veria.reason' "no_veria"
 
 assert "empty history and a run with Veria's name in another app's suite -> no_veria" \
-    "$(with_veria "$(jq -c -n --argjson s "$(suite 15368 "${V_SUITE}" "${IN_PROGRESS_RUN}")" '{history: [], suites: [$s]}')")" \
+    "$(with_veria "$(jq -c -n --argjson s "$(suite 15368 "${V_SUITE}" "${HEAD_RUN}")" '{history: [], suites: [$s]}')")" \
     '.veria.reason' "no_veria"
 
 # Applicability
@@ -607,32 +601,32 @@ assert "a bot-authored draft -> bot_author and no warning" \
 assert "a draft in a repo without Veria -> no_veria and no warning" \
     "$(with_veria '{"history": [], "draft": true}')" '[.veria.reason, (.warnings | length)]' '["no_veria",0]'
 
-# Done test: the head line of the newest Veria comment, or a COMPLETED run
+# Done test: the head line under "### Reviews" in the newest Veria comment
 
-assert "run IN_PROGRESS and head line '1 new issue' -> done" \
+assert "a run and head line '1 new issue' -> done" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")")")")" \
     "[.veria.state, ${VERIA_ENTRY}]" '["done",null]'
 
-assert "run IN_PROGRESS and head line 'No new issues' -> done" \
+assert "a run and head line 'No new issues' -> done" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "$(veria_line "${HEAD_SHA}" "No new issues")")")")")" \
     "[.veria.state, ${VERIA_ENTRY}]" '["done",null]'
 
-assert "run IN_PROGRESS and head line '2 new issues, 1 fixed' -> done" \
+assert "a run and head line '2 new issues, 1 fixed' -> done" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "$(veria_line "${HEAD_SHA}" "2 new issues, 1 fixed")")")")")" \
     "[.veria.state, ${VERIA_ENTRY}]" '["done",null]'
 
-assert "run IN_PROGRESS and head line 'In progress' -> one check_run entry since the run started" \
+assert "a run and head line 'In progress' -> one check_run entry since the run started" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")")")")" \
     "${VERIA_ENTRY}" "{\"reviewer\":\"veria-ai[bot]\",\"signal\":\"check_run\",\"since\":\"${V_STARTED}\"}"
-assert "run IN_PROGRESS and head line 'In progress' -> the veria object" \
+assert "a run and head line 'In progress' -> the veria object" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")")")")" \
     '.veria | [.state, .head_sha, .since]' "[\"pending\",\"${HEAD_SHA}\",\"${V_STARTED}\"]"
 
-assert "run IN_PROGRESS and no comment yet -> pending" \
+assert "a run and no comment yet -> pending" \
     "$(with_veria "${RUNNING_SPEC}")" "${VERIA_ENTRY} | .signal" "check_run"
 
-assert "run QUEUED and no comment -> pending" \
-    "$(with_veria "$(veria_suites "$(run QUEUED "${V_STARTED}")")")" "${VERIA_ENTRY} | .signal" "check_run"
+assert "a run with no startedAt and no comment -> pending since null" \
+    "$(with_veria "$(veria_suites "$(run null)")")" "${VERIA_ENTRY} | [.signal, .since]" '["check_run",null]'
 
 assert "head line 'in progress' in lower case -> pending" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "$(veria_line "${HEAD_SHA}" "in progress")")")")")" \
@@ -642,7 +636,7 @@ assert "head line 'IN PROGRESS' in capitals -> pending" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "$(veria_line "${HEAD_SHA}" "IN PROGRESS")")")")")" \
     '.veria.state' "pending"
 
-assert "run IN_PROGRESS, only an older commit's line is done -> pending" \
+assert "a run, only an older commit's line is done -> pending" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "$(veria_line "${OTHER_SHA}" "1 new issue")")")")")" \
     '.veria.state' "pending"
 
@@ -689,55 +683,8 @@ assert "two Veria comments, the older in progress and the newer done -> done" \
         "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")" "${V_STARTED}")")")" \
     '.veria.state' "done"
 
-assert "run COMPLETED with no comment -> done" \
-    "$(with_veria "$(veria_suites "$(run COMPLETED "${V_STARTED}" SUCCESS)")")" \
-    "[.veria.state, ${VERIA_ENTRY}]" '["done",null]'
-
-assert "run COMPLETED after the head line was last edited to in progress -> done" \
-    "$(with_veria "$(veria_suites "$(run COMPLETED "${V_STARTED}" NEUTRAL 1 "2026-08-12T10:01:00Z")")" \
-        "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")" "2026-08-12T10:00:13Z")")")" \
-    '.veria.state' "done"
-
-assert "the head line edited to in progress in the second the run completed -> done" \
-    "$(with_veria "$(veria_suites "$(run COMPLETED "${V_STARTED}" NEUTRAL 1 "2026-08-12T10:01:00Z")")" \
-        "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")" "2026-08-12T10:01:00Z")")")" \
-    '.veria.state' "done"
-
-# A rerun at the same head can start after the run list was read. Veria then edits the line back to "In progress".
-assert "the head line edited to in progress after the newest run completed -> pending" \
-    "$(with_veria "$(veria_suites "$(run COMPLETED "${V_STARTED}" NEUTRAL 1 "2026-08-12T10:01:00Z")")" \
-        "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")" "2026-08-12T10:01:30Z")")")" \
-    "[.veria.state, (${VERIA_ENTRY} | .since)]" "[\"pending\",\"${V_STARTED}\"]"
-
-assert "a done head line and a QUEUED run with no startedAt -> pending" \
-    "$(with_veria "$(veria_suites "$(run QUEUED null)")" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")")")")" \
-    '.veria.state' "pending"
-
 assert "an unknown status word -> done" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "$(veria_line "${HEAD_SHA}" "Skipped")")")")")" \
-    '.veria.state' "done"
-
-# The newer run comes first in the array, so array position cannot stand in for databaseId.
-assert "newest run IN_PROGRESS beside an older COMPLETED run -> pending" \
-    "$(with_veria "$(veria_suites "$(run IN_PROGRESS "${V_NOW}" "" 2)" "$(run COMPLETED "${V_STARTED}" SKIPPED 1)")")" \
-    '.veria.state' "pending"
-
-assert "newest run COMPLETED beside an older IN_PROGRESS run -> done" \
-    "$(with_veria "$(veria_suites "$(run COMPLETED "${V_NOW}" SUCCESS 2)" "$(run IN_PROGRESS "${V_STARTED}" "" 1)")")" \
-    '.veria.state' "done"
-
-assert "a QUEUED rerun with no startedAt beside an older COMPLETED run -> pending" \
-    "$(with_veria "$(veria_suites "$(run COMPLETED "${V_STARTED}" SUCCESS 1)" "$(run QUEUED null "" 2)")")" \
-    '.veria.state' "pending"
-
-# A run with no startedAt is not the newest run for that reason. The later databaseId is.
-assert "an older run cancelled before it started beside a newer IN_PROGRESS run -> pending" \
-    "$(with_veria "$(veria_suites "$(run COMPLETED null CANCELLED 1)" "$(run IN_PROGRESS "${V_STARTED}" "" 2)")" \
-        "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")")")")" \
-    '.veria.state' "pending"
-
-assert "an older QUEUED run with no startedAt beside a newer COMPLETED run -> done" \
-    "$(with_veria "$(veria_suites "$(run QUEUED null "" 1)" "$(run COMPLETED "${V_STARTED}" SUCCESS 2)")")" \
     '.veria.state' "done"
 
 # Only a "### Reviews" list line with a status counts as the head's line.
@@ -768,77 +715,17 @@ assert "a list line that links an issue first and the head commit second -> pend
         "- [Unvalidated input](https://github.com/acme/widgets/pull/7#discussion_r1) in [\`${HEAD_SHA:0:7}\`](${HEAD_LINK}) for the default value")")")")" \
     '.veria.state' "pending"
 
-# A run that started before this PR opened or was last marked ready belongs to an
-# earlier review of the same commit, such as another PR at that SHA.
-OLD_RUN_SUITE="$(suite "${VERIA_APP}" "2026-08-12T09:00:00Z" "$(run COMPLETED "2026-08-12T09:00:10Z" SUCCESS)")"
-
-assert "a COMPLETED run from before the ready event, a minute after it -> pending since the ready event" \
-    "$(with_veria "$(jq -c -n --argjson s "${OLD_RUN_SUITE}" '{suites: [$s], ready_at: "2026-08-12T10:01:00Z"}')")" \
-    '.veria | [.state, .since]' '["pending","2026-08-12T10:01:00Z"]'
-
-assert "a COMPLETED run from before the PR opened, a minute after it -> pending since the PR opened" \
-    "$(with_veria "$(jq -c -n --argjson s "${OLD_RUN_SUITE}" '{suites: [$s], created_at: "2026-08-12T10:01:00Z"}')")" \
-    '.veria | [.state, .since]' '["pending","2026-08-12T10:01:00Z"]'
-
-assert "a COMPLETED run from before the ready event, six minutes after it -> not started" \
-    "$(with_veria "$(jq -c -n --argjson s "${OLD_RUN_SUITE}" '{suites: [$s], ready_at: "2026-08-12T09:56:00Z"}')")" \
-    '.veria.state' "not_started"
-
-assert "a COMPLETED run that started after the PR opened and the ready event -> done" \
-    "$(with_veria "$(jq -c -n --argjson s "$(veria_suites "$(run COMPLETED "${V_STARTED}" SUCCESS)")" \
-        '$s + {created_at: "2026-08-12T09:00:00Z", ready_at: "2026-08-12T10:00:05Z"}')")" \
-    '.veria.state' "done"
-
-assert "a run cancelled before it started that completed before the ready event -> pending since the ready event" \
-    "$(with_veria "$(jq -c -n --argjson s "$(suite "${VERIA_APP}" "2026-08-12T09:00:00Z" "$(run COMPLETED null CANCELLED 1 "2026-08-12T09:00:20Z")")" \
-        '{suites: [$s], ready_at: "2026-08-12T10:01:00Z"}')")" \
-    '.veria | [.state, .since]' '["pending","2026-08-12T10:01:00Z"]'
-
-assert "a run cancelled before it started that completed after the ready event -> done" \
-    "$(with_veria "$(jq -c -n --argjson s "$(suite "${VERIA_APP}" "${V_SUITE}" "$(run COMPLETED null CANCELLED 1 "${V_STARTED}")")" \
-        '{suites: [$s], ready_at: "2026-08-12T10:00:05Z"}')")" \
-    '.veria.state' "done"
-
-# Marking the PR ready again at the same head leaves the line of the earlier review in the comment.
-assert "a done head line from before the ready event and no run since -> pending since the ready event" \
-    "$(with_veria "$(jq -c -n --argjson s "${OLD_RUN_SUITE}" '{suites: [$s], ready_at: "2026-08-12T10:01:00Z"}')" \
-        "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")" "2026-08-12T09:05:00Z")")")" \
-    '.veria | [.state, .since]' '["pending","2026-08-12T10:01:00Z"]'
-
-assert "a done head line from before the PR opened and no run since -> pending" \
-    "$(with_veria "$(jq -c -n --argjson s "${OLD_RUN_SUITE}" '{suites: [$s], created_at: "2026-08-12T10:01:00Z"}')" \
-        "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")" "2026-08-12T09:05:00Z")")")" \
-    '.veria.state' "pending"
-
-assert "a done head line updated after the ready event and no run since -> done" \
-    "$(with_veria "$(jq -c -n --argjson s "${OLD_RUN_SUITE}" '{suites: [$s], ready_at: "2026-08-12T10:01:00Z"}')" \
-        "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")" "2026-08-12T10:01:30Z")")")" \
-    '.veria.state' "done"
+OLD_RUN_SUITE="$(suite "${VERIA_APP}" "2026-08-12T09:00:00Z" "$(run "2026-08-12T09:00:10Z")")"
 
 assert "empty history and only a run from before the PR opened -> Veria still applies" \
     "$(with_veria "$(jq -c -n --argjson s "${OLD_RUN_SUITE}" '{history: [], suites: [$s], created_at: "2026-08-12T10:01:00Z"}')")" \
     '.veria | [.state, .reason]' '["pending",null]'
 
-# A rerun at the same head starts a new run, and Veria edits the line to "In progress" a few seconds later.
-assert "a done head line last updated before the newest run started -> pending" \
-    "$(with_veria "$(veria_suites "$(run IN_PROGRESS "2026-08-12T10:01:00Z")")" \
-        "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")" "${V_STARTED}")")")" \
-    '.veria | [.state, .since]' '["pending","2026-08-12T10:01:00Z"]'
-
-assert "a done head line updated in the second the newest run started -> done" \
-    "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")" "${V_STARTED}")")")" \
-    '.veria.state' "done"
-
-assert "a COMPLETED run with Veria's name in another app's suite does not complete Veria's review" \
-    "$(with_veria "$(jq -c -n --argjson a "$(suite 15368 "${V_SUITE}" "$(run COMPLETED "${V_NOW}" SUCCESS)")" \
-        --argjson v "$(suite "${VERIA_APP}" "${V_SUITE}" "${IN_PROGRESS_RUN}")" '{suites: [$a, $v]}')")" \
-    '.veria.state' "pending"
-
 # The unfiltered checkSuites field holds only the earliest suite, here another app's.
 # Veria's suite and its run reach the jq only through veriaSuites.
 assert "Veria's run only in veriaSuites, its head line in progress -> pending since the run started" \
     "$(with_veria "$(jq -c -n --argjson a "$(suite 15368 "2026-08-12T09:55:00Z")" \
-        --argjson v "$(suite "${VERIA_APP}" "${V_SUITE}" "${IN_PROGRESS_RUN}")" '{suites: [$a, $v]}')" \
+        --argjson v "$(suite "${VERIA_APP}" "${V_SUITE}" "${HEAD_RUN}")" '{suites: [$a, $v]}')" \
         "$(jq -c -n --argjson c "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")")")" \
             '$c + {now: "2026-08-12T10:10:00Z"}')")" \
     "${VERIA_ENTRY}" \
@@ -848,7 +735,7 @@ assert "Veria's run only in veriaSuites, its head line in progress -> pending si
 REAL_HEAD="b6be0e5aceb8da6c3cc7d275c0d95a7e6250e9d4"
 REAL_BODY="$(jq -r -n '"### PR overview\n\nAll previously flagged issues have been addressed. No open security concerns remain on this pull request.\n\n**Fixed/addressed:** 18 · **PR risk:** 0/10\n\n### Reviews\n\n- [`b6be0e5`](https://github.com/PostHog/posthog-js/pull/6094/commits/b6be0e5aceb8da6c3cc7d275c0d95a7e6250e9d4) — 2 new issues, 1 fixed\n- [`6228f69`](https://github.com/PostHog/posthog-js/pull/6094/commits/6228f698451fa9d7856d8279f3e00df563ca6758) — 1 new issue\n- [`cdb8164`](https://github.com/PostHog/posthog-js/pull/6094/commits/cdb8164813ab0d57902702877803c5aefa2c1bc0) — 1 new issue"')"
 
-assert "the live posthog-js#6094 comment with its head run IN_PROGRESS -> done" \
+assert "the live posthog-js#6094 comment beside a run at its head -> done" \
     "$(with_veria "$(jq -c -n --arg h "${REAL_HEAD}" --argjson s "${RUNNING_SPEC}" '$s + {oid: $h}')" \
         "$(jq -c -n --arg h "${REAL_HEAD}" --argjson c "$(comments_json "$(veria_comment "${REAL_BODY}")")" '$c + {head_sha: $h}')")" \
     '.veria.state' "done"
@@ -856,6 +743,64 @@ assert "the live posthog-js#6094 comment with its head run IN_PROGRESS -> done" 
 assert "the live posthog-js#6094 comment at a head it has no line for -> pending" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "${REAL_BODY}")")")" \
     '.veria.state' "pending"
+
+# A check suite belongs to an app and a commit, so the head can carry a run from another PR at the
+# same SHA. A run never completes the review, whatever it reports.
+assert "a run and no comment, an hour later -> still pending" \
+    "$(with_veria "${RUNNING_SPEC}" '{"now": "2026-08-12T11:02:00Z"}')" \
+    '.veria | [.state, .since]' "[\"pending\",\"${V_STARTED}\"]"
+
+assert "two runs and head line 'In progress' -> pending since the later start" \
+    "$(with_veria "$(veria_suites "$(run "${V_NOW}")" "${HEAD_RUN}")" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")")")")" \
+    '.veria | [.state, .since]' "[\"pending\",\"${V_NOW}\"]"
+
+assert "a run and head line 'In progress' in a comment last updated before the run started -> pending" \
+    "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")" "${V_SUITE}")")")" \
+    '.veria.state' "pending"
+
+# The run list is read before the comments, so Veria can start a run and post its line between the two reads.
+assert "no run, head line 'In progress', six minutes after the anchor -> pending since null" \
+    "$(with_veria "$(veria_suites)" "$(jq -c -n --argjson c "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")")")" \
+        '$c + {now: "2026-08-12T10:06:00Z"}')")" \
+    "[.veria.state, (${VERIA_ENTRY} | .since), (.warnings | length)]" '["pending",null,0]'
+
+assert "no run, a done head line, six minutes after the anchor -> done" \
+    "$(with_veria "$(veria_suites)" "$(jq -c -n --argjson c "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")")")" \
+        '$c + {now: "2026-08-12T10:06:00Z"}')")" \
+    '[.veria.state, (.warnings | length)]' '["done",0]'
+
+# Veria reviewed the head commit once its line is done. A later run at the same commit does not reopen the review.
+assert "a done head line in a comment last updated before a run started -> done" \
+    "$(with_veria "$(veria_suites "$(run "${V_NOW}")")" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")" "${V_STARTED}")")")" \
+    '.veria.state' "done"
+
+assert "a done head line from before the ready event -> done" \
+    "$(with_veria "$(jq -c -n --argjson s "${RUNNING_SPEC}" '$s + {ready_at: "2026-08-12T10:01:00Z"}')" \
+        "$(comments_json "$(veria_comment "$(veria_body "${HEAD_DONE}")" "${V_STARTED}")")")" \
+    '.veria.state' "done"
+
+# Only the "### Reviews" section holds the head's line.
+assert "a bullet under ### PR overview whose first link is the head commit -> pending" \
+    "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(printf '%s\n' "### PR overview" "" \
+        "- [Latest commit](${HEAD_LINK}) updates the default value" "" "### Reviews" "" "$(veria_line "${OTHER_SHA}" "1 new issue")")")")")" \
+    '.veria.state' "pending"
+
+assert "a done head line under a heading after ### Reviews -> pending" \
+    "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(veria_body \
+        "$(veria_line "${OTHER_SHA}" "1 new issue")" "" "### Open issues (1)" "" "${HEAD_DONE}")")")")" \
+    '.veria.state' "pending"
+
+assert "a done head line in a comment with no ### Reviews heading -> pending" \
+    "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "${HEAD_DONE}")")")" \
+    '.veria.state' "pending"
+
+assert "a done head line under ### Reviews with CRLF line endings -> done" \
+    "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(printf '%s\r\n' "### Reviews" "" "${HEAD_DONE}")")")")" \
+    '.veria.state' "done"
+
+assert "a run with Veria's name in another app's suite is not Veria's run" \
+    "$(with_veria "$(jq -c -n --argjson a "$(suite 15368 "${V_SUITE}" "${HEAD_RUN}")" '{suites: [$a]}')" '{"now": "2026-08-12T10:06:00Z"}')" \
+    '.veria.state' "not_started"
 
 # Grace window: no Veria run at the head yet
 
@@ -926,7 +871,7 @@ assert "no suites and no ready event an hour later -> still pending" \
 # Head mismatch: a push landed between the REST read of the head and the query.
 
 assert "the query's head differs from head_sha -> pending since null" \
-    "$(with_veria "$(jq -c -n --arg o "${OTHER_SHA}" --argjson s "$(veria_suites "$(run COMPLETED "${V_STARTED}" SUCCESS)")" '$s + {oid: $o}')")" \
+    "$(with_veria "$(jq -c -n --arg o "${OTHER_SHA}" --argjson s "$(veria_suites "$(run "${V_STARTED}")")" '$s + {oid: $o}')")" \
     "[.veria.state, (${VERIA_ENTRY} | .since)]" '["pending",null]'
 
 # Ordering beside the other reviewers

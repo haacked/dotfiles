@@ -79,7 +79,7 @@ Initialize `ALERTED_APPROVAL_RUNS` to an empty set. It tracks the `run_id`s of a
 
 Initialize `NO_CHECKS_RETRY_SHA` to empty. Step 2's `no_checks` route uses it to give a fresh commit one grace retry before concluding a PR genuinely has no CI.
 
-Initialize `POLLED_SHA` to empty. Step 3 uses it to tell its first wait at a head from the later ones.
+Initialize `HEAD_SEEN_SHA` to empty. Step 3 uses it to time how long this run has watched the current head.
 
 ### Step 2: Check CI Status
 
@@ -114,7 +114,7 @@ Checks are still running. Report progress:
 
 Retain only the summary scalars from `CHECK_DATA` (status, total, passed, failed, pending), and whether `reviewer_checks` lists a check whose `state` is `QUEUED`, `IN_PROGRESS`, `WAITING`, `PENDING`, or `REQUESTED`. Discard the full JSON until status is `"completed"`.
 
-**While a reviewer check is running**, `sbd`'s `ci` wait and the `gh-events` `ci_completed` wait do not resolve when CI finishes, because both read every check on the PR head, Veria AI's included. Skip the wait that ends the turn below, and set `WAIT_SECONDS` to at most 60 for the blocking commands after it, so Step 2 reads the status about once a minute. Wait the same way on the first pass through this step at a head: when `CHECK_DATA.head_sha` differs from `POLLED_SHA`, set `POLLED_SHA` to it and treat a reviewer check as running. Veria AI registers its check about 15 seconds after a push or a ready flip, so the status read just before this step can come before that check exists.
+**While a reviewer check is running**, `sbd`'s `ci` wait and the `gh-events` `ci_completed` wait do not resolve when CI finishes, because both read every check on the PR head, Veria AI's included. Skip the wait that ends the turn below, and set `WAIT_SECONDS` to at most 60 for the blocking commands after it, so Step 2 reads the status about once a minute. Wait the same way for the first 300 seconds at a head: when `CHECK_DATA.head_sha` differs from `HEAD_SEEN_SHA`, set `HEAD_SEEN_SHA` to it and `HEAD_SEEN_AT` to the current time, and treat a reviewer check as running until 300 seconds after `HEAD_SEEN_AT`. Veria AI can register its check up to 300 seconds after a push or a ready flip, so until then a status read can come before that check exists.
 
 **Under Switchboard** (`SB_SESSION_ID` is set, `UNATTENDED` is `false`, no check has failed, and no reviewer check is running), hand the wait to `sbd` instead of sleeping, so the session stops while CI runs. An unattended run keeps the loop below, because its caller (such as `babysit-prs`) handles other PRs after this one returns and relies on `--timeout`. `sbd` resolves a `ci` wait as soon as any check fails, so once `failed` is above 0 the loop below is used as well:
 
@@ -153,7 +153,7 @@ The command registers a CI watch on the PR with the daemon. It exits 0 and print
 sleep 60
 ```
 
-**Check timeout:** Calculate elapsed time. If elapsed exceeds `TIMEOUT_MINUTES * 60` seconds, run Step 2's status check once more, because a wait that a reviewer check kept open ends without saying whether CI finished. When its `status` is no longer `"in_progress"`, route on it as Step 2 does. Otherwise tell the user "Timeout reached after $TIMEOUT_MINUTES minutes. $PENDING checks still pending." with the pending count from that read, and show the current check status. Stop.
+**Check timeout:** Calculate elapsed time. If elapsed exceeds `TIMEOUT_MINUTES * 60` seconds, run Step 2's status check once more, because a wait that a reviewer check kept open ends without saying whether CI finished. When it has no `status`, the read failed: tell the user "Timeout reached after $TIMEOUT_MINUTES minutes. CI could not be verified: " followed by its `error`, and stop. When its `status` is not `"in_progress"`, route on it as Step 2 does. Otherwise tell the user "Timeout reached after $TIMEOUT_MINUTES minutes. $PENDING checks still pending." with the pending count from that read, and show the current check status. Stop.
 
 Go back to **Step 2** to re-check status.
 

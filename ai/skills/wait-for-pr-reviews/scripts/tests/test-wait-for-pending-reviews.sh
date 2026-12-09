@@ -176,6 +176,14 @@ expect "an --interval with a leading zero is a decimal number of seconds" \
 expect "an --interval of a fraction of a second sleeps for it" \
   "$events_call${nl}sleep 0.5${nl}sleep 0.5${nl}exit 0" \
   "$(CASE_RECHECK=300 CASE_INTERVAL=0.5 CASE_SECOND_CHECK_FAILS=1 run_case missing 1)"
+CASE_RECHECK=60 CASE_INTERVAL=120s CASE_TIMEOUT=30 run_case missing 1 > /dev/null
+expect_sleep "an --interval with a seconds suffix still ends at the timeout" 'sleep 30' 'sleep 29'
+CASE_RECHECK=300 CASE_INTERVAL=20s run_case missing 1 > /dev/null
+expect_sleep "an --interval with a seconds suffix sleeps for that many seconds" 'sleep 20'
+for interval in 2m 1h abc 1e3 s; do
+  expect "an --interval of '$interval' is refused before any check" \
+    "exit 1" "$(CASE_INTERVAL="$interval" run_case missing 1; cat "$dir/checks" 2> /dev/null)"
+done
 
 echo "$passes passed, $failures failed"
 [[ $failures -eq 0 ]]

@@ -81,6 +81,13 @@ if [[ -z "$REPO" || -z "$PR_NUMBER" ]]; then
   exit 1
 fi
 
+# sleep_for_interval compares --interval with the wait budget as numbers. A value with another unit, such as 2m, would compare as text.
+if [[ ! "$INTERVAL" =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)s?$ ]]; then
+  echo "--interval takes a number of seconds: $INTERVAL" >&2
+  exit 1
+fi
+INTERVAL="${INTERVAL%s}"
+
 start_seconds=$SECONDS
 consecutive_failures=0
 fallback_logged=false

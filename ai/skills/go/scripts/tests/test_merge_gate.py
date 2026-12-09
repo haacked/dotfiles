@@ -120,8 +120,8 @@ VERIA_COMMENTED = "2026-11-04T11:20:00Z"
 SAME_SHORT_SHA = "a" * 7 + "c" * 33
 
 
-def veria_run(status="IN_PROGRESS", started=VERIA_STARTED, conclusion=None, run_id=1):
-    return {"name": VERIA_CHECK, "status": status, "conclusion": conclusion, "startedAt": started, "databaseId": run_id}
+def veria_run(started=VERIA_STARTED):
+    return {"name": VERIA_CHECK, "startedAt": started}
 
 
 def veria_repo(history=(1,), draft=False, fork=False, author="User", ready_at=None, oid=HEAD, runs=(), suite_at=VERIA_SUITE, veria_suite=True, first_suite_at=None, created_at=None):
@@ -920,13 +920,6 @@ class VeriaGateTest(MergeGateTest):
                 verdict = self.assert_merges(data, allow_pending_checks=allowed)
                 self.assert_no_veria_reason(verdict)
 
-    def test_veria_run_with_a_failed_conclusion_and_a_done_head_line_merges(self):
-        for state in ("FAILURE", "CANCELLED", "TIMED_OUT"):
-            with self.subTest(state=state):
-                repo = veria_repo(runs=[veria_run("COMPLETED", conclusion=state)])
-                data = with_veria(posthog_ready(), repo, veria_comment(veria_line("2 new issues, 1 fixed")), )
-                self.assert_merges(data)
-
     def test_actions_check_named_like_veria_refuses_without_pending_checks_allowed(self):
         data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")), checks=[ci_check_named_like_veria()])
         verdict = self.assert_refused(data, f"check {VERIA_CHECK} is IN_PROGRESS")
@@ -967,9 +960,22 @@ class VeriaGateTest(MergeGateTest):
                 else:
                     self.assert_merges(data)
 
-    def test_completed_veria_run_without_a_comment_merges(self):
-        repo = veria_repo(runs=[veria_run("COMPLETED", conclusion="SUCCESS")])
-        self.assert_merges(with_veria(posthog_ready(), repo))
+    def test_in_progress_head_line_refuses_beside_a_later_run_at_the_same_commit(self):
+        repo = veria_repo(runs=[veria_run(started="2026-11-04T11:10:03Z"), veria_run(started="2026-11-04T11:12:00Z")])
+        self.assert_veria_refused(with_veria(posthog_ready(), repo, veria_comment(veria_line("In progress"), updated="2026-11-04T11:10:04Z")))
+
+    def test_in_progress_head_line_refuses_whenever_the_comment_was_updated(self):
+        for updated in (VERIA_SUITE, VERIA_STARTED, VERIA_COMMENTED):
+            with self.subTest(updated=updated):
+                self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("In progress"), updated=updated)))
+
+    def test_in_progress_head_line_without_a_run_refuses_after_the_grace_window(self):
+        repo = veria_repo(suite_at=VERIA_SUITE)
+        self.assert_veria_refused(with_veria(posthog_ready(), repo, veria_comment(veria_line("In progress"))))
+
+    def test_head_commit_bullet_outside_the_reviews_section_refuses(self):
+        body = f"### PR overview\n\n- [Latest commit](https://github.com/PostHog/posthog/pull/7/commits/{HEAD}) updates the default value\n\n### Reviews\n\n{veria_line('1 new issue', OLD)}\n"
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(body=body)))
 
     def test_unknown_head_line_status_merges(self):
         self.assert_merges(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("Skipped"))))
@@ -1023,7 +1029,7 @@ class VeriaGateTest(MergeGateTest):
         for name, repo in (
             ("draft", veria_repo(draft=True, suite_at="2026-11-04T11:59:00Z")),
             ("fork", veria_repo(fork=True, veria_suite=False, first_suite_at="2026-11-04T11:59:00Z")),
-            ("bot author", veria_repo(author="Bot", runs=[veria_run("QUEUED", started=None)])),
+            ("bot author", veria_repo(author="Bot", runs=[veria_run(started=None)])),
         ):
             with self.subTest(name=name):
                 data = with_veria(posthog_ready(), repo)
@@ -1725,8 +1731,8 @@ ESCAPED_BODY = veria_body(
 PARITY_CASES = {
     "head line in progress": (RUNNING, [veria_comment(veria_line("In progress"))], "pending"),
     "head line done while the run is in progress": (RUNNING, [veria_comment(veria_line("2 new issues, 1 fixed"))], "done"),
-    "run completed without a comment": (veria_repo(runs=[veria_run("COMPLETED", conclusion="NEUTRAL")]), [], "done"),
-    "run in progress without a comment": (RUNNING, [], "pending"),
+    "run without a comment": (RUNNING, [], "pending"),
+    "run without a start time or a comment": (veria_repo(runs=[veria_run(started=None)]), [], "pending"),
     "only an older commit's line is done": (RUNNING, [veria_comment(veria_line("1 new issue", OLD))], "pending"),
     "short sha matches but the full sha differs": (RUNNING, [veria_comment(veria_line("No new issues", SAME_SHORT_SHA))], "pending"),
     "done line pasted by a person": (RUNNING, [veria_comment(veria_line("In progress"), updated=VERIA_STARTED), veria_comment(veria_line("1 new issue"), login="haacked", kind="User")], "pending"),
@@ -1737,9 +1743,10 @@ PARITY_CASES = {
     "CRLF line endings": (RUNNING, [veria_comment(body=veria_body(veria_line("In progress")).replace("\n", "\r\n"))], "pending"),
     "grace window expired": (veria_repo(suite_at=VERIA_SUITE), [], "not_started"),
     "ready event long before a head with no suite": (veria_repo(veria_suite=False, ready_at=REQUESTED), [], "pending"),
-    "completed run from before the PR opened": (veria_repo(runs=[veria_run("COMPLETED", conclusion="SUCCESS")], created_at=VERIA_COMMENTED), [], "not_started"),
-    "done line older than a rerun": (veria_repo(runs=[veria_run(started=VERIA_COMMENTED)]), [veria_comment(veria_line("No new issues"), updated=VERIA_STARTED)], "pending"),
-    "older run without a start time beside a running one": (veria_repo(runs=[veria_run("COMPLETED", started=None, conclusion="CANCELLED"), veria_run(run_id=2)]), [], "pending"),
+    "in-progress line without a run after the grace window": (veria_repo(suite_at=VERIA_SUITE), [veria_comment(veria_line("In progress"))], "pending"),
+    "run from before the PR opened": (veria_repo(runs=[veria_run()], created_at=VERIA_COMMENTED), [], "pending"),
+    "done line older than a run": (veria_repo(runs=[veria_run(started=VERIA_COMMENTED)]), [veria_comment(veria_line("No new issues"), updated=VERIA_STARTED)], "done"),
+    "head commit bullet outside the reviews section": (RUNNING, [veria_comment(body=f"### PR overview\n\n- [Latest commit](https://github.com/PostHog/posthog/pull/7/commits/{HEAD}) updates the default value\n\n### Reviews\n")], "pending"),
     "prose link to the head commit": (RUNNING, [veria_comment(f"See [the latest commit](https://github.com/PostHog/posthog/pull/7/commits/{HEAD}).", veria_line("1 new issue", OLD))], "pending"),
     "no suite and no ready event": (veria_repo(veria_suite=False), [], "pending"),
     "query head differs from the PR head": (veria_repo(oid=OLD, runs=[veria_run()]), [veria_comment(veria_line("1 new issue"))], "pending"),
@@ -1747,7 +1754,7 @@ PARITY_CASES = {
     "history of bot PRs only": (veria_repo(history=(0, 0), veria_suite=False), [], "not_applicable"),
     "draft": (veria_repo(draft=True, veria_suite=False), [], "not_applicable"),
     "fork": (veria_repo(fork=True, veria_suite=False), [], "not_applicable"),
-    "bot author": (veria_repo(author="Bot", runs=[veria_run("QUEUED", started=None)]), [], "not_applicable"),
+    "bot author": (veria_repo(author="Bot", runs=[veria_run(started=None)]), [], "not_applicable"),
 }
 
 

@@ -20,10 +20,11 @@
 #     linger until a human member reviews, which a bot never satisfies, so teams
 #     are excluded.
 #   - Veria AI: it reviews a ready PR after every push and keeps one overview
-#     comment whose line for each commit reads "In progress" until its review
-#     posts. Veria is pending at the head while its check run there is queued or
-#     in progress and that line is missing or in progress. It is also pending
-#     for 5 minutes after a push or a ready flip while no run exists yet. One
+#     comment. The line for each commit under its "### Reviews" heading reads
+#     "In progress" until its review posts. Veria is pending at the head while
+#     the head's line reads "In progress". With no line for the head, it is
+#     pending while the head has a Veria check run, and otherwise for 5 minutes
+#     after a push or a ready flip. A check run never ends the wait. One
 #     GraphQL query (helpers/veria.graphql) fetches whether the repo uses Veria,
 #     the PR's draft, fork, and author state, and the head's check suites.
 #
