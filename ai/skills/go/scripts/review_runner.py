@@ -163,9 +163,10 @@ def verify_directory(path, descriptor, label):
 def stop_process(process):
     if process is None:
         return
+    # macOS raises EPERM, not ESRCH, when the group holds only exited processes.
     try:
         os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return
     try:
         process.wait(timeout=3)
@@ -174,7 +175,7 @@ def stop_process(process):
     # The CLI can exit while its child processes remain in its process group.
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     process.wait()
 
