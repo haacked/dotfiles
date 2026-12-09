@@ -6,6 +6,10 @@
 #
 # Output: JSON with overall status, pass/fail counts, per-check details, and
 # any workflows awaiting maintainer approval (outside-contributor PRs).
+# reviewer_checks lists {name, state} for each check that checks-rollup.jq
+# marks reviewer: true (Veria AI's check run). Those checks are a reviewer, not
+# CI, so total, passed, failed, and pending leave them out. A PR whose only
+# check is a reviewer check reports no_checks.
 
 set -euo pipefail
 
@@ -40,7 +44,9 @@ pr_json=$(gh pr view "${pr_number}" \
 IFS=$'\t' read -r head_branch head_sha is_cross_repo < <(echo "${pr_json}" \
     | jq -r '[.headRefName // "", .headRefOid // "", (.isCrossRepository // false | tostring)] | @tsv')
 
-checks_json=$(echo "${pr_json}" | jq '.statusCheckRollup' | jq -f "${ROLLUP_JQ}")
+rollup_json=$(echo "${pr_json}" | jq '.statusCheckRollup' | jq -f "${ROLLUP_JQ}")
+checks_json=$(echo "${rollup_json}" | jq '[.[] | select(.reviewer | not)]')
+reviewer_checks=$(echo "${rollup_json}" | jq '[.[] | select(.reviewer) | {name, state}]')
 
 read -r total passed pending < <(echo "${checks_json}" | jq -r '[
     length,
@@ -89,7 +95,8 @@ awaiting_count=$(echo "${awaiting_checks}" | jq 'length')
 # gives `no_checks` one grace retry against the same head_sha before treating
 # it as final.
 if [[ "${total}" -eq 0 ]] && [[ "${awaiting_count}" -eq 0 ]]; then
-    jq -n --argjson is_cross_repo "${is_cross_repo}" --arg head_sha "${head_sha}" '{
+    jq -n --argjson is_cross_repo "${is_cross_repo}" --arg head_sha "${head_sha}" \
+        --argjson reviewer_checks "${reviewer_checks}" '{
     status: "no_checks",
     all_passed: false,
     total: 0,
@@ -100,7 +107,8 @@ if [[ "${total}" -eq 0 ]] && [[ "${awaiting_count}" -eq 0 ]]; then
     is_cross_repository: $is_cross_repo,
     head_sha: $head_sha,
     failed_checks: [],
-    awaiting_approval_checks: []
+    awaiting_approval_checks: [],
+    reviewer_checks: $reviewer_checks
   }'
     exit 0
 fi
@@ -173,6 +181,7 @@ jq -n \
     --arg head_sha "${head_sha}" \
     --argjson failed_checks "${failed_checks}" \
     --argjson awaiting_approval_checks "${awaiting_checks}" \
+    --argjson reviewer_checks "${reviewer_checks}" \
     '{
     status: $status,
     all_passed: $all_passed,
@@ -184,5 +193,6 @@ jq -n \
     is_cross_repository: $is_cross_repo,
     head_sha: $head_sha,
     failed_checks: $failed_checks,
-    awaiting_approval_checks: $awaiting_approval_checks
+    awaiting_approval_checks: $awaiting_approval_checks,
+    reviewer_checks: $reviewer_checks
   }'

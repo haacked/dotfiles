@@ -89,6 +89,8 @@ Record the current time with `date -u +%Y-%m-%dT%H:%M:%SZ` as `CHECK_TS`, then r
 
 Save the output as `CHECK_DATA`.
 
+`CHECK_DATA.reviewer_checks` lists `{name, state}` for Veria AI's check run. Veria is a reviewer, not CI, and its run can stay `IN_PROGRESS` for an hour after its review posts, so `status`, `all_passed`, the counts, and `failed_checks` leave it out. A PR whose only check is Veria's reports `no_checks`. Do not wait on a reviewer check or triage it.
+
 **Route based on status:**
 
 - If `awaiting_approval` is greater than 0: Go to **Step 6** (Awaiting Approval). Check this **first**, before every rule below. An outside-contributor (fork) PR can report `no_checks` or even `all_passed` in the rollup while its real CI sits gated behind your approval, so this must take precedence.

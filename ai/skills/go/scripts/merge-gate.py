@@ -3,16 +3,18 @@
 
 The gate is read-only. It never merges, comments, or labels anything. It prints one
 JSON verdict and exits 0 when the PR may merge, 3 when it may not, and 1 when the
-PR's state could not be read.
+PR's state could not be read. A Veria query that returns no repository or no pull
+request counts as a failed read.
 
 In every repository, the gate refuses when:
   - the PR is not open, is a draft, has a head other than --head, or targets a
     branch other than the repository's default branch;
   - GitHub does not report it MERGEABLE after one 30-second retry of UNKNOWN;
   - a check, deduplicated the way ci-monitor's checks-rollup.jq does, is not passing
-    or skipped. With --allow-pending-checks, a check that is still running also
-    passes when its state is QUEUED, IN_PROGRESS, WAITING, PENDING, REQUESTED, or
-    EXPECTED. checks-rollup.jq puts every unrecognized state, such as STARTUP_FAILURE
+    or skipped. checks-rollup.jq marks Veria AI's check run as a reviewer, not CI,
+    so the gate skips it in every check rule here. The Veria rule below covers it.
+    With --allow-pending-checks, a check that is still running also passes when its
+    state is QUEUED, IN_PROGRESS, WAITING, PENDING, REQUESTED, or EXPECTED. checks-rollup.jq puts every unrecognized state, such as STARTUP_FAILURE
     or STALE, in the pending bucket, so the gate reads the state and refuses those.
     checks-rollup.jq also keeps only the newest run of a check, so a running check
     still refuses when its newest finished run at the head did not pass or skip;
@@ -30,11 +32,16 @@ In every repository, the gate refuses when:
   - a person other than the author commented in an unresolved review thread, or
     replied in a bot's thread that was resolved;
   - feedback arrived after --addressed-at: a review that is neither an approval nor
-    stamphog's verdict, or a review comment from anyone but the author.
+    stamphog's verdict, or a review comment from anyone but the author;
+  - Veria AI is still reviewing the head, as wait-for-pr-reviews' pending-reviews.jq
+    decides from helpers/veria.graphql and the PR's conversation comments. The gate
+    does not refuse when Veria did not start a review of the head within the jq's
+    grace window, and it does not read the conclusion of Veria's check run.
 
 The verdict's address_again is true when a later address-pr-reviews pass could clear
 a refusal: feedback after --addressed-at, a ReviewHog round that finished late or
-not at all, or no --addressed-at.
+not at all, or no --addressed-at. Veria AI's COMMENTED review and its inline
+comments after --addressed-at count as feedback.
 
 The verdict's manual_merge is true when every reason is a person's conversation
 comment or review body. Rerunning /go cannot clear those reasons. A person has to
@@ -78,6 +85,7 @@ _CODE_OWNERS_SPEC = importlib.util.spec_from_file_location("code_owners", Path(_
 code_owners = importlib.util.module_from_spec(_CODE_OWNERS_SPEC)
 _CODE_OWNERS_SPEC.loader.exec_module(code_owners)
 PENDING_REVIEWS_JQ = SKILLS_DIR / "wait-for-pr-reviews" / "scripts" / "helpers" / "pending-reviews.jq"
+VERIA_QUERY = SKILLS_DIR / "wait-for-pr-reviews" / "scripts" / "helpers" / "veria.graphql"
 COPILOT_LOGINS = set(json.loads((SKILLS_DIR / "wait-for-pr-reviews" / "scripts" / "lib" / "copilot-logins.json").read_text()))
 # GitHub shows a deleted account's reviews and comments as "ghost", or with no user.
 DELETED_LOGINS = {"", "ghost"}
@@ -177,6 +185,7 @@ def normalize(raw):
             "state": c.get("state") or "",
             "bucket": c.get("bucket") or "",
             "after_failed_run": (c.get("name") or "", c.get("workflow") or "") in behind_failed_runs,
+            "reviewer": bool(c.get("reviewer")),
         }
         for c in raw["checks"]
     ]
@@ -248,6 +257,7 @@ def normalize(raw):
         ],
         "timeline": timeline,
         "threads": threads,
+        "veria_repo": raw["veria_repo"],
     }
 
 
@@ -317,19 +327,21 @@ def stamphog_approved(reviews, head_sha):
     return bool(at_head) and at_head[-1]["state"] == "APPROVED"
 
 
-def reviewhog_round(data):
-    """Return pending-reviews.jq's {requested_at, completed_at, triggers} for the latest ReviewHog round."""
+def pending_reviews_verdict(data):
+    """Return pending-reviews.jq's whole verdict, which the gate reads reviewhog and veria from."""
     verdict_input = {
         "head_sha": data["pr"]["head_sha"],
         "timeline": [],
         "reviews": [{key: r.get(key) for key in ("login", "type", "body", "commit_id", "submitted_at")} for r in data["reviews"]],
         "comments": [{key: c.get(key) for key in ("login", "type", "body", "created_at", "updated_at")} for c in data["issue_comments"]],
         "requested_users": [],
+        "veria_repo": data["veria_repo"],
+        "now": data["now"],
     }
     result = subprocess.run(["jq", "-f", str(PENDING_REVIEWS_JQ)], input=json.dumps(verdict_input), capture_output=True, text=True)
     if result.returncode != 0:
         raise GateError(f"{PENDING_REVIEWS_JQ.name} failed: {result.stderr.strip()}")
-    return json.loads(result.stdout)["reviewhog"]
+    return json.loads(result.stdout)
 
 
 def reviewhog_reasons(reviewhog, addressed_at):
@@ -404,6 +416,8 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
     if pr["mergeable"] != "MERGEABLE":
         reasons.append(f"GitHub reports the PR as {pr['mergeable'] or 'UNKNOWN'}, not MERGEABLE")
     for check in pr["checks"]:
+        if check["reviewer"]:
+            continue
         if check["bucket"] not in GREEN_CHECK_BUCKETS and not (allow_pending_checks and is_running(check)):
             earlier = ", and its last finished run at this head did not pass" if check["after_failed_run"] else ""
             reasons.append(f"check {check['name']} is {check['state'] or 'UNKNOWN'}{earlier}")
@@ -419,7 +433,10 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
     for review in latest_decisive_reviews(data["reviews"], author).values():
         if review["state"] == "CHANGES_REQUESTED":
             reasons.append(f"{review['login']} requested changes")
-    reviewhog = reviewhog_round(data)
+    pending_reviews = pending_reviews_verdict(data)
+    reviewhog, veria = pending_reviews["reviewhog"], pending_reviews["veria"]
+    if veria["state"] == "pending":
+        reasons.append(f"Veria AI is still reviewing {veria['head_sha']}")
     comment_reasons = unanswered_comment_reasons(data, author, head_sha, set(reviewhog["triggers"]))
     reasons += comment_reasons
     for thread in data["threads"]:
@@ -525,6 +542,8 @@ def checks_behind_a_failed_run(rollup):
     behind = set()
     for runs in groups.values():
         newest = max(runs, key=lambda run: run[0])[1]
+        if newest["reviewer"]:
+            continue
         finished = [run for run in runs if run[1]["state"] not in RUNNING_CHECK_STATES]
         if newest["state"] in RUNNING_CHECK_STATES and finished and max(finished, key=lambda run: run[0])[1]["bucket"] not in GREEN_CHECK_BUCKETS:
             behind.add((newest["name"], newest["workflow"]))
@@ -557,6 +576,20 @@ def fetch_code_owners(owner, name, number, base_branch):
     return pages, rules
 
 
+def fetch_veria_repo(owner, name, number):
+    """Return veria.graphql's data.repository, which pending-reviews.jq reads as veria_repo."""
+    # -f keeps owner and name strings, because -F would turn a numeric repository name into a number.
+    response = gh_json(
+        "api", "graphql",
+        "-f", f"query={VERIA_QUERY.read_text()}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
+    )
+    repository = (response.get("data") or {}).get("repository")
+    # pending-reviews.jq reads a null repository as a repo without Veria. A failed read therefore stops here.
+    if not repository or not repository.get("pullRequest"):
+        raise GateError(f"could not read Veria AI's state for {owner}/{name}#{number}")
+    return repository
+
+
 def fetch(pr_arg):
     pr = gh_json(
         "pr", "view", *([pr_arg] if pr_arg else []),
@@ -577,6 +610,7 @@ def fetch(pr_arg):
         "timeline": gh_pages(f"{base}/issues/{number}/timeline?per_page=100"),
         "threads": gh_graphql_pages(THREADS_QUERY, owner, name, number),
         "review_edits": gh_graphql_pages(REVIEW_EDITS_QUERY, owner, name, number),
+        "veria_repo": fetch_veria_repo(owner, name, number),
         # Only the PostHog policy reads code owners.
         "code_owners": fetch_code_owners(owner, name, number, pr.get("baseRefName") or "") if owner.lower() == "posthog" else None,
     }
@@ -597,6 +631,7 @@ def main(argv=None):
         if data["pr"]["state"] == "OPEN" and data["pr"]["mergeable"] == "UNKNOWN":
             time.sleep(MERGEABILITY_RETRY_SECONDS)
             data = normalize(fetch(args.pr))
+        data["now"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         verdict = decide(data, args.head, args.addressed_at, not args.no_reviewhog, args.allow_pending_checks)
     except (GateError, json.JSONDecodeError, KeyError, TypeError) as error:
         print(json.dumps({"merge": False, "error": str(error)}))
