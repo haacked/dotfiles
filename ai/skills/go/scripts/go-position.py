@@ -146,6 +146,11 @@ TEST_PLAN_OUTCOMES = {"skipped", "manual", "passed", "failed", "not-run"}
 MERGE_STATE_QUERY = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state isInMergeQueue } } }"
 
 
+def resumes_ancestry_stage(header):
+    stage = header.get("active-stage")
+    return stage in ANCESTRY_STAGES and header.get("next-action") == ANCESTRY_STAGES[stage]
+
+
 class InputError(Exception):
     pass
 
@@ -477,7 +482,7 @@ class Position:
         return "ci-started" in self.entries and not self.at_head("ci-started") and self.facts["ci_started_is_ancestor"]
 
     def resuming(self, stage):
-        return self.header.get("active-stage") == stage and self.header.get("next-action") == ANCESTRY_STAGES[stage]
+        return self.header.get("active-stage") == stage and resumes_ancestry_stage(self.header)
 
     def ci_repairs(self):
         if not (self.resuming("wait-for-ci") and not self.facts["dirty"] and self.moved_past_ci_started()):
@@ -659,8 +664,7 @@ def gather(root, after=None):
     facts["head_subject"] = subject
     facts["resolved"] = resolve(root, {sha_token(value) for value in entries.values() if re.fullmatch(r"[0-9a-f]{4,40}", sha_token(value))})
     ci_started = facts["resolved"].get(sha_token(entries.get("ci-started")))
-    next_action = state["header"].get("next-action")
-    if after is None and next_action and ANCESTRY_STAGES.get(stage) == next_action and ci_started:
+    if after is None and resumes_ancestry_stage(state["header"]) and ci_started:
         ancestry = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ci_started, head], capture_output=True, text=True)
         if ancestry.returncode not in (0, 1):
             raise InputError(f"could not tell whether ci-started is an ancestor of HEAD: {ancestry.stderr.strip()}")
