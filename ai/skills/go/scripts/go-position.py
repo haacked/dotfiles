@@ -476,21 +476,17 @@ class Position:
     def moved_past_ci_started(self):
         return "ci-started" in self.entries and not self.at_head("ci-started") and self.facts["ci_started_is_ancestor"]
 
+    def resuming(self, stage):
+        return self.header.get("active-stage") == stage and self.header.get("next-action") == ANCESTRY_STAGES[stage]
+
     def ci_repairs(self):
-        stage = self.header.get("active-stage")
-        if not (
-            stage == "wait-for-ci"
-            and ANCESTRY_STAGES.get(stage) == self.header.get("next-action")
-            and not self.facts["dirty"]
-            and self.moved_past_ci_started()
-        ):
+        if not (self.resuming("wait-for-ci") and not self.facts["dirty"] and self.moved_past_ci_started()):
             return None
         self.actions.append("run this script again after the bookkeeping")
         return self.result("Wait for CI", "repairs-bookkeeping", "HEAD moved past ci-started while Wait for CI watched CI, so the route may have committed a repair")
 
     def veria_step(self):
-        stage = self.header.get("active-stage")
-        if not (stage == "veria-review" and ANCESTRY_STAGES.get(stage) == self.header.get("next-action")):
+        if not self.resuming("veria-review"):
             return None
         if self.facts["dirty"]:
             self.handback.append("verify that the uncommitted edits came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and record nothing, so the position table sends HEAD back through review")

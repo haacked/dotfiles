@@ -1662,7 +1662,7 @@ class MainVeriaTest(FakeGhTest):
         self.assertEqual(len(jq_runs), 1)
 
 
-# Each case is (veria repository, Veria comments). The comment bodies hold the characters
+# Each case is (veria repository, Veria comments, the Veria state both paths must reach). The comment bodies hold the characters
 # JSON escapes and the line endings a body can carry, because the wait loop reads the body
 # through jq and the gate reads it through Python before both hand it to pending-reviews.jq.
 ESCAPED_BODY = veria_body(
@@ -1671,26 +1671,26 @@ ESCAPED_BODY = veria_body(
     veria_line("1 new issue"),
 )
 PARITY_CASES = {
-    "head line in progress": (RUNNING, [veria_comment(veria_line("In progress"))]),
-    "head line done while the run is in progress": (RUNNING, [veria_comment(veria_line("2 new issues, 1 fixed"))]),
-    "run completed without a comment": (veria_repo(runs=[veria_run("COMPLETED", conclusion="NEUTRAL")]), []),
-    "run in progress without a comment": (RUNNING, []),
-    "only an older commit's line is done": (RUNNING, [veria_comment(veria_line("1 new issue", OLD))]),
-    "short sha matches but the full sha differs": (RUNNING, [veria_comment(veria_line("No new issues", SAME_SHORT_SHA))]),
-    "done line pasted by a person": (RUNNING, [veria_comment(veria_line("In progress"), updated=VERIA_STARTED), veria_comment(veria_line("1 new issue"), login="haacked", kind="User")]),
-    "newer comment in progress beside an older done one": (RUNNING, [veria_comment(veria_line("In progress")), veria_comment(veria_line("1 new issue"), updated=VERIA_STARTED)]),
-    "first-state comment": (RUNNING, [veria_comment(body=f"### Reviews\n\n{veria_line('No new issues')}\n")]),
-    "unknown status word": (RUNNING, [veria_comment(veria_line("Skipped"))]),
-    "escaped characters in the body": (RUNNING, [veria_comment(body=ESCAPED_BODY)]),
-    "CRLF line endings": (RUNNING, [veria_comment(body=veria_body(veria_line("In progress")).replace("\n", "\r\n"))]),
-    "grace window expired": (veria_repo(suite_at=VERIA_SUITE), []),
-    "no suite and no ready event": (veria_repo(veria_suite=False), []),
-    "query head differs from the PR head": (veria_repo(oid=OLD, runs=[veria_run()]), [veria_comment(veria_line("1 new issue"))]),
-    "repo without Veria": (NO_VERIA, []),
-    "history of bot PRs only": (veria_repo(history=(0, 0), veria_suite=False), []),
-    "draft": (veria_repo(draft=True, veria_suite=False), []),
-    "fork": (veria_repo(fork=True, veria_suite=False), []),
-    "bot author": (veria_repo(author="Bot", runs=[veria_run("QUEUED", started=None)]), []),
+    "head line in progress": (RUNNING, [veria_comment(veria_line("In progress"))], "pending"),
+    "head line done while the run is in progress": (RUNNING, [veria_comment(veria_line("2 new issues, 1 fixed"))], "done"),
+    "run completed without a comment": (veria_repo(runs=[veria_run("COMPLETED", conclusion="NEUTRAL")]), [], "done"),
+    "run in progress without a comment": (RUNNING, [], "pending"),
+    "only an older commit's line is done": (RUNNING, [veria_comment(veria_line("1 new issue", OLD))], "pending"),
+    "short sha matches but the full sha differs": (RUNNING, [veria_comment(veria_line("No new issues", SAME_SHORT_SHA))], "pending"),
+    "done line pasted by a person": (RUNNING, [veria_comment(veria_line("In progress"), updated=VERIA_STARTED), veria_comment(veria_line("1 new issue"), login="haacked", kind="User")], "pending"),
+    "newer comment in progress beside an older done one": (RUNNING, [veria_comment(veria_line("In progress")), veria_comment(veria_line("1 new issue"), updated=VERIA_STARTED)], "pending"),
+    "first-state comment": (RUNNING, [veria_comment(body=f"### Reviews\n\n{veria_line('No new issues')}\n")], "done"),
+    "unknown status word": (RUNNING, [veria_comment(veria_line("Skipped"))], "done"),
+    "escaped characters in the body": (RUNNING, [veria_comment(body=ESCAPED_BODY)], "done"),
+    "CRLF line endings": (RUNNING, [veria_comment(body=veria_body(veria_line("In progress")).replace("\n", "\r\n"))], "pending"),
+    "grace window expired": (veria_repo(suite_at=VERIA_SUITE), [], "not_started"),
+    "no suite and no ready event": (veria_repo(veria_suite=False), [], "pending"),
+    "query head differs from the PR head": (veria_repo(oid=OLD, runs=[veria_run()]), [veria_comment(veria_line("1 new issue"))], "pending"),
+    "repo without Veria": (NO_VERIA, [], "not_applicable"),
+    "history of bot PRs only": (veria_repo(history=(0, 0), veria_suite=False), [], "not_applicable"),
+    "draft": (veria_repo(draft=True, veria_suite=False), [], "not_applicable"),
+    "fork": (veria_repo(fork=True, veria_suite=False), [], "not_applicable"),
+    "bot author": (veria_repo(author="Bot", runs=[veria_run("QUEUED", started=None)]), [], "not_applicable"),
 }
 
 
@@ -1698,13 +1698,15 @@ class WaitLoopAndGateParityTest(FakeGhTest):
     """check-pending-reviews.sh and merge-gate.py must reach the same Veria verdict from the same GitHub state."""
 
     def test_wait_loop_and_gate_agree_on_the_veria_verdict(self):
-        for name, (repo, comments) in PARITY_CASES.items():
+        for name, (repo, comments, expected) in PARITY_CASES.items():
             with self.subTest(case=name):
                 world = gh_world(repo, comments, [CI_PASSED, VERIA_NODE])
-                self.assertEqual(self.gate_veria(world), self.wait_loop_veria(world))
+                wait_loop = self.wait_loop_veria(world)
+                self.assertEqual(self.gate_veria(world), wait_loop)
+                self.assertEqual(wait_loop["state"], expected)
 
     def test_gate_refuses_exactly_when_the_wait_loop_reports_veria_pending(self):
-        for name, (repo, comments) in PARITY_CASES.items():
+        for name, (repo, comments, _) in PARITY_CASES.items():
             with self.subTest(case=name):
                 world = gh_world(repo, comments, [CI_PASSED, VERIA_NODE])
                 pending = self.wait_loop_veria(world)["state"] == "pending"
@@ -1713,7 +1715,7 @@ class WaitLoopAndGateParityTest(FakeGhTest):
                 self.assertEqual(refused, pending, verdict)
 
     def test_parity_cases_cover_every_veria_state(self):
-        states = {self.wait_loop_veria(gh_world(repo, comments))["state"] for repo, comments in PARITY_CASES.values()}
+        states = {expected for _, _, expected in PARITY_CASES.values()}
         self.assertEqual(states, {"pending", "done", "not_started", "not_applicable"})
 
 

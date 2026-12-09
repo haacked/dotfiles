@@ -706,6 +706,10 @@ assert "newest run COMPLETED beside an older IN_PROGRESS run -> done" \
     "$(with_veria "$(veria_suites "$(run COMPLETED "${V_NOW}" SUCCESS)" "$(run IN_PROGRESS "${V_STARTED}")")")" \
     '.veria.state' "done"
 
+assert "a QUEUED rerun with no startedAt beside an older COMPLETED run -> pending" \
+    "$(with_veria "$(veria_suites "$(run COMPLETED "${V_STARTED}" SUCCESS)" "$(run QUEUED null)")")" \
+    '.veria.state' "pending"
+
 assert "a COMPLETED run with Veria's name in another app's suite does not complete Veria's review" \
     "$(with_veria "$(jq -c -n --argjson a "$(suite 15368 "${V_SUITE}" "$(run COMPLETED "${V_NOW}" SUCCESS)")" \
         --argjson v "$(suite "${VERIA_APP}" "${V_SUITE}" "${IN_PROGRESS_RUN}")" '{suites: [$a, $v]}')")" \
