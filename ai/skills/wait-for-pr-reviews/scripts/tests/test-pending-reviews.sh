@@ -484,10 +484,12 @@ suite() {
         --args "$@"
 }
 
-# run '<startedAt or "null">' -> a check run named like Veria's
+# run '<startedAt or "null">' ['<completedAt>'] -> a check run named like Veria's, COMPLETED when it has a completedAt
 run() {
-    jq -c -n --arg check "${VERIA_CHECK}" --arg t "$1" \
-        '{name: $check, startedAt: (if $t == "null" then null else $t end)}'
+    jq -c -n --arg check "${VERIA_CHECK}" --arg t "$1" --arg completed "${2:-}" \
+        '{name: $check, startedAt: (if $t == "null" then null else $t end),
+          status: (if $completed == "" then "IN_PROGRESS" else "COMPLETED" end),
+          completedAt: (if $completed == "" then null else $completed end)}'
 }
 
 # veria_line '<full sha>' '<status>' -> one "### Reviews" line, with Veria's U+2014 separator
@@ -750,8 +752,16 @@ assert "a run and no comment, an hour later -> still pending" \
     "$(with_veria "${RUNNING_SPEC}" '{"now": "2026-08-12T11:02:00Z"}')" \
     '.veria | [.state, .since]' "[\"pending\",\"${V_STARTED}\"]"
 
-assert "two runs and head line 'In progress' -> pending since the later start" \
-    "$(with_veria "$(veria_suites "$(run "${V_NOW}")" "${HEAD_RUN}")" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")")")")" \
+assert "a COMPLETED run and no comment -> pending" \
+    "$(with_veria "$(veria_suites "$(run "${V_STARTED}" "${V_NOW}")")")" \
+    '.veria | [.state, .since]' "[\"pending\",\"${V_STARTED}\"]"
+
+assert "a COMPLETED run and only another commit's done line -> pending" \
+    "$(with_veria "$(veria_suites "$(run "${V_STARTED}" "${V_NOW}")")" "$(comments_json "$(veria_comment "$(veria_body "$(veria_line "${OTHER_SHA}" "1 new issue")")")")")" \
+    '.veria.state' "pending"
+
+assert "a later COMPLETED run beside an earlier one and head line 'In progress' -> pending since the later start" \
+    "$(with_veria "$(veria_suites "$(run "${V_NOW}" "2026-08-12T10:03:00Z")" "${HEAD_RUN}")" "$(comments_json "$(veria_comment "$(veria_body "${HEAD_IN_PROGRESS}")")")")" \
     '.veria | [.state, .since]' "[\"pending\",\"${V_NOW}\"]"
 
 assert "a run and head line 'In progress' in a comment last updated before the run started -> pending" \
@@ -797,6 +807,51 @@ assert "a done head line in a comment with no ### Reviews heading -> pending" \
 assert "a done head line under ### Reviews with CRLF line endings -> done" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(printf '%s\r\n' "### Reviews" "" "${HEAD_DONE}")")")")" \
     '.veria.state' "done"
+
+# A fenced code block shows its lines as text, so a heading or a head line inside one is not Veria's.
+OLD_DONE="$(veria_line "${OTHER_SHA}" "1 new issue")"
+
+# assert_body '<description>' '<expected veria.state>' '<body line>'...
+assert_body() {
+    local description="$1" expected="$2"
+    shift 2
+    assert "${description}" \
+        "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(printf '%s\n' "$@")")")")" \
+        '.veria.state' "${expected}"
+}
+
+assert_body "a fenced example holding ### Reviews and a done head line, the real section without one -> pending" pending \
+    "### PR overview" "" '```markdown' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
+assert_body "the same example in a ~~~ fence -> pending" pending \
+    "### PR overview" "" '~~~markdown' "### Reviews" "" "${HEAD_DONE}" '~~~' "" "### Reviews" "" "${OLD_DONE}"
+assert_body "a done head line fenced under the real ### Reviews -> pending" pending \
+    "### Reviews" "" "${OLD_DONE}" "" '```' "${HEAD_DONE}" '```'
+assert_body "a done head line after a fence that never closes -> pending" pending \
+    "### Reviews" "" '```' "${HEAD_DONE}"
+assert_body "a shorter fence line does not close a four-backtick fence -> pending" pending \
+    '````' '```' "### Reviews" "" "${HEAD_DONE}" '````' "" "### Reviews" "" "${OLD_DONE}"
+assert_body "a ~~~ line does not close a backtick fence -> pending" pending \
+    '```' '~~~' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
+assert_body "a backtick line does not close a ~~~ fence -> pending" pending \
+    '~~~' '```' "### Reviews" "" "${HEAD_DONE}" '~~~' "" "### Reviews" "" "${OLD_DONE}"
+assert_body "a fence line with text after it does not close the fence -> pending" pending \
+    '```' '``` js' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
+assert_body "a fence line indented four spaces does not close the fence -> pending" pending \
+    '```' '    ```' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
+assert_body "a done head line in a fence inside a list item -> pending" pending \
+    "### Reviews" "" "${OLD_DONE}" '- ```' "  ${HEAD_DONE}" '  ```'
+assert_body "a fence line behind a list marker is never closed -> pending" pending \
+    "### Reviews" "" "${OLD_DONE}" '- ```' '```' "${HEAD_DONE}"
+assert_body "a fence line behind a quote marker is never closed -> pending" pending \
+    "### Reviews" "" "${OLD_DONE}" '> ```' '```' "${HEAD_DONE}"
+assert_body "a backtick line with a backtick in its text is never closed -> pending" pending \
+    '```a`b' '```' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
+assert_body "a closed fence before the real ### Reviews with a done head line -> done" "done" \
+    "### PR overview" "" '```js' "const a = 1" '```' "" "### Reviews" "" "${HEAD_DONE}"
+assert_body "a longer fence line closes the fence -> done" "done" \
+    '~~~' "### Reviews" '~~~~~' "" "### Reviews" "" "${HEAD_DONE}"
+assert_body "a closed fence under ### Reviews before the done head line -> done" "done" \
+    "### Reviews" "" '```' "${OLD_DONE}" '```' "${HEAD_DONE}"
 
 assert "a run with Veria's name in another app's suite is not Veria's run" \
     "$(with_veria "$(jq -c -n --argjson a "$(suite 15368 "${V_SUITE}" "${HEAD_RUN}")" '{suites: [$a]}')" '{"now": "2026-08-12T10:06:00Z"}')" \

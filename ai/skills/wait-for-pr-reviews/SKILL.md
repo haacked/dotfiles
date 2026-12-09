@@ -31,7 +31,7 @@ Comment processing also requires the installed `address-pr-reviews` skill and it
 
 ## Your Task
 
-Run `date -u +%Y-%m-%dT%H:%M:%SZ` just before each `address-pr-reviews` call and just before Step 2's pending check. End every exit path with `last address pass started: <time>`, using the last call's time, or the pending check's time when no call ran. When the last call failed before it read the PR's review comments, end with `last address pass started: none` instead, even when an earlier call read them, because a review that landed after the earlier call is unread. `go` records the time as the point after which feedback is unaddressed.
+Run `date -u +%Y-%m-%dT%H:%M:%SZ` just before each `address-pr-reviews` call and just before Step 2's pending check. End every exit path with `last address pass started: <time>`, using the last call's time, or the pending check's time when no call ran. When the last call failed before it read the PR's review comments, end with `last address pass started: none` instead, even when an earlier call read them, because a review that landed after the earlier call is unread. End with `none` as well when the last call read a review comment and neither fixed it, dismissed it, nor drafted a reply to it, as when it holds a fix for the user, skips a file that carries edits it did not make, or the user picks only some of the fixes. A time would tell `go` that the comment was addressed. `go` records the time as the point after which feedback is unaddressed.
 
 ### Step 1: Parse flags and detect PR
 

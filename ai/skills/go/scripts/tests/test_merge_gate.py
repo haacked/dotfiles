@@ -120,8 +120,8 @@ VERIA_COMMENTED = "2026-11-04T11:20:00Z"
 SAME_SHORT_SHA = "a" * 7 + "c" * 33
 
 
-def veria_run(started=VERIA_STARTED):
-    return {"name": VERIA_CHECK, "startedAt": started}
+def veria_run(started=VERIA_STARTED, completed=None):
+    return {"name": VERIA_CHECK, "startedAt": started, "status": "COMPLETED" if completed else "IN_PROGRESS", "completedAt": completed}
 
 
 def veria_repo(history=(1,), draft=False, fork=False, author="User", ready_at=None, oid=HEAD, runs=(), suite_at=VERIA_SUITE, veria_suite=True, first_suite_at=None, created_at=None):
@@ -154,6 +154,7 @@ def veria_repo(history=(1,), draft=False, fork=False, author="User", ready_at=No
 
 NO_VERIA = veria_repo(history=(), veria_suite=False)
 RUNNING = veria_repo(runs=[veria_run()])
+COMPLETED_RUN = veria_repo(runs=[veria_run(completed="2026-11-04T11:15:00Z")])
 
 
 def veria_line(status, sha=HEAD):
@@ -166,6 +167,11 @@ def veria_body(*lines):
 
 def veria_comment(*lines, updated=VERIA_COMMENTED, login=VERIA_LOGIN, kind="Bot", body=None):
     return {"login": login, "type": kind, "body": body if body is not None else veria_body(*lines), "created_at": VERIA_SUITE, "updated_at": updated}
+
+
+def fenced_example(fence="```"):
+    """Return an overview body whose fenced example holds a done head line, while the real section lists an older commit."""
+    return f"### PR overview\n\n{fence}markdown\n### Reviews\n\n{veria_line('1 new issue')}\n{fence}\n\n### Reviews\n\n{veria_line('1 new issue', OLD)}\n"
 
 
 def ci_check_named_like_veria(state="IN_PROGRESS", bucket="pending"):
@@ -961,8 +967,18 @@ class VeriaGateTest(MergeGateTest):
                     self.assert_merges(data)
 
     def test_in_progress_head_line_refuses_beside_a_later_run_at_the_same_commit(self):
-        repo = veria_repo(runs=[veria_run(started="2026-11-04T11:10:03Z"), veria_run(started="2026-11-04T11:12:00Z")])
+        repo = veria_repo(runs=[veria_run(started="2026-11-04T11:10:03Z"), veria_run(started="2026-11-04T11:12:00Z", completed="2026-11-04T11:13:00Z")])
         self.assert_veria_refused(with_veria(posthog_ready(), repo, veria_comment(veria_line("In progress"), updated="2026-11-04T11:10:04Z")))
+
+    def test_completed_run_without_a_head_line_refuses(self):
+        for name, comments in (("no comment", []), ("only an older commit's line", [veria_comment(veria_line("1 new issue", OLD))])):
+            with self.subTest(name=name):
+                self.assert_veria_refused(with_veria(posthog_ready(), COMPLETED_RUN, *comments))
+
+    def test_done_head_line_inside_a_fenced_example_refuses(self):
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(body=fenced_example(fence))))
 
     def test_in_progress_head_line_refuses_whenever_the_comment_was_updated(self):
         for updated in (VERIA_SUITE, VERIA_STARTED, VERIA_COMMENTED):
@@ -1732,6 +1748,9 @@ PARITY_CASES = {
     "head line in progress": (RUNNING, [veria_comment(veria_line("In progress"))], "pending"),
     "head line done while the run is in progress": (RUNNING, [veria_comment(veria_line("2 new issues, 1 fixed"))], "done"),
     "run without a comment": (RUNNING, [], "pending"),
+    "completed run without a comment": (COMPLETED_RUN, [], "pending"),
+    "completed run beside an in-progress head line": (COMPLETED_RUN, [veria_comment(veria_line("In progress"))], "pending"),
+    "done head line inside a fenced example": (RUNNING, [veria_comment(body=fenced_example())], "pending"),
     "run without a start time or a comment": (veria_repo(runs=[veria_run(started=None)]), [], "pending"),
     "only an older commit's line is done": (RUNNING, [veria_comment(veria_line("1 new issue", OLD))], "pending"),
     "short sha matches but the full sha differs": (RUNNING, [veria_comment(veria_line("No new issues", SAME_SHORT_SHA))], "pending"),
