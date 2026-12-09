@@ -144,15 +144,18 @@ while true; do
   if verdict=$("$CHECK_SCRIPT" "$REPO" "$PR_NUMBER"); then
     consecutive_failures=0
     last_verdict="$verdict"
-    recheck=$RECHECK
-    if echo "$verdict" | jq -e 'any(.pending[]; .signal == "check_run")' >/dev/null; then
+    # read treats a run of tabs as one separator. The reviewer list, which can be empty, therefore comes last.
+    IFS=$'\t' read -r pending_count veria_pending reviewers < <(jq -r \
+      '[(.pending | length), any(.pending[]; .signal == "check_run"), ([.pending[].reviewer] | join(", "))] | @tsv' <<< "$verdict")
+    if [[ "$veria_pending" == true ]]; then
       recheck=$((RECHECK < 60 ? RECHECK : 60))
+    else
+      recheck=$RECHECK
     fi
-    if [[ "$(echo "$verdict" | jq '.pending | length')" -eq 0 ]]; then
+    if [[ "$pending_count" -eq 0 ]]; then
       echo "$verdict"
       exit 0
     fi
-    reviewers=$(echo "$verdict" | jq -r '[.pending[].reviewer] | join(", ")')
     log_info "Waiting on ${reviewers}… (${elapsed}s/${TIMEOUT}s)" >&2
   else
     consecutive_failures=$((consecutive_failures + 1))

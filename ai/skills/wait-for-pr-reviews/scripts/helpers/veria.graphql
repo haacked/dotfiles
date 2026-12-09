@@ -7,7 +7,7 @@ query($owner: String!, $name: String!, $number: Int!) {
             commit {
               checkSuites(first: 10, filterBy: {appId: 1723776}) {
                 nodes {
-                  checkRuns(first: 5, filterBy: {checkName: "Veria AI - PR Review", status: COMPLETED}) {
+                  checkRuns(first: 1, filterBy: {checkName: "Veria AI - PR Review", status: COMPLETED}) {
                     totalCount
                   }
                 }
@@ -22,7 +22,6 @@ query($owner: String!, $name: String!, $number: Int!) {
       isCrossRepository
       author {
         __typename
-        login
       }
       timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) {
         nodes {
@@ -42,7 +41,6 @@ query($owner: String!, $name: String!, $number: Int!) {
                   nodes {
                     name
                     status
-                    conclusion
                     startedAt
                   }
                 }

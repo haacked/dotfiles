@@ -66,7 +66,7 @@ def base_data(owner="PostHog"):
             "author": "haacked",
             "review_decision": "",
             "mergeable": "MERGEABLE",
-            "checks": [{"name": "tests", "state": "SUCCESS", "bucket": "pass", "after_failed_run": False, "reviewer": False}, {"name": "lint", "state": "SKIPPED", "bucket": "skipping", "after_failed_run": False, "reviewer": False}],
+            "checks": [{"name": "tests", "state": "SUCCESS", "bucket": "pass", "after_failed_run": False}, {"name": "lint", "state": "SKIPPED", "bucket": "skipping", "after_failed_run": False}],
             "review_requests": [],
             "code_owners": [],
             "code_owners_pending": [],
@@ -106,7 +106,7 @@ NOT_GREEN_BUCKETS = ("fail", "cancel", "", "weird")
 
 def with_check(bucket, state, name="build"):
     data = posthog_ready()
-    data["pr"]["checks"].append({"name": name, "state": state, "bucket": bucket, "after_failed_run": False, "reviewer": False})
+    data["pr"]["checks"].append({"name": name, "state": state, "bucket": bucket, "after_failed_run": False})
     return data
 
 
@@ -167,8 +167,12 @@ def veria_comment(*lines, updated=VERIA_COMMENTED, login=VERIA_LOGIN, kind="Bot"
     return {"login": login, "type": kind, "body": body if body is not None else veria_body(*lines), "created_at": VERIA_SUITE, "updated_at": updated}
 
 
-def veria_check(state="IN_PROGRESS", bucket="pending", reviewer=True):
-    return {"name": VERIA_CHECK, "state": state, "bucket": bucket, "after_failed_run": False, "reviewer": reviewer}
+def ci_check_named_like_veria(state="IN_PROGRESS", bucket="pending"):
+    return {"name": VERIA_CHECK, "state": state, "bucket": bucket, "after_failed_run": False}
+
+
+def veria_node(status="IN_PROGRESS", conclusion=None):
+    return {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "", "status": status, "conclusion": conclusion, "startedAt": "2026-11-04T09:00:00Z"}
 
 
 def with_veria(data, repo, *comments, checks=()):
@@ -263,7 +267,7 @@ class CommonRulesTest(MergeGateTest):
 
     def test_failed_check_beside_a_pending_check_is_refused_when_pending_checks_are_allowed(self):
         data = with_check("pending", "IN_PROGRESS")
-        data["pr"]["checks"].append({"name": "e2e", "state": "FAILURE", "bucket": "fail", "after_failed_run": False, "reviewer": False})
+        data["pr"]["checks"].append({"name": "e2e", "state": "FAILURE", "bucket": "fail", "after_failed_run": False})
         verdict = self.assert_refused(data, "check e2e is FAILURE", allow_pending_checks=True)
         self.assert_no_reason(verdict, "check build is")
 
@@ -897,77 +901,66 @@ class VeriaGateTest(MergeGateTest):
     def test_veria_pending_at_head_refuses_in_every_policy(self):
         for policy, ready in READY_DATA.items():
             with self.subTest(policy=policy):
-                data = with_veria(ready(), RUNNING, veria_comment(veria_line("In progress")), checks=[veria_check()])
+                data = with_veria(ready(), RUNNING, veria_comment(veria_line("In progress")))
                 self.assert_veria_refused(data)
 
     def test_veria_pending_at_head_refuses_when_pending_checks_are_allowed(self):
-        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("In progress")), checks=[veria_check()])
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("In progress")))
         verdict = self.assert_veria_refused(data, allow_pending_checks=True)
         self.assert_no_reason(verdict, f"check {VERIA_CHECK}")
 
     def test_veria_run_without_a_comment_refuses(self):
-        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, checks=[veria_check()]))
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING))
 
     def test_stuck_veria_check_with_a_done_head_line_merges(self):
         for allowed in (False, True):
             with self.subTest(allow_pending_checks=allowed):
-                data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")), checks=[veria_check()])
+                data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")))
                 verdict = self.assert_merges(data, allow_pending_checks=allowed)
                 self.assert_no_veria_reason(verdict)
 
-    def test_reviewer_check_in_every_unfinished_state_does_not_refuse(self):
-        for state in (*RUNNING_STATES, *NOT_RUNNING_PENDING_STATES):
-            with self.subTest(state=state):
-                data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("No new issues")), checks=[veria_check(state)])
-                self.assert_merges(data)
-
-    def test_veria_check_with_a_failed_conclusion_and_a_done_head_line_merges(self):
-        for state, bucket in (("FAILURE", "fail"), ("CANCELLED", "cancel"), ("TIMED_OUT", "fail")):
+    def test_veria_run_with_a_failed_conclusion_and_a_done_head_line_merges(self):
+        for state in ("FAILURE", "CANCELLED", "TIMED_OUT"):
             with self.subTest(state=state):
                 repo = veria_repo(runs=[veria_run("COMPLETED", conclusion=state)])
-                data = with_veria(posthog_ready(), repo, veria_comment(veria_line("2 new issues, 1 fixed")), checks=[veria_check(state, bucket)])
+                data = with_veria(posthog_ready(), repo, veria_comment(veria_line("2 new issues, 1 fixed")), )
                 self.assert_merges(data)
 
     def test_actions_check_named_like_veria_refuses_without_pending_checks_allowed(self):
-        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")), checks=[veria_check(reviewer=False)])
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")), checks=[ci_check_named_like_veria()])
         verdict = self.assert_refused(data, f"check {VERIA_CHECK} is IN_PROGRESS")
         self.assert_no_veria_reason(verdict)
 
     def test_failed_actions_check_named_like_veria_refuses_when_pending_checks_are_allowed(self):
-        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")), checks=[veria_check("FAILURE", "fail", reviewer=False)])
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")), checks=[ci_check_named_like_veria("FAILURE", "fail")])
         self.assert_refused(data, f"check {VERIA_CHECK} is FAILURE", allow_pending_checks=True)
-
-    def test_reviewer_check_does_not_hide_a_failing_ci_check(self):
-        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")), checks=[veria_check()])
-        data["pr"]["checks"].append({"name": "e2e", "state": "FAILURE", "bucket": "fail", "after_failed_run": False, "reviewer": False})
-        self.assert_refused(data, "check e2e is FAILURE", allow_pending_checks=True)
 
     def test_head_line_in_progress_while_an_older_line_is_done_refuses(self):
         comment = veria_comment(veria_line("1 new issue", OLD), veria_line("In progress"))
-        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, comment, checks=[veria_check()]))
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, comment))
 
     def test_only_an_older_commits_line_done_refuses(self):
-        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue", OLD)), checks=[veria_check()]))
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue", OLD))))
 
     def test_line_whose_short_sha_matches_the_head_but_not_its_full_sha_refuses(self):
-        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue", SAME_SHORT_SHA)), checks=[veria_check()]))
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue", SAME_SHORT_SHA))))
 
     def test_done_head_line_from_a_person_or_another_bot_refuses(self):
         for login, kind in (("haacked", "User"), (VERIA_LOGIN, "User"), ("github-actions[bot]", "Bot")):
             with self.subTest(login=login, kind=kind):
                 comments = [veria_comment(veria_line("In progress"), updated=VERIA_STARTED), veria_comment(veria_line("1 new issue"), login=login, kind=kind)]
-                data = with_veria(posthog_ready(), RUNNING, *comments, checks=[veria_check()])
+                data = with_veria(posthog_ready(), RUNNING, *comments)
                 self.assert_veria_refused(data)
 
     def test_newer_veria_comment_in_progress_beside_an_older_done_one_refuses(self):
         comments = [veria_comment(veria_line("In progress"), updated=VERIA_COMMENTED), veria_comment(veria_line("1 new issue"), updated=VERIA_STARTED)]
-        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, *comments, checks=[veria_check()]))
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, *comments))
 
     def test_first_state_comment_with_only_reviews_heading_is_read(self):
         for status, refuses in (("In progress", True), ("No new issues", False)):
             with self.subTest(status=status):
                 body = f"### Reviews\n\n{veria_line(status)}\n"
-                data = with_veria(posthog_ready(), RUNNING, veria_comment(body=body), checks=[veria_check()])
+                data = with_veria(posthog_ready(), RUNNING, veria_comment(body=body))
                 if refuses:
                     self.assert_veria_refused(data)
                 else:
@@ -975,10 +968,10 @@ class VeriaGateTest(MergeGateTest):
 
     def test_completed_veria_run_without_a_comment_merges(self):
         repo = veria_repo(runs=[veria_run("COMPLETED", conclusion="SUCCESS")])
-        self.assert_merges(with_veria(posthog_ready(), repo, checks=[veria_check("SUCCESS", "pass")]))
+        self.assert_merges(with_veria(posthog_ready(), repo))
 
     def test_unknown_head_line_status_merges(self):
-        self.assert_merges(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("Skipped")), checks=[veria_check()]))
+        self.assert_merges(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("Skipped"))))
 
     def test_query_head_other_than_the_pr_head_refuses(self):
         repo = veria_repo(oid=OLD, runs=[veria_run()])
@@ -1069,7 +1062,7 @@ class SharedRulesTest(unittest.TestCase):
         self.assertEqual(verdict["veria"], {"state": "pending", "reason": None, "head_sha": HEAD, "since": VERIA_STARTED})
 
     def test_pending_reviews_jq_runs_once_per_decision(self):
-        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("In progress")), checks=[veria_check()])
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("In progress")))
         real_run = subprocess.run
         jq_runs = []
 
@@ -1172,9 +1165,9 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual(
             sorted(data["pr"]["checks"], key=lambda c: c["name"]),
             [
-                {"name": "ci/legacy", "state": "PENDING", "bucket": "pending", "after_failed_run": False, "reviewer": False},
-                {"name": "slow", "state": "IN_PROGRESS", "bucket": "pending", "after_failed_run": False, "reviewer": False},
-                {"name": "tests", "state": "SUCCESS", "bucket": "pass", "after_failed_run": False, "reviewer": False},
+                {"name": "ci/legacy", "state": "PENDING", "bucket": "pending", "after_failed_run": False},
+                {"name": "slow", "state": "IN_PROGRESS", "bucket": "pending", "after_failed_run": False},
+                {"name": "tests", "state": "SUCCESS", "bucket": "pass", "after_failed_run": False},
             ],
         )
         self.assertEqual(data["pr"]["review_requests"], [{"login": "core", "type": "Team"}, {"login": "copilot-pull-request-reviewer", "type": "Bot"}])
@@ -1200,7 +1193,7 @@ class NormalizeTest(unittest.TestCase):
 
     def test_rerun_green_check_replaces_its_failed_run(self):
         data = normalized(raw_gh_output(ROLLUP[:2]))
-        self.assertEqual(data["pr"]["checks"], [{"name": "tests", "state": "SUCCESS", "bucket": "pass", "after_failed_run": False, "reviewer": False}])
+        self.assertEqual(data["pr"]["checks"], [{"name": "tests", "state": "SUCCESS", "bucket": "pass", "after_failed_run": False}])
 
     def test_running_check_with_an_earlier_failed_run_refuses_when_pending_checks_are_allowed(self):
         for conclusion in ("FAILURE", "CANCELLED"):
@@ -1301,21 +1294,23 @@ class NormalizeTest(unittest.TestCase):
         raw["veria_repo"] = RUNNING
         self.assertEqual(merge_gate.normalize(raw)["veria_repo"], RUNNING)
 
-    def test_normalize_marks_only_veria_check_runs_as_reviewers(self):
+    def test_normalize_leaves_veria_check_runs_out(self):
         rollup = [
             {"__typename": "CheckRun", "name": "tests", "workflowName": "CI", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-11-04T09:00:00Z"},
-            {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "", "status": "IN_PROGRESS", "conclusion": None, "startedAt": "2026-11-04T09:00:00Z"},
+            veria_node(),
         ]
         checks = merge_gate.normalize(raw_gh_output(rollup))["pr"]["checks"]
-        self.assertEqual({c["name"]: c["reviewer"] for c in checks}, {"tests": False, VERIA_CHECK: True})
+        self.assertEqual([c["name"] for c in checks], ["tests"])
 
-    def test_veria_rerun_after_a_failed_run_is_not_behind_a_failed_run(self):
+    def test_veria_rerun_after_a_failed_run_does_not_mark_a_status_named_like_veria(self):
+        # The StatusContext's (name, workflow) key matches the key of Veria's check run.
         rollup = [
             {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-11-04T08:00:00Z"},
-            {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "", "status": "IN_PROGRESS", "conclusion": None, "startedAt": "2026-11-04T09:00:00Z"},
+            veria_node(),
+            {"__typename": "StatusContext", "context": VERIA_CHECK, "state": "PENDING", "startedAt": "2026-11-04T09:00:00Z"},
         ]
         checks = merge_gate.normalize(raw_gh_output(rollup))["pr"]["checks"]
-        self.assertEqual(checks, [{"name": VERIA_CHECK, "state": "IN_PROGRESS", "bucket": "pending", "after_failed_run": False, "reviewer": True}])
+        self.assertEqual(checks, [{"name": VERIA_CHECK, "state": "PENDING", "bucket": "pending", "after_failed_run": False}])
 
     def normalized_veria(self, rollup, repo, *comments):
         raw = mergeable_raw(rollup)
@@ -1337,6 +1332,22 @@ class NormalizeTest(unittest.TestCase):
                     data = self.normalized_veria(rollup, RUNNING, veria_comment(veria_line("1 new issue")))
                     verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=allowed)
                     self.assertTrue(verdict["merge"], verdict["reasons"])
+
+    def test_normalized_veria_check_in_every_unfinished_or_failed_state_does_not_refuse(self):
+        nodes = [veria_node(state) for state in (*RUNNING_STATES, *NOT_RUNNING_PENDING_STATES)]
+        nodes += [veria_node("COMPLETED", conclusion) for conclusion in ("FAILURE", "CANCELLED", "TIMED_OUT")]
+        for node in nodes:
+            with self.subTest(status=node["status"], conclusion=node["conclusion"]):
+                data = self.normalized_veria([*ROLLUP[:2], node], RUNNING, veria_comment(veria_line("No new issues")))
+                self.assertEqual([c["name"] for c in data["pr"]["checks"]], ["tests"])
+                verdict = merge_gate.decide(data, HEAD, ADDRESSED, True)
+                self.assertTrue(verdict["merge"], verdict["reasons"])
+
+    def test_normalized_veria_check_does_not_hide_a_failing_ci_check(self):
+        e2e = {"__typename": "CheckRun", "name": "e2e", "workflowName": "CI", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-11-04T09:00:00Z"}
+        data = self.normalized_veria([*ROLLUP[:2], veria_node(), e2e], RUNNING, veria_comment(veria_line("1 new issue")))
+        verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
+        self.assertEqual([r for r in verdict["reasons"] if r.startswith("check ")], ["check e2e is FAILURE"])
 
     def test_normalized_veria_check_still_reviewing_refuses_with_the_veria_reason(self):
         rollup = [*ROLLUP[:2], {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "", "status": "IN_PROGRESS", "conclusion": None, "startedAt": "2026-11-04T09:00:00Z"}]

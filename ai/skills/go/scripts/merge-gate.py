@@ -12,7 +12,7 @@ In every repository, the gate refuses when:
   - GitHub does not report it MERGEABLE after one 30-second retry of UNKNOWN;
   - a check, deduplicated the way ci-monitor's checks-rollup.jq does, is not passing
     or skipped. checks-rollup.jq marks Veria AI's check run as a reviewer, not CI,
-    so the gate skips it in every check rule here. The Veria rule below covers it.
+    so the gate leaves it out of the checks it reads. The Veria rule below covers it.
     With --allow-pending-checks, a check that is still running also passes when its
     state is QUEUED, IN_PROGRESS, WAITING, PENDING, REQUESTED, or EXPECTED. checks-rollup.jq puts every unrecognized state, such as STARTUP_FAILURE
     or STALE, in the pending bucket, so the gate reads the state and refuses those.
@@ -185,9 +185,9 @@ def normalize(raw):
             "state": c.get("state") or "",
             "bucket": c.get("bucket") or "",
             "after_failed_run": (c.get("name") or "", c.get("workflow") or "") in behind_failed_runs,
-            "reviewer": bool(c.get("reviewer")),
         }
         for c in raw["checks"]
+        if not c.get("reviewer")
     ]
     # gh pr view --json reviewRequests omits Bot reviewers, so requests come from GraphQL.
     first_page = raw["threads"][0]["data"]["repository"]["pullRequest"] if raw["threads"] else {}
@@ -416,8 +416,6 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
     if pr["mergeable"] != "MERGEABLE":
         reasons.append(f"GitHub reports the PR as {pr['mergeable'] or 'UNKNOWN'}, not MERGEABLE")
     for check in pr["checks"]:
-        if check["reviewer"]:
-            continue
         if check["bucket"] not in GREEN_CHECK_BUCKETS and not (allow_pending_checks and is_running(check)):
             earlier = ", and its last finished run at this head did not pass" if check["after_failed_run"] else ""
             reasons.append(f"check {check['name']} is {check['state'] or 'UNKNOWN'}{earlier}")

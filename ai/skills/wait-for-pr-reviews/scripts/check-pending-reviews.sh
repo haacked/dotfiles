@@ -81,10 +81,9 @@ head_sha=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" 2>/dev/null | jq -r '.head.
 # A null repository or pull request is a failed fetch, not a repo without Veria.
 veria_repo=$(gh api graphql -f query="$(cat "${VERIA_QUERY}")" \
   -f owner="${REPO%%/*}" -f name="${REPO##*/}" -F number="${PR_NUMBER}" \
-  --jq '.data.repository' 2>/dev/null) \
-  || die "could not fetch Veria AI's state for ${REPO}#${PR_NUMBER}"
-jq -e '.pullRequest != null' <<< "${veria_repo}" >/dev/null 2>&1 \
-  || die "could not fetch Veria AI's state for ${REPO}#${PR_NUMBER}"
+  --jq '.data.repository | select(.pullRequest != null)' 2>/dev/null) \
+  || veria_repo=""
+[[ -n "${veria_repo}" ]] || die "could not fetch Veria AI's state for ${REPO}#${PR_NUMBER}"
 
 # --slurp cannot be combined with --jq, so projection happens downstream. The
 # timeline dates review requests; everything else on it is dropped here.

@@ -473,26 +473,29 @@ class Position:
             return 1
         return int(value) if re.fullmatch(r"[0-9]{1,9}", value) else cap
 
+    def moved_past_ci_started(self):
+        return "ci-started" in self.entries and not self.at_head("ci-started") and self.facts["ci_started_is_ancestor"]
+
     def ci_repairs(self):
+        stage = self.header.get("active-stage")
         if not (
-            self.header.get("active-stage") == "wait-for-ci"
-            and self.header.get("next-action") == "watch-ci"
+            stage == "wait-for-ci"
+            and ANCESTRY_STAGES.get(stage) == self.header.get("next-action")
             and not self.facts["dirty"]
-            and "ci-started" in self.entries
-            and not self.at_head("ci-started")
-            and self.facts["ci_started_is_ancestor"]
+            and self.moved_past_ci_started()
         ):
             return None
         self.actions.append("run this script again after the bookkeeping")
         return self.result("Wait for CI", "repairs-bookkeeping", "HEAD moved past ci-started while Wait for CI watched CI, so the route may have committed a repair")
 
     def veria_step(self):
-        if not (self.header.get("active-stage") == "veria-review" and self.header.get("next-action") == "address-veria"):
+        stage = self.header.get("active-stage")
+        if not (stage == "veria-review" and ANCESTRY_STAGES.get(stage) == self.header.get("next-action")):
             return None
         if self.facts["dirty"]:
             self.handback.append("verify that the uncommitted edits came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and record nothing, so the position table sends HEAD back through review")
             return self.result("Veria review", "commit", "the dirty tree holds the Veria review step's uncommitted fixes: run the tests, commit, and push, then the bookkeeping")
-        if "ci-started" in self.entries and not self.at_head("ci-started") and self.facts["ci_started_is_ancestor"]:
+        if self.moved_past_ci_started():
             self.handback.append("verify that every commit in ci-started..HEAD came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and move nothing, so the position table sends HEAD back through review")
             return self.result("Veria review", "bookkeeping", "HEAD moved past ci-started while the Veria review step ran, so the step may have committed fixes without its bookkeeping")
         return None
@@ -660,7 +663,8 @@ def gather(root, after=None):
     facts["head_subject"] = subject
     facts["resolved"] = resolve(root, {sha_token(value) for value in entries.values() if re.fullmatch(r"[0-9a-f]{4,40}", sha_token(value))})
     ci_started = facts["resolved"].get(sha_token(entries.get("ci-started")))
-    if after is None and stage in ANCESTRY_STAGES and ANCESTRY_STAGES[stage] == state["header"].get("next-action") and ci_started:
+    next_action = state["header"].get("next-action")
+    if after is None and next_action and ANCESTRY_STAGES.get(stage) == next_action and ci_started:
         ancestry = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ci_started, head], capture_output=True, text=True)
         if ancestry.returncode not in (0, 1):
             raise InputError(f"could not tell whether ci-started is an ancestor of HEAD: {ancestry.stderr.strip()}")

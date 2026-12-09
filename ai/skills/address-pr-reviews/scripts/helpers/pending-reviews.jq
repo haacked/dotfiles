@@ -164,8 +164,7 @@ def veria($in; $head):
      else null end) as $reason
   | ([ $veria_suites[].createdAt ] | max // ([ $commit.checkSuites.nodes[]?.createdAt ] | min)) as $suite_at
   | ([ $suite_at, $pr.timelineItems.nodes[0].createdAt? ] | map(select(. != null)) | max) as $anchor
-  | {reason: $reason, head_sha: $head}
-  + if $reason != null then {state: "not_applicable", since: null}
+  | if $reason != null then {state: "not_applicable", since: null}
     elif $commit.oid != $head then {state: "pending", since: null}
     elif ($comment | veria_line_done($head)) == true or $run.status == "COMPLETED" then
       {state: "done", since: null}
@@ -174,7 +173,7 @@ def veria($in; $head):
     elif ($in.now | fromdateiso8601) - ($anchor | fromdateiso8601) <= VERIA_GRACE_SECONDS then
       {state: "pending", since: $anchor}
     else {state: "not_started", since: null} end
-  | {state, reason, head_sha, since};
+  | {state, reason: $reason, head_sha: $head, since};
 
 . as $in
 | ($in.head_sha // "") as $head

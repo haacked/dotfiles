@@ -17,12 +17,13 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bin/lib/test-helpers.sh
 source "${SCRIPT_DIR}/../../../../../bin/lib/test-helpers.sh"
+# shellcheck source=ai/skills/ci-monitor/scripts/tests/rollup-fixtures.sh
+source "${SCRIPT_DIR}/rollup-fixtures.sh"
 STATUS="${SCRIPT_DIR}/../ci-check-status.sh"
 
 REPO_SLUG="acme/widgets"
 PR="4242"
 HEAD_SHA="1f0a2b3c4d5e6f708192a3b4c5d6e7f809a1b2c3"
-VERIA="Veria AI - PR Review"
 
 TEST_ROOT=$(mktemp -d) || exit 1
 trap 'rm -rf "${TEST_ROOT}"' EXIT
@@ -59,22 +60,6 @@ STUB
 chmod +x "${TEST_ROOT}/bin/gh"
 
 CASE_COUNT=0
-
-# check_run <name> <workflow> <status> <conclusion> [<startedAt>]
-check_run() {
-  jq -c -n --arg name "$1" --arg wf "$2" --arg status "$3" --arg concl "$4" \
-    --arg started "${5:-2026-09-01T00:00:00Z}" '
-    {__typename: "CheckRun", name: $name, workflowName: $wf, status: $status,
-     conclusion: (if $concl == "" then null else $concl end), startedAt: $started,
-     detailsUrl: "https://github.com/acme/widgets/actions/runs/1/job/2"}'
-}
-
-# status_context <context> <state>
-status_context() {
-  jq -c -n --arg ctx "$1" --arg state "$2" '
-    {__typename: "StatusContext", context: $ctx, state: $state,
-     startedAt: "2026-09-01T00:00:00Z", targetUrl: "https://ci.example.com/build/1"}'
-}
 
 # world <check json...> -> a fixture whose rollup holds the checks
 world() {

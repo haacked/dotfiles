@@ -14,28 +14,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=bin/lib/test-helpers.sh
+source "${SCRIPT_DIR}/../../../../../bin/lib/test-helpers.sh"
+# shellcheck source=ai/skills/ci-monitor/scripts/tests/rollup-fixtures.sh
+source "${SCRIPT_DIR}/rollup-fixtures.sh"
 ROLLUP_JQ="${SCRIPT_DIR}/../helpers/checks-rollup.jq"
-
-passes=0
-failures=0
-
-# check_run <name> <workflow> <status> <conclusion> [<startedAt>] [<detailsUrl>]
-check_run() {
-    jq -c -n --arg name "$1" --arg wf "$2" --arg status "$3" --arg concl "$4" \
-        --arg started "${5:-2026-09-01T00:00:00Z}" \
-        --arg url "${6:-https://github.com/o/r/actions/runs/1/job/2}" '
-        {__typename: "CheckRun", name: $name, workflowName: $wf, status: $status,
-         conclusion: $concl, startedAt: $started, completedAt: $started, detailsUrl: $url}'
-}
-
-# status_context <context> <state> [<startedAt>] [<targetUrl>]
-status_context() {
-    jq -c -n --arg ctx "$1" --arg state "$2" \
-        --arg started "${3:-2026-09-01T00:00:00Z}" \
-        --arg url "${4:-https://ci.example.com/build/1}" '
-        {__typename: "StatusContext", context: $ctx, state: $state,
-         startedAt: $started, targetUrl: $url}'
-}
 
 # rollup <check json...> -> a JSON array of the given check objects
 rollup() {
@@ -205,20 +188,9 @@ assert_length "same name, different workflow, is not a duplicate" "${DISTINCT_WO
 # workflow counts, because a GitHub Actions job always has a workflow and a
 # commit status is a StatusContext.
 
-VERIA="Veria AI - PR Review"
-
 # assert_output <description> <rollup json> <jq filter over the output> <expected>
 assert_output() {
-    local description="$1" input="$2" filter="$3" expected="$4"
-    local actual
-    actual=$(run_rollup "${input}" | jq -c "${filter}")
-    if [[ "${actual}" == "${expected}" ]]; then
-        passes=$((passes + 1))
-    else
-        echo "FAIL: ${description}"
-        echo "  ${filter}: expected '${expected}', got '${actual}'"
-        failures=$((failures + 1))
-    fi
+    check_eq "$1" "$(run_rollup "$2" | jq -c "$3")" "$4"
 }
 
 # with_field <check json> <jq update> -> the check with the update applied

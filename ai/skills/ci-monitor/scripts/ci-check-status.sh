@@ -44,9 +44,8 @@ pr_json=$(gh pr view "${pr_number}" \
 IFS=$'\t' read -r head_branch head_sha is_cross_repo < <(echo "${pr_json}" \
     | jq -r '[.headRefName // "", .headRefOid // "", (.isCrossRepository // false | tostring)] | @tsv')
 
-rollup_json=$(echo "${pr_json}" | jq '.statusCheckRollup' | jq -f "${ROLLUP_JQ}")
-checks_json=$(echo "${rollup_json}" | jq '[.[] | select(.reviewer | not)]')
-reviewer_checks=$(echo "${rollup_json}" | jq '[.[] | select(.reviewer) | {name, state}]')
+{ read -r checks_json; read -r reviewer_checks; } < <(echo "${pr_json}" | jq '.statusCheckRollup' | jq -f "${ROLLUP_JQ}" \
+    | jq -c 'map(select(.reviewer | not)), map(select(.reviewer) | {name, state})')
 
 read -r total passed pending < <(echo "${checks_json}" | jq -r '[
     length,
