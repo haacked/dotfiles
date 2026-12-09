@@ -447,18 +447,31 @@ class PositionTest(unittest.TestCase):
         entries = entries_before("test-plan", veria=None, **moved)
         return facts(entries, header=header, ancestor=ancestor if committed else False, **kwargs)
 
-    def test_veria_step_commit_landed_resumes_at_bookkeeping(self):
-        result, _ = self.assert_next(self.veria_step(), "Veria review", "bookkeeping")
+    def test_veria_step_commit_landed_resumes_at_the_address_pass(self):
+        result, _ = self.assert_next(self.veria_step(), "Veria review", "address")
         self.assertTrue(any("next-action" in item for item in result["handback"]), result["handback"])
+        self.assertIn("wait-for-pr-reviews again", result["reason"])
 
     def test_veria_step_dirty_tree_resumes_at_commit(self):
         for committed in (False, True):
             with self.subTest(committed=committed):
                 result, _ = self.assert_next(self.veria_step(committed=committed, dirty=True), "Veria review", "commit")
                 self.assertTrue(any("next-action" in item for item in result["handback"]), result["handback"])
+                self.assertIn("wait-for-pr-reviews again", result["reason"])
+
+    def test_veria_step_dirty_tree_on_top_of_commits_hands_back_the_commit_check(self):
+        for ancestor in (True, False):
+            with self.subTest(ancestor=ancestor):
+                result, _ = self.assert_next(self.veria_step(ancestor=ancestor, dirty=True), "Veria review", "commit")
+                self.assertTrue(any("ci-started..HEAD" in item for item in result["handback"]), result["handback"])
+                self.assertTrue(any("uncommitted" in item for item in result["handback"]), result["handback"])
+
+    def test_veria_step_dirty_tree_at_ci_started_hands_back_no_commit_check(self):
+        result, _ = self.assert_next(self.veria_step(committed=False, dirty=True), "Veria review", "commit")
+        self.assertFalse(any("ci-started..HEAD" in item for item in result["handback"]), result["handback"])
 
     def test_veria_step_resumes_before_a_fresh_review_result_is_validated(self):
-        self.assert_next(self.veria_step(review=self.REVIEWED), "Veria review", "bookkeeping")
+        self.assert_next(self.veria_step(review=self.REVIEWED), "Veria review", "address")
 
     def test_skip_ci_does_not_skip_veria_review(self):
         self.assert_next(facts(done_entries(ci=None, veria=None, merge=f"{H} merged")), "Veria review", skip_ci=True, merge_pr=True)
@@ -471,12 +484,12 @@ class PositionTest(unittest.TestCase):
         result, _ = self.assert_next(self.veria_step(committed=False), "Veria review")
         self.assertIn("missing", result["reason"])
 
-    def test_veria_step_bookkeeping_needs_ci_started_strictly_behind_head(self):
+    def test_veria_step_address_pass_needs_ci_started_strictly_behind_head(self):
         data = self.veria_step(committed=False)
         data["ci_started_is_ancestor"] = True
         self.assert_next(data, "Veria review")
 
-    def test_veria_step_bookkeeping_needs_ci_started_to_be_an_ancestor(self):
+    def test_veria_step_address_pass_needs_ci_started_to_be_an_ancestor(self):
         self.assert_next(self.veria_step(ancestor=False), "Review")
 
     def test_veria_step_substeps_need_active_stage_and_next_action(self):
@@ -911,7 +924,7 @@ class EndToEndTest(unittest.TestCase):
         entries = {"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "reviewhog-requested": "skipped", "review-code": old, "reviews-addressed": old, "final-simplify": old, "correctness-review": old, "correctness-fix-review": old, "ci-started": old}
         self.write_state(entries, header=["active-stage: veria-review", "next-action: address-veria"])
         code, result = self.run_script()
-        self.assertEqual((code, result["next"], result["substep"]), (0, "Veria review", "bookkeeping"), result)
+        self.assertEqual((code, result["next"], result["substep"]), (0, "Veria review", "address"), result)
 
     def test_after_veria_review_is_accepted(self):
         self.write_state({key: value for key, value in self.done().items() if key != "test-plan"})

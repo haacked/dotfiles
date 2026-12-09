@@ -120,11 +120,11 @@ VERIA_COMMENTED = "2026-11-04T11:20:00Z"
 SAME_SHORT_SHA = "a" * 7 + "c" * 33
 
 
-def veria_run(status="IN_PROGRESS", started=VERIA_STARTED, conclusion=None):
-    return {"name": VERIA_CHECK, "status": status, "conclusion": conclusion, "startedAt": started}
+def veria_run(status="IN_PROGRESS", started=VERIA_STARTED, conclusion=None, run_id=1):
+    return {"name": VERIA_CHECK, "status": status, "conclusion": conclusion, "startedAt": started, "databaseId": run_id}
 
 
-def veria_repo(history=(1,), draft=False, fork=False, author="User", ready_at=None, oid=HEAD, runs=(), suite_at=VERIA_SUITE, veria_suite=True, first_suite_at=None):
+def veria_repo(history=(1,), draft=False, fork=False, author="User", ready_at=None, oid=HEAD, runs=(), suite_at=VERIA_SUITE, veria_suite=True, first_suite_at=None, created_at=None):
     """Return veria.graphql's data.repository in the shape Stage 1 verified live.
 
     Veria's suites and runs sit under the head commit's veriaSuites field. The plain
@@ -138,6 +138,7 @@ def veria_repo(history=(1,), draft=False, fork=False, author="User", ready_at=No
             for count in history
         ]},
         "pullRequest": {
+            "createdAt": created_at,
             "isDraft": draft,
             "isCrossRepository": fork,
             "author": {"__typename": author, "login": "dependabot" if author == "Bot" else "haacked"},
@@ -1449,6 +1450,22 @@ class MainTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("GitHub reports the PR as UNKNOWN, not MERGEABLE", verdict["reasons"])
 
+    def test_grace_window_is_measured_from_a_clock_read_before_the_fetch(self):
+        raw = mergeable_raw()
+        raw["veria_repo"] = veria_repo(suite_at="2026-11-04T11:55:01Z")
+        clock = ["2026-11-04T12:00:00Z"]
+        out = io.StringIO()
+
+        def slow_fetch(_pr):
+            clock[0] = "2026-11-04T12:02:00Z"
+            return raw
+
+        with mock.patch.object(merge_gate, "fetch", slow_fetch), mock.patch.object(merge_gate.time, "strftime", lambda *_: clock[0]), mock.patch("sys.stdout", out):
+            code = merge_gate.main(["--head", HEAD, "--addressed-at", ADDRESSED])
+        verdict = json.loads(out.getvalue())
+        self.assertEqual(code, 3, verdict)
+        self.assertTrue(any(VERIA_REASON in reason for reason in verdict["reasons"]), verdict["reasons"])
+
     def test_fetch_failure_exits_1(self):
         code, verdict = self.run_main(["--head", HEAD], error="gh pr view failed")
         self.assertEqual(code, 1)
@@ -1500,6 +1517,8 @@ elif args[:2] == ["repo", "view"]:
     out = world["repo"]
 elif args[:2] == ["api", "graphql"]:
     if "veriaSuites" in joined:
+        if os.environ.get("FAKE_GH_VERIA_READ"):
+            open(os.environ["FAKE_GH_VERIA_READ"], "w").close()
         if world["veria"] == "FAIL":
             fail("HTTP 502: Bad Gateway")
         out = world["veria"]
@@ -1646,6 +1665,39 @@ class MainVeriaTest(FakeGhTest):
         code, verdict = self.run_gate(gh_world(veria_repo(suite_at=VERIA_SUITE)))
         self.assertEqual(code, 0, verdict)
 
+    def test_wait_loop_measures_the_grace_window_from_a_clock_read_before_the_veria_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mark = Path(tmp) / "veria-read"
+            date = Path(tmp) / "date"
+            date.write_text(f'#!/bin/bash\nif [[ -e "{mark}" ]]; then echo 2026-11-04T12:02:00Z; else echo 2026-11-04T12:00:00Z; fi\n')
+            date.chmod(0o755)
+            env = {**os.environ, **self.env(gh_world(veria_repo(suite_at="2026-11-04T11:55:01Z"))), "FAKE_GH_VERIA_READ": str(mark)}
+            env["PATH"] = f"{tmp}{os.pathsep}{env['PATH']}"
+            result = subprocess.run([str(CHECK_PENDING_REVIEWS), "haacked/dotfiles", "7"], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["veria"]["state"], "pending")
+
+    def test_veria_completion_is_read_before_the_reviews_and_review_comments(self):
+        calls = []
+
+        def recording_gh_json(*args):
+            joined = " ".join(args)
+            calls.append(joined)
+            if args[:2] == ("pr", "view"):
+                return {"url": "https://github.com/haacked/dotfiles/pull/7", "statusCheckRollup": []}
+            if "veriaSuites" in joined:
+                return {"data": {"repository": RUNNING}}
+            return []
+
+        def position(fragment):
+            return next(index for index, call in enumerate(calls) if fragment in call)
+
+        with mock.patch.object(merge_gate, "gh_json", recording_gh_json):
+            merge_gate.fetch(None)
+        completion = max(position("veriaSuites"), position("issues/7/comments"))
+        feedback = min(position("pulls/7/reviews"), position("pulls/7/comments"), position("reviewThreads"))
+        self.assertLess(completion, feedback, calls)
+
     def test_pending_reviews_jq_runs_once_per_gate_run(self):
         world = gh_world(RUNNING, [veria_comment(veria_line("In progress"))], [CI_PASSED, VERIA_NODE])
         real_run = subprocess.run
@@ -1684,6 +1736,11 @@ PARITY_CASES = {
     "escaped characters in the body": (RUNNING, [veria_comment(body=ESCAPED_BODY)], "done"),
     "CRLF line endings": (RUNNING, [veria_comment(body=veria_body(veria_line("In progress")).replace("\n", "\r\n"))], "pending"),
     "grace window expired": (veria_repo(suite_at=VERIA_SUITE), [], "not_started"),
+    "ready event long before a head with no suite": (veria_repo(veria_suite=False, ready_at=REQUESTED), [], "pending"),
+    "completed run from before the PR opened": (veria_repo(runs=[veria_run("COMPLETED", conclusion="SUCCESS")], created_at=VERIA_COMMENTED), [], "not_started"),
+    "done line older than a rerun": (veria_repo(runs=[veria_run(started=VERIA_COMMENTED)]), [veria_comment(veria_line("No new issues"), updated=VERIA_STARTED)], "pending"),
+    "older run without a start time beside a running one": (veria_repo(runs=[veria_run("COMPLETED", started=None, conclusion="CANCELLED"), veria_run(run_id=2)]), [], "pending"),
+    "prose link to the head commit": (RUNNING, [veria_comment(f"See [the latest commit](https://github.com/PostHog/posthog/pull/7/commits/{HEAD}).", veria_line("1 new issue", OLD))], "pending"),
     "no suite and no ready event": (veria_repo(veria_suite=False), [], "pending"),
     "query head differs from the PR head": (veria_repo(oid=OLD, runs=[veria_run()]), [veria_comment(veria_line("1 new issue"))], "pending"),
     "repo without Veria": (NO_VERIA, [], "not_applicable"),

@@ -595,6 +595,10 @@ def fetch(pr_arg):
     )
     owner, name, number = pr_coordinates(pr.get("url"))
     base = f"repos/{owner}/{name}"
+    # Veria's state and its overview comment say whether its review finished. This function fetches them before the reviews,
+    # review comments, and threads. Fetched after those, they would count as finished a review that Veria posts in between, and that review would go unseen.
+    veria_repo = fetch_veria_repo(owner, name, number)
+    issue_comments = gh_pages(f"{base}/issues/{number}/comments?per_page=100")
     return {
         "pr": pr,
         "checks": checks_rollup(pr.get("statusCheckRollup")),
@@ -604,14 +608,26 @@ def fetch(pr_arg):
         ),
         "reviews": gh_pages(f"{base}/pulls/{number}/reviews?per_page=100"),
         "review_comments": gh_pages(f"{base}/pulls/{number}/comments?per_page=100"),
-        "issue_comments": gh_pages(f"{base}/issues/{number}/comments?per_page=100"),
+        "issue_comments": issue_comments,
         "timeline": gh_pages(f"{base}/issues/{number}/timeline?per_page=100"),
         "threads": gh_graphql_pages(THREADS_QUERY, owner, name, number),
         "review_edits": gh_graphql_pages(REVIEW_EDITS_QUERY, owner, name, number),
-        "veria_repo": fetch_veria_repo(owner, name, number),
+        "veria_repo": veria_repo,
         # Only the PostHog policy reads code owners.
         "code_owners": fetch_code_owners(owner, name, number, pr.get("baseRefName") or "") if owner.lower() == "posthog" else None,
     }
+
+
+def read(pr_arg):
+    """Return the normalized PR data with the time it was read at.
+
+    The function reads the clock before it fetches. A later reading could put the end of Veria's grace window before a run
+    that started after the fetch listed the head's runs.
+    """
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    data = normalize(fetch(pr_arg))
+    data["now"] = now
+    return data
 
 
 def main(argv=None):
@@ -625,11 +641,10 @@ def main(argv=None):
     if args.addressed_at is not None and not ISO_UTC.match(args.addressed_at):
         parser.error("--addressed-at must look like 2026-11-04T17:05:00Z")
     try:
-        data = normalize(fetch(args.pr))
+        data = read(args.pr)
         if data["pr"]["state"] == "OPEN" and data["pr"]["mergeable"] == "UNKNOWN":
             time.sleep(MERGEABILITY_RETRY_SECONDS)
-            data = normalize(fetch(args.pr))
-        data["now"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            data = read(args.pr)
         verdict = decide(data, args.head, args.addressed_at, not args.no_reviewhog, args.allow_pending_checks)
     except (GateError, json.JSONDecodeError, KeyError, TypeError) as error:
         print(json.dumps({"merge": False, "error": str(error)}))

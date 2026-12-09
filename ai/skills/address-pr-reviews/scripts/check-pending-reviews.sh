@@ -78,6 +78,10 @@ die() {
 head_sha=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" 2>/dev/null | jq -r '.head.sha // ""') \
   || die "could not fetch the head of ${REPO}#${PR_NUMBER}"
 
+# The script reads the clock before it fetches Veria's state. A later reading
+# could put the end of the grace window before a run that started after the fetch.
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
 # A null repository or pull request is a failed fetch, not a repo without Veria.
 veria_repo=$(gh api graphql -f query="$(cat "${VERIA_QUERY}")" \
   -f owner="${REPO%%/*}" -f name="${REPO##*/}" -F number="${PR_NUMBER}" \
@@ -126,7 +130,7 @@ jq -n \
   --argjson comments "${comments}" \
   --argjson requested_users "${requested_users}" \
   --argjson veria_repo "${veria_repo}" \
-  --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --arg now "${now}" \
   '{head_sha: $head_sha, timeline: $timeline, reviews: $reviews,
     comments: $comments, requested_users: $requested_users,
     veria_repo: $veria_repo, now: $now}' \

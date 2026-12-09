@@ -34,7 +34,8 @@ DEFAULT_PENDING='{"reviewer": "copilot", "signal": "requested_reviewer", "since"
 # run_case <sb exit code or "missing"> <gh-events exit code> [SB_SESSION_ID] [sb stdout] [sb seconds]
 # Prints the calls the stubs recorded, one per line, then the script's exit code.
 # CASE_PENDING sets the one pending entry the first check reports (a requested
-# reviewer by default). CASE_RECHECK sets --recheck (5 by default).
+# reviewer by default). CASE_RECHECK sets --recheck (5 by default), CASE_INTERVAL
+# sets --interval (30 by default), and CASE_TIMEOUT sets --timeout (1800 by default).
 run_case() {
   local sb_status="$1" events_status="$2" session="${3:-}" sb_out="${4:-}" sb_seconds="${5:-0}"
   local pending="${CASE_PENDING:-$DEFAULT_PENDING}"
@@ -61,7 +62,7 @@ fi"
   touch "$dir/calls"
   local status=0
   SB_SESSION_ID="$session" PATH="$dir/bin:/usr/bin:/bin" \
-    bash "$dir/wait-for-pending-reviews.sh" owner/repo 7 --interval 30 --recheck "$recheck" > /dev/null 2>&1 || status=$?
+    bash "$dir/wait-for-pending-reviews.sh" owner/repo 7 --interval "${CASE_INTERVAL:-30}" --recheck "$recheck" --timeout "${CASE_TIMEOUT:-1800}" > /dev/null 2>&1 || status=$?
   cut -d' ' -f1-3 "$dir/calls"
   echo "exit $status"
 }
@@ -94,7 +95,8 @@ expect_args() {
 
 sb_call='sb wait --block'
 events_call='gh-events wait owner/repo#7'
-sleep_call='sleep 30'
+# The case's --recheck of 5 is shorter than its --interval of 30, so the fallback sleeps for 5.
+sleep_call='sleep 5'
 nl=$'\n'
 
 expect "outside Switchboard, the script waits on gh-events" \
@@ -154,6 +156,13 @@ CASE_PENDING="$DEFAULT_PENDING" CASE_RECHECK=300 run_case missing 0 > /dev/null
 expect_args gh-events '--timeout 300'
 CASE_PENDING="$VERIA_PENDING" CASE_RECHECK=5 run_case 2 0 s1 > /dev/null
 expect_args sb '--timeout 5 '
+
+CASE_PENDING="$VERIA_PENDING" CASE_RECHECK=300 CASE_INTERVAL=240 run_case missing 1 > /dev/null
+expect_sleep "with Veria pending, the fallback sleep lasts at most 60 s, however long --interval is" 'sleep 60' 'sleep 59'
+CASE_RECHECK=300 CASE_INTERVAL=240 CASE_TIMEOUT=90 run_case missing 1 > /dev/null
+expect_sleep "the fallback sleep ends at the timeout when --interval is longer" 'sleep 90' 'sleep 89'
+CASE_RECHECK=300 CASE_INTERVAL=30 run_case missing 1 > /dev/null
+expect_sleep "the fallback sleep lasts --interval when that is shorter than the recheck" 'sleep 30'
 
 echo "$passes passed, $failures failed"
 [[ $failures -eq 0 ]]

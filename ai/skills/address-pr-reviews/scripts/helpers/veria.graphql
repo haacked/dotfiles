@@ -18,6 +18,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       }
     }
     pullRequest(number: $number) {
+      createdAt
       isDraft
       isCrossRepository
       author {
@@ -42,6 +43,7 @@ query($owner: String!, $name: String!, $number: Int!) {
                     name
                     status
                     startedAt
+                    databaseId
                   }
                 }
               }

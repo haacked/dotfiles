@@ -110,9 +110,11 @@ Checks are still running. Report progress:
 
 "CI checks in progress: $PASSED/$TOTAL passed, $PENDING pending. Waiting for them to finish…"
 
-Retain only the summary scalars from `CHECK_DATA` (status, total, passed, failed, pending). Discard the full JSON until status is `"completed"`.
+Retain only the summary scalars from `CHECK_DATA` (status, total, passed, failed, pending), and whether `reviewer_checks` lists a check whose `state` is `QUEUED`, `IN_PROGRESS`, `WAITING`, `PENDING`, or `REQUESTED`. Discard the full JSON until status is `"completed"`.
 
-**Under Switchboard** (`SB_SESSION_ID` is set, `UNATTENDED` is `false`, and no check has failed), hand the wait to `sbd` instead of sleeping, so the session stops while CI runs. An unattended run keeps the loop below, because its caller (such as `babysit-prs`) handles other PRs after this one returns and relies on `--timeout`. `sbd` resolves a `ci` wait as soon as any check fails, so once `failed` is above 0 the loop below is used as well:
+**While a reviewer check is running**, `sbd`'s `ci` wait and the `gh-events` `ci_completed` wait do not resolve when CI finishes, because both read every check on the PR head, Veria AI's included. Skip the wait that ends the turn below, and set `WAIT_SECONDS` to at most 60 for the blocking commands after it, so Step 2 reads the status about once a minute.
+
+**Under Switchboard** (`SB_SESSION_ID` is set, `UNATTENDED` is `false`, no check has failed, and no reviewer check is running), hand the wait to `sbd` instead of sleeping, so the session stops while CI runs. An unattended run keeps the loop below, because its caller (such as `babysit-prs`) handles other PRs after this one returns and relies on `--timeout`. `sbd` resolves a `ci` wait as soon as any check fails, so once `failed` is above 0 the loop below is used as well:
 
 ```bash
 sb wait --kind ci --target "$ORG/$REPO#$PR_NUMBER" --note "ci-monitor: CI on #$PR_NUMBER"
@@ -120,7 +122,7 @@ sb wait --kind ci --target "$ORG/$REPO#$PR_NUMBER" --note "ci-monitor: CI on #$P
 
 If the command succeeds, tell the user "Waiting on CI for #$PR_NUMBER through Switchboard." and end your turn without running another tool. `sbd` resumes the session with a message such as `Switchboard: CI on #123: the checks passed.` once the checks finish. When that message arrives, set `START_TIME` to the current time and go back to **Step 2**. The wait has no timeout, so `--timeout` does not apply while it is open, and the loop's timeout counts from the resume. If `sb wait` fails, use the loop below.
 
-Otherwise block until CI may have finished. Set `WAIT_SECONDS` to the smaller of 540 and the seconds left before the timeout, at least 1, and give each command below a tool timeout above `WAIT_SECONDS` (600000 ms with Claude's Bash tool).
+Otherwise block until CI may have finished. Set `WAIT_SECONDS` to the smaller of 540 (60 while a reviewer check is running) and the seconds left before the timeout, at least 1, and give each command below a tool timeout above `WAIT_SECONDS` (600000 ms with Claude's Bash tool).
 
 Under Switchboard (`SB_SESSION_ID` is set), block on `sbd`, which already reads this PR, so nothing else polls it:
 

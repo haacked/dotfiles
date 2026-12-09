@@ -46,8 +46,10 @@ The rules apply in this order. The first one that matches decides.
     bookkeeping, then this script again.
  6. active-stage is veria-review and next-action is address-veria: a dirty tree
     resumes at the commit, and a clean tree whose ci-started is a strict ancestor of
-    HEAD at the bookkeeping. Each hands back a check that the edits or the commits
-    came from the step's address pass or its test fixes.
+    HEAD at the address pass. Both invoke wait-for-pr-reviews again, because the step
+    may have stopped between that skill's first address pass and its last. Each
+    hands back a check that the edits and the commits past ci-started came from
+    the step's address pass or its test fixes.
  7. review-code is not at HEAD, and either active-stage is review-code with a
     review next-action or the runner holds a reviewed result that is not stale:
     matching validation evidence resumes at the commit, a reviewed result that is
@@ -491,15 +493,14 @@ class Position:
         return self.result("Wait for CI", "repairs-bookkeeping", "HEAD moved past ci-started while Wait for CI watched CI, so the route may have committed a repair")
 
     def veria_step(self):
-        if not self.resuming("veria-review"):
+        if not self.resuming("veria-review") or not (self.facts["dirty"] or self.moved_past_ci_started()):
             return None
+        if "ci-started" in self.entries and not self.at_head("ci-started"):
+            self.handback.append("before anything is pushed, verify that every commit in ci-started..HEAD came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and move nothing, so the position table sends HEAD back through review")
         if self.facts["dirty"]:
             self.handback.append("verify that the uncommitted edits came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and record nothing, so the position table sends HEAD back through review")
-            return self.result("Veria review", "commit", "the dirty tree holds the Veria review step's uncommitted fixes: run the tests, commit, and push, then the bookkeeping")
-        if self.moved_past_ci_started():
-            self.handback.append("verify that every commit in ci-started..HEAD came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and move nothing, so the position table sends HEAD back through review")
-            return self.result("Veria review", "bookkeeping", "HEAD moved past ci-started while the Veria review step ran, so the step may have committed fixes without its bookkeeping")
-        return None
+            return self.result("Veria review", "commit", "the dirty tree holds the Veria review step's uncommitted fixes, and the step may have stopped before its last address pass: run the tests and commit, then invoke wait-for-pr-reviews again")
+        return self.result("Veria review", "address", "HEAD moved past ci-started while the Veria review step ran, and the step may have stopped before its last address pass: invoke wait-for-pr-reviews again")
 
     def review_substep(self):
         if self.at_head("review-code"):

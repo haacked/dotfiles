@@ -15,6 +15,7 @@
 # event. With neither sbd nor the daemon, it checks every --interval seconds.
 # While Veria AI is pending (a check_run entry), each block lasts at most 60
 # seconds, because a clean Veria review submits no review and so sends no event.
+# The --interval sleep is cut to that limit and to the time left before --timeout.
 #
 # Usage: wait-for-pending-reviews.sh <repo> <pr_number> [--timeout <sec>] [--interval <sec>] [--recheck <sec>]
 #
@@ -126,7 +127,8 @@ wait_for_next_check() { # since
     fallback_logged=true
     log_info "Could not block on sbd or the gh-events daemon; checking every ${INTERVAL}s" >&2
   fi
-  sleep "$INTERVAL"
+  budget=$(wait_budget)
+  sleep "$((INTERVAL < budget ? INTERVAL : budget))"
 }
 
 # Practically unreachable on stdout: a timeout requires at least one successful
