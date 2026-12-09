@@ -63,6 +63,8 @@ The file holds `{"pending": [{"reviewer": "…", "signal": "comment"|"requested_
 - Nothing pending: say so. If the PR has unaddressed review comments, invoke the `address-pr-reviews` skill with the PR URL, mentioning the verdict at `$pending_file` so it skips its own pre-check; then you're done. Otherwise report there's nothing to do.
 - Something pending: tell the user who's mid-review (reviewer and `since`, when dated) and continue.
 
+When `git rev-parse HEAD` differs from the `headRefOid` that Step 1 read, the checkout holds the invoker's commits that the PR lacks, and `address-pr-reviews` aborts on such a checkout unless it gets `--no-push`. Then make the `address-pr-reviews` call for nothing pending, and the one after a failed script, with `--no-push` and `--fixed-file "$fixed_file"`, saving `PASS_HEAD` before and after the call as Step 4 describes. Run Step 6 after the call, which pushes those commits with the fixes.
+
 ### Step 3: Start the wait
 
 **Under Switchboard** (`SB_SESSION_ID` is set), set one `--kind bot-review` wait per pending reviewer and let `sbd` resume the session when a review lands. For an entry with `signal: "requested_reviewer"`, add `--who <reviewer>`. For ReviewHog (`signal: "comment"`), leave `--who` out, because it posts as `posthog[bot]` rather than as `reviewhog`. A `check_run` entry (Veria AI) gets no review wait, because a clean Veria review submits no review. The recheck wait below covers it:

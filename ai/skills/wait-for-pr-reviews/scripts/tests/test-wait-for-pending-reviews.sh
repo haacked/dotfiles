@@ -36,6 +36,7 @@ DEFAULT_PENDING='{"reviewer": "copilot", "signal": "requested_reviewer", "since"
 # CASE_PENDING sets the one pending entry the first check reports (a requested
 # reviewer by default). CASE_RECHECK sets --recheck (5 by default), CASE_INTERVAL
 # sets --interval (30 by default), and CASE_TIMEOUT sets --timeout (1800 by default).
+# A non-empty CASE_SECOND_CHECK_FAILS makes the second check fail. The third check reports nothing.
 run_case() {
   local sb_status="$1" events_status="$2" session="${3:-}" sb_out="${4:-}" sb_seconds="${5:-0}"
   local pending="${CASE_PENDING:-$DEFAULT_PENDING}"
@@ -45,12 +46,12 @@ run_case() {
   cp "${SKILL_SCRIPTS}/wait-for-pending-reviews.sh" "$dir/"
   cp "${SKILL_SCRIPTS}/lib/logging.sh" "$dir/lib/"
   stub "$dir/check-pending-reviews.sh" "
-if [[ -e '$dir/checked' ]]; then
-  echo '{\"pending\": [], \"warnings\": []}'
-else
-  touch '$dir/checked'
-  cat '$dir/pending.json'
-fi"
+echo check >> '$dir/checks'
+case \$(wc -l < '$dir/checks' | tr -d ' ') in
+  1) cat '$dir/pending.json' ;;
+  2) [[ -z '${CASE_SECOND_CHECK_FAILS:-}' ]] || exit 1; echo '{\"pending\": [], \"warnings\": []}' ;;
+  *) echo '{\"pending\": [], \"warnings\": []}' ;;
+esac"
   printf '{"pending": [%s], "warnings": []}\n' "$pending" > "$dir/pending.json"
   stub "$dir/gh-events" "echo \"gh-events \$*\" >> '$dir/calls'; exit $events_status"
   stub "$dir/bin/sleep" "echo \"sleep \$*\" >> '$dir/calls'"
@@ -163,6 +164,18 @@ CASE_RECHECK=300 CASE_INTERVAL=240 CASE_TIMEOUT=90 run_case missing 1 > /dev/nul
 expect_sleep "the fallback sleep ends at the timeout when --interval is longer" 'sleep 90' 'sleep 89'
 CASE_RECHECK=300 CASE_INTERVAL=30 run_case missing 1 > /dev/null
 expect_sleep "the fallback sleep lasts --interval when that is shorter than the recheck" 'sleep 30'
+
+expect "after a failed check with Veria pending, the retry sleep lasts at most 60 s, however long --interval is" \
+  "$events_call${nl}sleep 60${nl}sleep 60${nl}exit 0" \
+  "$(CASE_PENDING="$VERIA_PENDING" CASE_RECHECK=300 CASE_INTERVAL=240 CASE_SECOND_CHECK_FAILS=1 run_case missing 1)"
+expect "after a failed check, the retry sleep lasts --interval when that is shorter than the recheck" \
+  "$events_call${nl}sleep 30${nl}sleep 30${nl}exit 0" \
+  "$(CASE_RECHECK=300 CASE_INTERVAL=30 CASE_SECOND_CHECK_FAILS=1 run_case missing 1)"
+expect "an --interval with a leading zero is a decimal number of seconds" \
+  "$events_call${nl}sleep 08${nl}exit 0" "$(CASE_RECHECK=300 CASE_INTERVAL=08 run_case missing 1)"
+expect "an --interval of a fraction of a second sleeps for it" \
+  "$events_call${nl}sleep 0.5${nl}sleep 0.5${nl}exit 0" \
+  "$(CASE_RECHECK=300 CASE_INTERVAL=0.5 CASE_SECOND_CHECK_FAILS=1 run_case missing 1)"
 
 echo "$passes passed, $failures failed"
 [[ $failures -eq 0 ]]

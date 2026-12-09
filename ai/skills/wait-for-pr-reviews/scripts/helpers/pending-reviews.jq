@@ -54,16 +54,21 @@
 # COMPLETED. The check run can stay IN_PROGRESS for an hour after the review
 # posts, so the comment line, not the run, is the main completion signal. Any
 # other status wording counts as done, so a wording change ends the wait instead
-# of hanging it. A link to the head commit outside a list line, or a list line
-# with no status text, is not the head's line.
+# of hanging it. The head's line is a list line whose first link is the head
+# commit and that has status text after the link. A COMPLETED run does not count
+# when the head's line reads "In progress" in a comment updated after the run
+# completed, because a rerun at the same head started after that run.
 #
 # A check suite belongs to an app and a commit, not to a PR. The head can carry
 # a run from another PR at the same SHA. A run counts only when it started
 # at or after the later of this PR's creation and its latest ready-for-review
-# event. The newest run is the one with the highest databaseId, because a run
-# that never started has no startedAt. A done head line counts only when the
-# comment was updated at or after the newest run started, because a rerun at the
-# same head starts before Veria edits the line back to "In progress".
+# event. A run that never started has no startedAt, so it counts by when it
+# completed. The newest run is the one with the highest databaseId. A done
+# head line counts only when the comment was updated at or after the newest run
+# started, because a rerun at the same head starts before Veria edits the line
+# back to "In progress". With no run that counts, the comment must be updated at
+# or after that same PR time. Beside a run that has not started, a done head
+# line does not count.
 #
 # Veria applies only when the repo uses it: a recent merged PR has a completed
 # Veria run, or this PR's head has a Veria run, or Veria commented on this PR.
@@ -150,10 +155,11 @@ def is_veria_comment: .login == VERIA_LOGIN and .type == "Bot";
 # Whether the comment's line for the full head SHA shows a finished review, or
 # null when the comment has no line for it.
 def veria_line_done($head):
-  "/commits/\($head))" as $link
-  | [ (.body // "") | splits("\n") | select(test("^\\s*[-*] \\[") and contains($link))
-      | .[(index($link) + ($link | length)):] | select(test("[[:alnum:]]"))
-      | test("in progress"; "i") | not ]
+  [ (.body // "") | splits("\n")
+    | capture("^\\s*[-*] \\[[^\\]]*\\]\\((?<url>[^)]*)\\)(?<status>.*)$")
+    | select(.url | endswith("/commits/\($head)"))
+    | .status | select(test("[[:alnum:]]"))
+    | test("in progress"; "i") | not ]
   | if length == 0 then null else all end;
 
 def veria($in; $head):
@@ -163,11 +169,14 @@ def veria($in; $head):
   | [ $commit.veriaSuites.nodes[]? ] as $veria_suites
   | [ $veria_suites[] | .checkRuns.nodes[]? | select(.name == VERIA_CHECK) ] as $runs
   | ([ $pr.createdAt, $pr.timelineItems.nodes[0].createdAt? ] | map(select(. != null)) | max) as $pr_at
-  | ($runs | map(select($pr_at == null or .startedAt == null or .startedAt >= $pr_at))
+  | ($runs | map(select((.startedAt // .completedAt) as $at | $pr_at == null or $at == null or $at >= $pr_at))
      | max_by(.databaseId)) as $run
   | ([ $in.comments[]? | select(is_veria_comment) ] | max_by(.updated_at)) as $comment
-  | (($comment | veria_line_done($head)) == true
-     and ($run.startedAt == null or $comment.updated_at >= $run.startedAt)) as $line_done
+  | ($comment | veria_line_done($head)) as $line
+  | ($line == true
+     and (if $run == null then $pr_at == null or $comment.updated_at >= $pr_at
+          else $run.startedAt != null and $comment.updated_at >= $run.startedAt end)) as $line_done
+  | ($line == false and $run.completedAt != null and $comment.updated_at > $run.completedAt) as $restarted
   | (any($repo.pullRequests.nodes[]?.commits.nodes[]?.commit.checkSuites.nodes[]?;
          (.checkRuns.totalCount // 0) > 0)
      or ($runs | length) > 0 or $comment != null) as $uses_veria
@@ -180,7 +189,7 @@ def veria($in; $head):
   | ([ $suite_at, $pr_at ] | map(select(. != null)) | max) as $anchor
   | if $reason != null then {state: "not_applicable", since: null}
     elif $commit.oid != $head then {state: "pending", since: null}
-    elif $line_done or $run.status == "COMPLETED" then
+    elif $line_done or ($run.status == "COMPLETED" and ($restarted | not)) then
       {state: "done", since: null}
     elif $run != null then {state: "pending", since: $run.startedAt}
     elif $suite_at == null then {state: "pending", since: null}

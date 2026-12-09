@@ -450,6 +450,7 @@ class PositionTest(unittest.TestCase):
     def test_veria_step_commit_landed_resumes_at_the_address_pass(self):
         result, _ = self.assert_next(self.veria_step(), "Veria review", "address")
         self.assertTrue(any("next-action" in item for item in result["handback"]), result["handback"])
+        self.assertTrue(any("leave correctness-review" in item for item in result["handback"]), result["handback"])
         self.assertIn("wait-for-pr-reviews again", result["reason"])
 
     def test_veria_step_dirty_tree_resumes_at_commit(self):
@@ -457,6 +458,7 @@ class PositionTest(unittest.TestCase):
             with self.subTest(committed=committed):
                 result, _ = self.assert_next(self.veria_step(committed=committed, dirty=True), "Veria review", "commit")
                 self.assertTrue(any("next-action" in item for item in result["handback"]), result["handback"])
+                self.assertTrue(any("leave correctness-review" in item for item in result["handback"]), result["handback"])
                 self.assertIn("wait-for-pr-reviews again", result["reason"])
 
     def test_veria_step_dirty_tree_on_top_of_commits_hands_back_the_commit_check(self):
@@ -469,6 +471,10 @@ class PositionTest(unittest.TestCase):
     def test_veria_step_dirty_tree_at_ci_started_hands_back_no_commit_check(self):
         result, _ = self.assert_next(self.veria_step(committed=False, dirty=True), "Veria review", "commit")
         self.assertFalse(any("ci-started..HEAD" in item for item in result["handback"]), result["handback"])
+
+    def test_correctness_entries_left_behind_by_a_veria_step_resume_send_the_run_to_correctness_review(self):
+        entries = done_entries(**{"correctness-review": O, "correctness-fix-review": O, "test-plan": None, "stamphog": None, "report": None})
+        self.assert_next(facts(entries, header={"active-stage": "correctness-review"}), "Correctness review")
 
     def test_veria_step_resumes_before_a_fresh_review_result_is_validated(self):
         self.assert_next(self.veria_step(review=self.REVIEWED), "Veria review", "address")

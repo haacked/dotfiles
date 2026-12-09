@@ -15,7 +15,7 @@
 # event. With neither sbd nor the daemon, it checks every --interval seconds.
 # While Veria AI is pending (a check_run entry), each block lasts at most 60
 # seconds, because a clean Veria review submits no review and so sends no event.
-# The --interval sleep is cut to that limit and to the time left before --timeout.
+# Every --interval sleep is cut to that limit and to the time left before --timeout.
 #
 # Usage: wait-for-pending-reviews.sh <repo> <pr_number> [--timeout <sec>] [--interval <sec>] [--recheck <sec>]
 #
@@ -92,6 +92,11 @@ wait_budget() {
   echo $((budget > 1 ? budget : 1))
 }
 
+# awk compares the two, because Bash arithmetic rejects an --interval such as 0.5 or 08.
+sleep_for_interval() {
+  sleep "$(awk -v interval="$INTERVAL" -v budget="$(wait_budget)" 'BEGIN { print (interval < budget ? interval : budget) }')"
+}
+
 # Blocks until the next check is due. sb and gh-events both exit 0 when the wait
 # resolves and 2 when --timeout passes. sb exits 3 when it can't reach sbd, and
 # the script then waits on gh-events. Any other exit, such as 1 when sbd refuses
@@ -127,8 +132,7 @@ wait_for_next_check() { # since
     fallback_logged=true
     log_info "Could not block on sbd or the gh-events daemon; checking every ${INTERVAL}s" >&2
   fi
-  budget=$(wait_budget)
-  sleep "$((INTERVAL < budget ? INTERVAL : budget))"
+  sleep_for_interval
 }
 
 # Practically unreachable on stdout: a timeout requires at least one successful
@@ -178,6 +182,6 @@ while true; do
   if [[ "$consecutive_failures" -eq 0 ]]; then
     wait_for_next_check "$checked_at"
   else
-    sleep "$INTERVAL"
+    sleep_for_interval
   fi
 done

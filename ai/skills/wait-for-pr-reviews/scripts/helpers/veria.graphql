@@ -43,6 +43,7 @@ query($owner: String!, $name: String!, $number: Int!) {
                     name
                     status
                     startedAt
+                    completedAt
                     databaseId
                   }
                 }

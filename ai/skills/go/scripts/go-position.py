@@ -49,7 +49,9 @@ The rules apply in this order. The first one that matches decides.
     HEAD at the address pass. Both invoke wait-for-pr-reviews again, because the step
     may have stopped between that skill's first address pass and its last. Each
     hands back a check that the edits and the commits past ci-started came from
-    the step's address pass or its test fixes.
+    the step's address pass or its test fixes. The check also says the step's
+    bookkeeping leaves the correctness entries where they are, so Correctness
+    review reads them.
  7. review-code is not at HEAD, and either active-stage is review-code with a
     review next-action or the runner holds a reviewed result that is not stale:
     matching validation evidence resumes at the commit, a reviewed result that is
@@ -497,6 +499,7 @@ class Position:
             return None
         if "ci-started" in self.entries and not self.at_head("ci-started"):
             self.handback.append("before anything is pushed, verify that every commit in ci-started..HEAD came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and move nothing, so the position table sends HEAD back through review")
+        self.handback.append("in the step's bookkeeping, leave correctness-review and correctness-fix-review where they are, because address-pr-reviews may not have run its correctness review over the edits and the commits that exist now; the position table then sends the run to Correctness review")
         if self.facts["dirty"]:
             self.handback.append("verify that the uncommitted edits came from the Veria review step's address pass or its test fixes; when any did not, remove next-action and record nothing, so the position table sends HEAD back through review")
             return self.result("Veria review", "commit", "the dirty tree holds the Veria review step's uncommitted fixes, and the step may have stopped before its last address pass: run the tests and commit, then invoke wait-for-pr-reviews again")
