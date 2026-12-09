@@ -808,7 +808,8 @@ assert "a done head line under ### Reviews with CRLF line endings -> done" \
     "$(with_veria "${RUNNING_SPEC}" "$(comments_json "$(veria_comment "$(printf '%s\r\n' "### Reviews" "" "${HEAD_DONE}")")")")" \
     '.veria.state' "done"
 
-# A fenced code block shows its lines as text, so a heading or a head line inside one is not Veria's.
+# The head's line counts only in the first "### Reviews" section, and only at column 0. The section
+# holds blank lines and list lines. Any other line ends it, and a fence line anywhere hides every line.
 OLD_DONE="$(veria_line "${OTHER_SHA}" "1 new issue")"
 
 # assert_body '<description>' '<expected veria.state>' '<body line>'...
@@ -820,38 +821,60 @@ assert_body() {
         '.veria.state' "${expected}"
 }
 
+assert_body "the head's 'No new issues' line -> done" "done" \
+    "### Reviews" "" "$(veria_line "${HEAD_SHA}" "No new issues")"
+assert_body "the head's line with a * list marker -> done" "done" \
+    "### Reviews" "" "* ${HEAD_DONE#- }"
+assert_body "the head's done line after another commit's line -> done" "done" \
+    "### Reviews" "" "${OLD_DONE}" "${HEAD_DONE}"
+assert_body "### Reviews with trailing spaces -> done" "done" \
+    "### Reviews  " "" "${HEAD_DONE}"
+
+assert_body "a done head line indented four spaces after a blank line -> pending" pending \
+    "### Reviews" "" "    $(veria_line "${HEAD_SHA}" "No new issues")"
+assert_body "a done head line indented one space -> pending" pending \
+    "### Reviews" "" " ${HEAD_DONE}"
+assert_body "a done head line indented by a tab -> pending" pending \
+    "### Reviews" "" "$(printf '\t%s' "${HEAD_DONE}")"
+assert_body "a done head line after a line indented four spaces -> pending" pending \
+    "### Reviews" "" "${OLD_DONE}" "" "    example:" "${HEAD_DONE}"
+assert_body "a done head line with a + list marker -> pending" pending \
+    "### Reviews" "" "+ ${HEAD_DONE#- }"
+assert_body "a done head line behind a quote marker -> pending" pending \
+    "### Reviews" "" "> ${HEAD_DONE}"
+assert_body "a done head line under an indented ### Reviews -> pending" pending \
+    "  ### Reviews" "" "${HEAD_DONE}"
+assert_body "a done head line under #### Reviews -> pending" pending \
+    "#### Reviews" "" "${HEAD_DONE}"
+
+assert_body "a head-commit bullet under a ### PR overview indented two spaces -> pending" pending \
+    "### Reviews" "" "Earlier reviews are listed below." "  ### PR overview" "" \
+    "- [Latest commit](${HEAD_LINK}) updates the default value"
+assert_body "a done head line after a paragraph under ### Reviews -> pending" pending \
+    "### Reviews" "" "Example:" "${HEAD_DONE}"
+assert_body "a done head line inside an HTML comment under ### Reviews -> pending" pending \
+    "### Reviews" "" "<!--" "${HEAD_DONE}" "-->"
+assert_body "a done head line under a second ### Reviews -> pending" pending \
+    "### Reviews" "" "${OLD_DONE}" "" "### Open issues (1)" "" "### Reviews" "" "${HEAD_DONE}"
+
 assert_body "a fenced example holding ### Reviews and a done head line, the real section without one -> pending" pending \
     "### PR overview" "" '```markdown' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
 assert_body "the same example in a ~~~ fence -> pending" pending \
     "### PR overview" "" '~~~markdown' "### Reviews" "" "${HEAD_DONE}" '~~~' "" "### Reviews" "" "${OLD_DONE}"
 assert_body "a done head line fenced under the real ### Reviews -> pending" pending \
     "### Reviews" "" "${OLD_DONE}" "" '```' "${HEAD_DONE}" '```'
-assert_body "a done head line after a fence that never closes -> pending" pending \
+assert_body "a done head line after a fence line with no closing line -> pending" pending \
     "### Reviews" "" '```' "${HEAD_DONE}"
-assert_body "a shorter fence line does not close a four-backtick fence -> pending" pending \
-    '````' '```' "### Reviews" "" "${HEAD_DONE}" '````' "" "### Reviews" "" "${OLD_DONE}"
-assert_body "a ~~~ line does not close a backtick fence -> pending" pending \
-    '```' '~~~' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
-assert_body "a backtick line does not close a ~~~ fence -> pending" pending \
-    '~~~' '```' "### Reviews" "" "${HEAD_DONE}" '~~~' "" "### Reviews" "" "${OLD_DONE}"
-assert_body "a fence line with text after it does not close the fence -> pending" pending \
-    '```' '``` js' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
-assert_body "a fence line indented four spaces does not close the fence -> pending" pending \
-    '```' '    ```' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
-assert_body "a done head line in a fence inside a list item -> pending" pending \
-    "### Reviews" "" "${OLD_DONE}" '- ```' "  ${HEAD_DONE}" '  ```'
-assert_body "a fence line behind a list marker is never closed -> pending" pending \
+assert_body "a done head line after a fence in a list item and a fence at column 0 -> pending" pending \
+    "### Reviews" "" "${OLD_DONE}" "- example:" '  ```' "  text" '```' "${HEAD_DONE}" '```'
+assert_body "a done head line after a fence line behind a list marker -> pending" pending \
     "### Reviews" "" "${OLD_DONE}" '- ```' '```' "${HEAD_DONE}"
-assert_body "a fence line behind a quote marker is never closed -> pending" pending \
-    "### Reviews" "" "${OLD_DONE}" '> ```' '```' "${HEAD_DONE}"
-assert_body "a backtick line with a backtick in its text is never closed -> pending" pending \
-    '```a`b' '```' "### Reviews" "" "${HEAD_DONE}" '```' "" "### Reviews" "" "${OLD_DONE}"
-assert_body "a closed fence before the real ### Reviews with a done head line -> done" "done" \
+assert_body "a done head line under ### Reviews inside a fence indented four spaces -> pending" pending \
+    '    ```' "### Reviews" "" "${HEAD_DONE}" '    ```'
+assert_body "a done head line under ### Reviews after a fenced block that closed -> pending" pending \
     "### PR overview" "" '```js' "const a = 1" '```' "" "### Reviews" "" "${HEAD_DONE}"
-assert_body "a longer fence line closes the fence -> done" "done" \
-    '~~~' "### Reviews" '~~~~~' "" "### Reviews" "" "${HEAD_DONE}"
-assert_body "a closed fence under ### Reviews before the done head line -> done" "done" \
-    "### Reviews" "" '```' "${OLD_DONE}" '```' "${HEAD_DONE}"
+assert_body "a done head line followed by a fence line -> pending" pending \
+    "### Reviews" "" "${HEAD_DONE}" "" '~~~' "text" '~~~'
 
 assert "a run with Veria's name in another app's suite is not Veria's run" \
     "$(with_veria "$(jq -c -n --argjson a "$(suite 15368 "${V_SUITE}" "${HEAD_RUN}")" '{suites: [$a]}')" '{"now": "2026-08-12T10:06:00Z"}')" \

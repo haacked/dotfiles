@@ -49,8 +49,9 @@
 # Veria keeps one issue comment and edits it in place. Its "### Reviews" list has
 # one line per commit, `- [<short>](…/commits/<full sha>) — <status>`. The
 # status reads "In progress" until Veria posts its review. The head's line is a
-# list line under the "### Reviews" heading whose first link is the head commit
-# and that has status text after the link. The jq reads it from the
+# list line at column 0 in the first "### Reviews" section whose first link is
+# the head commit and that has status text after the link. A comment that holds
+# a code fence line has no head line. The jq reads the head's line from the
 # newest-updated comment from veria-ai[bot] with type Bot. Veria is done at the
 # head when the status is anything other than "In progress", so a wording change
 # ends the wait instead of hanging it. Veria is pending while the status reads
@@ -146,33 +147,29 @@ def VERIA_GRACE_SECONDS: 300;
 def is_veria_comment: .login == VERIA_LOGIN and .type == "Bot";
 
 # Whether the comment's "### Reviews" line for the full head SHA shows a finished
-# review, or null when that section has no line for it.
+# review, or null when the comment has no such line.
 #
-# Lines inside a fenced code block are skipped. A fence opens on a line of up to
-# three spaces and then three or more backticks or tildes. It closes on a line of
-# up to three spaces, at least as many of the same character, and nothing else.
-# A fence line behind a list or quote marker or deeper indentation, or a backtick
-# fence line with a backtick in its text, hides every line after it, because
-# Markdown ends such a block by rules that this scan does not follow.
+# The scan does not parse Markdown. It accepts only the shape that Veria writes,
+# so text that Markdown shows as code or as a comment cannot complete the review.
+# The section opens at the first line that is exactly "### Reviews" at column 0.
+# It holds blank lines and lines that start with "- [" or "* [" at column 0. Any
+# other line ends it, and no later heading opens another. A line whose first
+# characters after any indentation are three backticks or tildes makes the result
+# null, wherever it is.
 def veria_line_done($head):
-  [ foreach ((.body // "") | splits("\r?\n")) as $text ({reviews: false, fence: null, code: false};
-      ($text | capture("^ {0,3}(?<mark>`{3,}|~{3,})(?<rest>.*)$") // null) as $fence
-      | if .fence == "unclosed" then .
-        elif .fence != null then
-          if $fence != null and $fence.mark[:1] == .fence.char and ($fence.mark | length) >= .fence.length
-             and ($fence.rest | test("^\\s*$"))
-          then .fence = null else . end
-        elif $fence != null and ($fence.mark[:1] == "~" or ($fence.rest | contains("`") | not)) then
-          .code = true | .fence = {char: $fence.mark[:1], length: ($fence.mark | length)}
-        elif $text | test("^[\\s>*+0-9.)-]*(`{3}|~~~)") then .code = true | .fence = "unclosed"
-        elif $text | test("^#{1,6}\\s") then .code = false | .reviews = ($text | test("^###\\s+Reviews\\s*$"))
-        else .code = false end;
-      select((.code | not) and .reviews) | $text)
-    | capture("^\\s*[-*] \\[[^\\]]*\\]\\((?<url>[^)]*)\\)(?<status>.*)$")
-    | select(.url | endswith("/commits/\($head)"))
-    | .status | select(test("[[:alnum:]]"))
-    | test("in progress"; "i") | not ]
-  | if length == 0 then null else all end;
+  [ (.body // "") | splits("\r?\n") ] as $lines
+  | if any($lines[]; test("^\\s*(```|~~~)")) then null else
+      [ foreach $lines[] as $text ("before";
+          if . == "before" then (if $text | test("^### Reviews\\s*$") then "open" else . end)
+          elif . == "open" and ($text | test("^\\s*$|^[-*] \\[")) then .
+          else "ended" end;
+          select(. == "open") | $text)
+        | capture("^[-*] \\[[^\\]]*\\]\\((?<url>[^)]*)\\)(?<status>.*)$")
+        | select(.url | endswith("/commits/\($head)"))
+        | .status | select(test("[[:alnum:]]"))
+        | test("in progress"; "i") | not ]
+      | if length == 0 then null else all end
+    end;
 
 def veria($in; $head):
   ($in.veria_repo // null) as $repo

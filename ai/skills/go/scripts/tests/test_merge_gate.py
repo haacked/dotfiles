@@ -980,10 +980,21 @@ class VeriaGateTest(MergeGateTest):
             with self.subTest(fence=fence):
                 self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(body=fenced_example(fence))))
 
+    def test_done_head_line_that_is_not_a_reviews_list_line_at_column_0_refuses(self):
+        done = veria_line("No new issues")
+        bodies = {
+            "indented four spaces": f"### Reviews\n\n    {done}\n",
+            "after a fence in a list item": f"### Reviews\n\n- example:\n  ```\n  text\n```\n{done}\n```\n",
+            "under an indented heading": f"### Reviews\n\nEarlier reviews.\n  ### PR overview\n\n{done}\n",
+        }
+        for name, body in bodies.items():
+            with self.subTest(name=name):
+                self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(body=body)))
+
     def test_in_progress_head_line_refuses_whenever_the_comment_was_updated(self):
         for updated in (VERIA_SUITE, VERIA_STARTED, VERIA_COMMENTED):
             with self.subTest(updated=updated):
-                self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("In progress"), updated=updated)))
+                self.assert_veria_refused(with_veria(posthog_ready(), COMPLETED_RUN, veria_comment(veria_line("In progress"), updated=updated)))
 
     def test_in_progress_head_line_without_a_run_refuses_after_the_grace_window(self):
         repo = veria_repo(suite_at=VERIA_SUITE)
@@ -1739,11 +1750,7 @@ class MainVeriaTest(FakeGhTest):
 # Each case is (veria repository, Veria comments, the Veria state both paths must reach). The comment bodies hold the characters
 # JSON escapes and the line endings a body can carry, because the wait loop reads the body
 # through jq and the gate reads it through Python before both hand it to pending-reviews.jq.
-ESCAPED_BODY = veria_body(
-    'He said "don\'t merge" and pasted C:\\temp\\new\tfile \N{ROCKET}',
-    veria_line("In progress", OLD),
-    veria_line("1 new issue"),
-)
+ESCAPED_BODY = "### PR overview\n\n" + 'He said "don\'t merge" and pasted C:\\temp\\new\tfile \N{ROCKET}' + "\n\n### Reviews\n\n" + veria_line("In progress", OLD) + "\n" + veria_line("1 new issue") + "\n"
 PARITY_CASES = {
     "head line in progress": (RUNNING, [veria_comment(veria_line("In progress"))], "pending"),
     "head line done while the run is in progress": (RUNNING, [veria_comment(veria_line("2 new issues, 1 fixed"))], "done"),
