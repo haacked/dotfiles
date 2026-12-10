@@ -85,8 +85,8 @@ git_quiet() {
 
 # new_repo -> creates a clone of a fresh bare origin whose main has one
 # commit, checks out a feature branch, and cd's into the clone. The path of
-# origin ends in github.com/acme/origin.git, so derive_org_repo reads acme as
-# origin's owner.
+# origin ends in github.com/acme/origin.git, so the script reads acme as
+# origin's owner and origin as its repo.
 new_repo() {
     local dir
     dir=$(mktemp -d "${TESTTMP}/repo.XXXXXX")
@@ -124,10 +124,11 @@ facts() {
     eval "$out"
 }
 
-pr_json='[{"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"acme"}}]'
+pr_json='[{"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"acme"},"headRepository":{"name":"origin"}}]'
 
-pr_list_head() {
-    sed -n '/^--head$/{n;p;}' "$STUB_PR_ARGS"
+# pr_list_arg <flag> -> prints the value `gh pr list` got for <flag>.
+pr_list_arg() {
+    sed -n "/^$1\$/{n;p;}" "$STUB_PR_ARGS"
 }
 
 # track <branch> <merge-ref> [remote] -> sets <branch>'s upstream.
@@ -324,7 +325,7 @@ test_remote_sha_reported() {
     facts
     assert_eq "remote sha" "$(git rev-parse HEAD)" "$REMOTE_SHA"
     assert_eq "no upstream: remote branch is the local name" feature "$REMOTE_BRANCH"
-    assert_eq "no upstream: PR lookup uses the local name" feature "$(pr_list_head)"
+    assert_eq "no upstream: PR lookup uses the local name" feature "$(pr_list_arg --head)"
     assert_eq "pushed branch: clear" "" "$UNCLEAR"
 }
 
@@ -354,7 +355,7 @@ renamed_session_repo() {
     track session refs/heads/security/foo
 }
 
-pr_on_p_json='[{"number":7,"author":{"login":"me"},"baseRefName":"p","headRepositoryOwner":{"login":"acme"}}]'
+pr_on_p_json='[{"number":7,"author":{"login":"me"},"baseRefName":"p","headRepositoryOwner":{"login":"acme"},"headRepository":{"name":"origin"}}]'
 
 test_renamed_upstream_names_the_remote_branch() {
     renamed_session_repo
@@ -362,7 +363,7 @@ test_renamed_upstream_names_the_remote_branch() {
     assert_eq "renamed upstream: exit 0" 0 "$rc"
     assert_eq "renamed upstream: branch keeps the local name" session "$BRANCH"
     assert_eq "renamed upstream: remote branch" security/foo "$REMOTE_BRANCH"
-    assert_eq "renamed upstream: PR lookup uses the remote branch" security/foo "$(pr_list_head)"
+    assert_eq "renamed upstream: PR lookup uses the remote branch" security/foo "$(pr_list_arg --head)"
     assert_eq "renamed upstream: PR" 7 "$PR"
     assert_eq "renamed upstream: remote sha" "$(git rev-parse HEAD)" "$REMOTE_SHA"
     assert_contains "renamed upstream: unclear asks the user to confirm" \
@@ -409,8 +410,8 @@ test_pr_on_another_base_refuses() {
 test_fork_pr_with_the_same_branch_name_is_ignored() {
     renamed_session_repo
     STUB_PR_JSON='[
-        {"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"}},
-        {"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"Acme"}}]' \
+        {"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"},"headRepository":{"name":"origin"}},
+        {"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"Acme"},"headRepository":{"name":"Origin"}}]' \
         STUB_REVIEWS_JSON='[{"state":"COMMENTED","user":{"login":"alice","type":"User"}}]' facts
     assert_eq "fork PR listed first: exit 0" 0 "$rc"
     assert_eq "fork PR listed first: origin's PR" 7 "$PR"
@@ -420,19 +421,44 @@ test_fork_pr_with_the_same_branch_name_is_ignored() {
 
 test_only_a_fork_pr_is_no_pr() {
     renamed_session_repo
-    STUB_PR_JSON='[{"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"}}]' facts
+    STUB_PR_JSON='[{"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"},"headRepository":{"name":"origin"}}]' facts
     assert_eq "only a fork PR: exit 0" 0 "$rc"
     assert_eq "only a fork PR: no PR" "" "$PR"
 }
 
-test_unknown_origin_owner_is_unclear() {
+# The stub answers for whichever repo gh selects, as GH_REPO can make it.
+test_pr_from_another_repo_of_the_same_owner_is_ignored() {
     renamed_session_repo
-    ln -s "$(git remote get-url origin)" ../plain.git
-    git remote set-url origin "$(cd .. && pwd)/plain.git"
-    STUB_PR_JSON="$pr_on_p_json" facts
-    assert_eq "unknown origin owner: exit 0" 0 "$rc"
-    assert_eq "unknown origin owner: no PR" "" "$PR"
-    assert_contains "unknown origin owner: unclear" "could not find origin's owner" "$UNCLEAR"
+    STUB_PR_JSON='[{"number":9,"author":{"login":"me"},"baseRefName":"release","headRepositoryOwner":{"login":"acme"},"headRepository":{"name":"service-b"}}]' facts
+    assert_eq "PR from another repo of the owner: exit 0" 0 "$rc"
+    assert_eq "PR from another repo of the owner: no PR" "" "$PR"
+}
+
+test_origin_on_another_host_finds_the_pr() {
+    renamed_session_repo
+    mkdir -p ../ghe.example.com/acme
+    ln -s "$(git remote get-url origin)" ../ghe.example.com/acme/app.git
+    git remote set-url origin "$(cd .. && pwd)/ghe.example.com/acme/app.git/"
+    STUB_PR_JSON='[{"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"acme"},"headRepository":{"name":"app"}}]' \
+        STUB_REVIEWS_JSON='[{"state":"COMMENTED","user":{"login":"alice","type":"User"}}]' facts
+    assert_eq "origin on another host: exit 0" 0 "$rc"
+    assert_eq "origin on another host: PR" 7 "$PR"
+    assert_eq "origin on another host: merge" merge "$STRATEGY"
+}
+
+test_pr_lookup_lists_up_to_100() {
+    new_repo
+    facts
+    assert_eq "PR lookup: limit" 100 "$(pr_list_arg --limit)"
+}
+
+test_origin_without_owner_and_repo_is_unclear() {
+    renamed_session_repo
+    git remote set-url origin plain.git
+    STUB_PR_JSON="$pr_json" facts
+    assert_eq "origin without owner and repo: exit 0" 0 "$rc"
+    assert_eq "origin without owner and repo: no PR" "" "$PR"
+    assert_contains "origin without owner and repo: unclear" "could not read origin's owner and repo" "$UNCLEAR"
 }
 
 test_several_merge_entries_use_the_first() {
@@ -553,7 +579,10 @@ test_upstream_on_stacked_parent_is_unclear
 test_pr_on_another_base_refuses
 test_fork_pr_with_the_same_branch_name_is_ignored
 test_only_a_fork_pr_is_no_pr
-test_unknown_origin_owner_is_unclear
+test_pr_from_another_repo_of_the_same_owner_is_ignored
+test_origin_on_another_host_finds_the_pr
+test_pr_lookup_lists_up_to_100
+test_origin_without_owner_and_repo_is_unclear
 test_several_merge_entries_use_the_first
 test_pr_on_given_stacked_base_passes
 test_excluded_or_foreign_upstream_uses_local_name

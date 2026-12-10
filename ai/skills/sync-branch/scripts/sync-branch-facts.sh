@@ -12,8 +12,8 @@
 #   REMOTE_BRANCH   branch on origin that BRANCH pushes to: its upstream's name
 #                   when the upstream is on origin and is not the base or default
 #                   branch, and BRANCH otherwise
-#   PR              number of the open PR whose head is REMOTE_BRANCH in the repo of
-#                   origin's owner, empty when there is none
+#   PR              number of the open PR whose head is REMOTE_BRANCH in origin's
+#                   repo, empty when there is none
 #   PR_AUTHOR       login of the PR author
 #   ORG             owner of the GitHub repo, empty when gh could not find it
 #   REVIEWERS       comma-separated reviewers other than the PR author who are not bots
@@ -91,13 +91,19 @@ if [[ "$remote_branch" != "$branch" ]]; then
 fi
 
 pr="" pr_author="" reviewers=""
-if ! derive_org_repo; then
-    note "could not find origin's owner on GitHub, so the branch's PR and its reviewers are unknown"
-elif pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state open --json number,author,baseRefName,headRepositoryOwner 2>/dev/null); then
+origin_url=$(git remote get-url origin 2>/dev/null) || origin_url=""
+origin_url=${origin_url%/}
+origin_url=${origin_url%.git}
+if [[ ! "$origin_url" =~ [:/]([^:/]+)/([^/]+)$ ]]; then
+    note "could not read origin's owner and repo from its URL, so the branch's PR and its reviewers are unknown"
+elif pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state open --limit 100 --json number,author,baseRefName,headRepositoryOwner,headRepository 2>/dev/null); then
     # `gh pr list --head` also lists a fork's PR whose branch has the same name.
-    # The branch pushes to origin, so its PR's head is in origin's owner's repo.
-    pr_json=$(jq --arg owner "$REPO_ORG" \
-        '[.[] | select((.headRepositoryOwner.login // "" | ascii_downcase) == ($owner | ascii_downcase))]' <<<"$pr_json")
+    # gh can also list another repo than origin's, as when GH_REPO is set.
+    # The branch pushes to origin, so its PR's head is in origin's repo.
+    pr_json=$(jq --arg owner "${BASH_REMATCH[1]}" --arg name "${BASH_REMATCH[2]}" \
+        '[.[] | select(
+            (.headRepositoryOwner.login // "" | ascii_downcase) == ($owner | ascii_downcase)
+            and (.headRepository.name // "" | ascii_downcase) == ($name | ascii_downcase))]' <<<"$pr_json")
     pr=$(jq -r '.[0].number // empty' <<<"$pr_json")
     pr_author=$(jq -r '.[0].author.login // empty' <<<"$pr_json")
     pr_base=$(jq -r '.[0].baseRefName // empty' <<<"$pr_json")
@@ -105,7 +111,7 @@ elif pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state o
     # of a branch that pushes under another name. Syncing onto the wrong base
     # would rewrite the PR's history against a branch the PR does not target.
     if [[ -n "$pr_base" && "$pr_base" != "$base" ]]; then
-        refuse "PR #$pr targets '$pr_base', but the base given is '$base'; fetch '$pr_base' and resolve the base with --parent origin/$pr_base"
+        refuse "PR #$pr targets '$pr_base', but the base given is '$base'"
     fi
 else
     note "could not look up the branch's PR on GitHub, so its reviewers are unknown"

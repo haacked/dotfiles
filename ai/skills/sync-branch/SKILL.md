@@ -36,7 +36,7 @@ git fetch origin "$BASE"
 FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS"
 ```
 
-If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, remote commits that HEAD lacks, or an open PR that targets another base than `BASE`): report its message and **stop**. The exception is the refusal for a PR on another base, which `git-pr-base.sh` misses when the PR's branch has another name from `BRANCH`. For that one, run `git fetch origin "+refs/heads/<pr-base>:refs/remotes/origin/<pr-base>"` and repeat this step with `git-pr-base.sh --parent origin/<pr-base>`, taking `<pr-base>` from the message. The fetch names `refs/remotes/origin/<pr-base>` because a clone that fetches only some branches would otherwise leave `origin/<pr-base>` missing. The `origin/` prefix keeps a stale local branch of that name from standing in for the fetched one.
+If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, remote commits that HEAD lacks, or an open PR that targets another base than `BASE`): report its message and **stop**.
 
 The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets the commit count above which it picks squash.
 
