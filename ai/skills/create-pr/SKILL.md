@@ -80,7 +80,19 @@ git diff "$REF"...HEAD --stat                                                 # 
 if [ -n "$PR" ]; then gh pr view "$PR" --json number,title,isDraft,url; fi    # existing PR's display fields
 ```
 
-The helper already determined whether an open PR exists: a non-empty `PR` means you will **update** that PR rather than create a new one (see Step 9). `PR` can be empty-but-wrong in exactly two cases — you passed `--parent` (the override skips the PR lookup) or `NOTES` says GitHub was unreachable; in those cases check with `gh pr list --head "$(git rev-parse --abbrev-ref HEAD)" --state open --json number,title,isDraft,url --jq '.[0]'`.
+The helper already determined whether an open PR exists: a non-empty `PR` means you will **update** that PR rather than create a new one (see Step 9). `PR` can be empty-but-wrong in exactly two cases: you passed `--parent` (the override skips the PR lookup) or `NOTES` says GitHub was unreachable. In those cases run this lookup, which tries the local name first and the branch's upstream name on origin only when the local name has no PR, and sets `PR` and `PR_HEAD`:
+
+```bash
+. "$HOME/.dotfiles/bin/lib/git-origin-branch.sh"
+branch=$(git branch --show-current)
+upstream_name=$(origin_branch_name "$branch" "$DEFAULT" "${parent#origin/}" "$(git config --get "branch.$branch.parent" | sed 's|^origin/||')")
+for head in "$branch" "$upstream_name"; do
+  PR=$(gh pr list --head "$head" --state open --json number --jq '.[0].number // empty')
+  if [ -n "$PR" ]; then PR_HEAD="$head"; break; fi
+done
+```
+
+If `PR_HEAD` differs from the local branch name, apply the same stop as for a `NOTES` entry that says the helper found the PR through the upstream branch: show the user `PR` and `PR_HEAD` and wait until they confirm it is this branch's PR. If they say no, clear `PR` and `PR_HEAD`.
 
 When composing the PR body in Step 5, use the `--stat` output to decide how much diff to read:
 

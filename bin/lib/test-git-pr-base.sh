@@ -91,6 +91,7 @@ while [ "$#" -gt 0 ]; do
 done
 printf '%s\n' "$head" >> "$GH_LOG"
 [ -n "${GH_RC-}" ] && exit "$GH_RC"
+[ -n "${GH_RC_HEAD-}" ] && [ "$head" = "$GH_RC_HEAD" ] && exit 1
 if [ -n "${GH_TSV-}" ]; then
   printf '%s\n' "$GH_TSV"
 elif [ -n "${GH_PRS-}" ] && line=$(grep -m1 "^$head"$'\t' "$GH_PRS"); then
@@ -373,6 +374,12 @@ rc=0; resolve GH_RC=1 bash "$BIN" || rc=$?
 check_eq "failing gh with an upstream: one query" "$(queried_heads)" child
 assert "failing gh with an upstream: NOTES carries the warning" notes_contain 'could not check GitHub'
 assert_not "failing gh with an upstream: no upstream note" notes_contain 'through the upstream'
+
+rc=0; resolve GH_RC_HEAD=security/foo GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "failing upstream lookup: both names are queried" "$(queried_heads)" child,security/foo
+assert "failing upstream lookup: NOTES carries the warning" notes_contain 'could not check GitHub'
+assert "failing upstream lookup: falls back to default" test "$SOURCE" = default
+assert "failing upstream lookup: PR_HEAD is empty" test -z "$PR_HEAD"
 
 rc=0; resolve bash "$BIN" || rc=$?
 check_eq "neither name has a PR: both are queried" "$(queried_heads)" child,security/foo

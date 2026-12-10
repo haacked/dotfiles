@@ -145,7 +145,7 @@ get_pr_base() {
     esac
   done
 
-  local default="" default_ref="" branch="" base="" ref="" source="" pr="" pr_branch="" notes="" vet_ref="" cfg_parent=""
+  local default="" default_ref="" branch="" base="" ref="" source="" pr="" pr_head="" notes="" vet_ref="" cfg_parent=""
   default=$(run_bounded "$deadline" get_default_branch) || default=""
   [ -z "$default" ] && default="main"
   default_ref=$(_pr_base_resolve_ref "$default")
@@ -181,12 +181,12 @@ get_pr_base() {
   #    hand-created stacked PRs. `gh pr list --head` queries the API by branch
   #    name, so it works in worktrees and after re-clones.
   if [ -z "$base" ] && [ -n "$branch" ] && command -v gh >/dev/null 2>&1; then
-    local pr_line="" pr_rc=0 pr_base="" pr_head="$branch"
+    local pr_line="" pr_rc=0 pr_base="" lookup_head="$branch"
     pr_line=$(_pr_base_open_pr "$branch" "$deadline") || pr_rc=$?
     if [ "$pr_rc" -eq 0 ] && [ -z "${pr_line%%$'\t'*}" ]; then
-      pr_head=$(origin_branch_name "$branch" "$default" "${cfg_parent#origin/}")
-      if [ "$pr_head" != "$branch" ]; then
-        pr_line=$(_pr_base_open_pr "$pr_head" "$deadline") || pr_rc=$?
+      lookup_head=$(origin_branch_name "$branch" "$default" "${cfg_parent#origin/}")
+      if [ "$lookup_head" != "$branch" ]; then
+        pr_line=$(_pr_base_open_pr "$lookup_head" "$deadline") || pr_rc=$?
       fi
     fi
     if [ "$pr_rc" -ne 0 ]; then
@@ -202,7 +202,7 @@ get_pr_base() {
           base="$pr_base"
           source="pr"
           pr="${pr_line#*$'\t'}"
-          pr_branch="$pr_head"
+          pr_head="$lookup_head"
           if [ "$pr_head" != "$branch" ]; then
             _pr_base_note "found open PR #$pr through the upstream branch '$pr_head', not '$branch'; confirm origin/$pr_head is this branch's PR branch and not a branch it was created from"
           fi
@@ -247,7 +247,7 @@ get_pr_base() {
   printf 'REF=%q\n' "$ref"
   printf 'SOURCE=%q\n' "$source"
   printf 'PR=%q\n' "$pr"
-  printf 'PR_HEAD=%q\n' "$pr_branch"
+  printf 'PR_HEAD=%q\n' "$pr_head"
   printf 'DEFAULT=%q\n' "$default"
   printf 'NOTES=%q\n' "$notes"
 }
