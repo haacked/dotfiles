@@ -45,8 +45,9 @@ is_managed() {
 }
 
 # Other sessions write memory at any time. A person may also run git in this folder. The snapshot builds its
-# commit in a private index, so it never waits on .git/index.lock. update-index --remove records a file that
-# vanished after ls-files listed it as a deletion. The body runs in a subshell, so its exit, trap, and
+# commit in a private index, so it never waits on .git/index.lock. The private index starts empty and receives
+# only the memory files on disk, so the commit holds no other path, whatever HEAD holds. update-index --remove
+# skips a file that vanished after ls-files listed it. The body runs in a subshell, so its exit, trap, and
 # GIT_INDEX_FILE end with it.
 cmd_snapshot() (
   if ! is_managed; then
@@ -58,15 +59,25 @@ cmd_snapshot() (
   trap 'rm -rf "$tmp"' EXIT
   export GIT_INDEX_FILE="$tmp/index"
   old=$(g rev-parse -q --verify HEAD || true)
-  g read-tree "${old:---empty}"
+  g read-tree --empty
   touch "$tmp/start"
   staged=true
-  g ls-files -z --cached --others --exclude-from="$PROJECTS/.git/info/exclude" -- "$MEMORY_PATHSPEC" |
+  g ls-files -z --others --exclude-from="$PROJECTS/.git/info/exclude" -- "$MEMORY_PATHSPEC" 2>"$tmp/warnings" |
     g update-index -z --add --remove --stdin || staged=false
+  # ls-files exits 0 when it cannot open a folder. It prints only a warning. The files inside would then count
+  # as deleted.
+  if [[ -s "$tmp/warnings" ]]; then
+    cat "$tmp/warnings" >&2
+    staged=false
+  fi
   # A file that vanishes between git's lstat and open fails the update. A file that a session rewrites during
   # the read can stage an empty or partial version, and the update still succeeds. Either change leaves a memory
-  # file newer than the start file. The run then skips. The next run records the finished file.
-  if [[ -n "$(find "$PROJECTS"/*/memory -newer "$tmp/start" -print -quit 2>/dev/null)" ]]; then
+  # file newer than the start file. Renaming a memory folder or a project folder changes the time of the folder
+  # that holds it, and of nothing inside it. The run then skips. The next run records the finished file.
+  if [[ -n "$({
+    find "$PROJECTS" "$PROJECTS"/* -maxdepth 0 -newer "$tmp/start" -print -quit
+    find "$PROJECTS"/*/memory -newer "$tmp/start" -print -quit
+  } 2>/dev/null)" ]]; then
     echo "Skipped: a session changed memory while the snapshot read it"
     exit 0
   fi
@@ -74,23 +85,26 @@ cmd_snapshot() (
   [[ "$staged" == true ]] || exit 1
 
   changes=$(g diff --cached --name-status --no-renames)
-  if [[ -n "$changes" ]]; then
-    # shellcheck disable=SC2086 # The -p and the sha must split into two words.
-    commit=$(g commit-tree ${old:+-p $old} -m "Snapshot memory" -m "$changes" "$(g write-tree)")
-    # Git holds a ref lock for milliseconds, so update-ref waits up to 5 seconds for a git command run by hand
-    # in this folder. A process that died left any lock that outlasts the wait. That run fails.
-    if ! g -c core.filesRefLockTimeout=5000 update-ref HEAD "$commit" "$old"; then
-      if [[ "$(g rev-parse -q --verify HEAD || true)" != "$old" ]]; then
-        echo "Skipped: another git command moved HEAD during the snapshot"
-        exit 0
-      fi
-      exit 1
+  [[ -n "$changes" ]] || exit 0
+  # The message goes through stdin, because a long list of paths exceeds the size limit of one argument.
+  # shellcheck disable=SC2086 # The -p and the sha must split into two words.
+  commit=$(printf 'Snapshot memory\n\n%s\n' "$changes" | g commit-tree ${old:+-p $old} -F - "$(g write-tree)")
+  # Git holds a ref lock for milliseconds, so update-ref waits up to 5 seconds for a git command run by hand
+  # in this folder. A process that died left any lock that outlasts the wait. That run fails.
+  if ! g -c core.filesRefLockTimeout=5000 update-ref HEAD "$commit" "$old"; then
+    if [[ "$(g rev-parse -q --verify HEAD || true)" != "$old" ]]; then
+      echo "Skipped: another git command moved HEAD during the snapshot"
+      exit 0
     fi
-    echo "Committed $(grep -c '' <<<"$changes") changed files"
+    exit 1
   fi
+  echo "Committed $(grep -c '' <<<"$changes") changed files"
   # With the shared index matching HEAD, `git status` in the folder shows only changes since this snapshot.
-  # The move replaces any index that a person staged by hand in this folder.
-  mv -f "$GIT_INDEX_FILE" "$PROJECTS/.git/index"
+  # The move replaces any index that a person staged by hand in this folder. A run that commits nothing leaves
+  # the shared index alone. A run whose commit a later snapshot has already built on also leaves it alone.
+  if [[ "$(g rev-parse -q --verify HEAD)" == "$commit" ]]; then
+    mv -f "$GIT_INDEX_FILE" "$PROJECTS/.git/index"
+  fi
 )
 
 cmd_init() {

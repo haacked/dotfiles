@@ -45,6 +45,8 @@ STUB
 #   touch-memory: update-index changes a memory file and fails, as a session writing during the read would.
 #   rewrite-memory: update-index succeeds, then a memory file changes, as a rewrite after git's lstat would.
 #   move-head: update-ref first moves HEAD, as a git command run by hand during the snapshot would.
+#   swap-memory: update-index first replaces a memory folder with a folder prepared earlier.
+#   overlap: a second snapshot runs to its end right after update-ref.
 mkdir -p "$STUBS/git-stub"
 REAL_GIT=$(command -v git)
 export REAL_GIT
@@ -59,6 +61,14 @@ case "$GIT_STUB_MODE $*" in
   move-head*update-ref*)
     moved=$("$REAL_GIT" -C "$PROJECTS" commit-tree -p HEAD -m moved "$("$REAL_GIT" -C "$PROJECTS" rev-parse 'HEAD^{tree}')")
     "$REAL_GIT" -C "$PROJECTS" update-ref HEAD "$moved" ;;
+  swap-memory*update-index*)
+    mv "$PROJECTS/-repo/memory" "$PROJECTS/-repo/memory.old"
+    mv "$PROJECTS/-repo/prepared" "$PROJECTS/-repo/memory" ;;
+  overlap*update-ref*)
+    "$REAL_GIT" "$@" || exit
+    echo "second" >"$PROJECTS/-repo/memory/fact.md"
+    GIT_STUB_MODE="" "$BIN" snapshot >/dev/null
+    exit 0 ;;
 esac
 exec "$REAL_GIT" "$@"
 STUB
@@ -94,7 +104,7 @@ setup() {
 [core]
   hooksPath = $STUBS/hooks
 EOF
-  export STUB_STATE PROJECTS
+  export STUB_STATE PROJECTS BIN
 }
 
 # The decoy GIT_DIR and the system config check that the script ignores both.
@@ -106,7 +116,7 @@ run() {
 
 g() { HOME="$FAKE_HOME" git -C "$PROJECTS" "$@"; }
 commit_count() { g rev-list --count HEAD; }
-tracked() { g ls-files | tr '\n' ' '; }
+tracked() { g ls-tree -r --name-only HEAD | tr '\n' ' '; }
 loaded() { cat "$STUB_STATE/loaded"; }
 
 EXPECTED_TRACKED="-/memory/MEMORY.md -other/memory/MEMORY.md -repo/memory/MEMORY.md -repo/memory/fact.md -repo/memory/sub/x.md "
@@ -197,6 +207,74 @@ run snapshot
 check_eq "snapshot exits 0" "$STATUS" 0
 check_eq "tracked set" "$(tracked)" "-/memory/MEMORY.md -other/memory/MEMORY.md -repo/memory/MEMORY.md -repo/memory/fact.md -repo/memory/new.md -repo/memory/sub/x.md "
 
+echo "snapshot: drops a file outside memory that a commit made by hand holds"
+setup leak-committed
+run init
+g add -f -- -repo/abc.jsonl
+g -c core.hooksPath=/dev/null commit -q -m "by hand"
+echo "new" >"$PROJECTS/-repo/memory/new.md"
+run snapshot
+check_eq "snapshot exits 0" "$STATUS" 0
+check_eq "tracked set" "$(tracked)" "-/memory/MEMORY.md -other/memory/MEMORY.md -repo/memory/MEMORY.md -repo/memory/fact.md -repo/memory/new.md -repo/memory/sub/x.md "
+
+echo "snapshot: records a file replaced by a folder and a folder replaced by a file"
+setup replace
+echo "topic" >"$PROJECTS/-repo/memory/topic"
+run init
+rm "$PROJECTS/-repo/memory/topic"
+mkdir "$PROJECTS/-repo/memory/topic"
+echo "note" >"$PROJECTS/-repo/memory/topic/note.md"
+rm -r "$PROJECTS/-repo/memory/sub"
+echo "flat" >"$PROJECTS/-repo/memory/sub"
+run snapshot
+check_eq "snapshot exits 0" "$STATUS" 0
+check_eq "file inside the new folder recorded" "$(g show HEAD:-repo/memory/topic/note.md)" note
+check_eq "file that replaced the folder recorded" "$(g show HEAD:-repo/memory/sub)" flat
+check_eq "working tree is clean" "$(g status --porcelain)" ""
+
+echo "snapshot: records a rename that changes only the case of a name"
+setup case
+run init
+if [[ -e "$PROJECTS/-REPO" ]]; then
+  mv "$PROJECTS/-repo/memory/fact.md" "$PROJECTS/-repo/memory/FACT.md"
+  run snapshot
+  check_eq "snapshot exits 0" "$STATUS" 0
+  check_eq "tracked set" "$(tracked)" "-/memory/MEMORY.md -other/memory/MEMORY.md -repo/memory/FACT.md -repo/memory/MEMORY.md -repo/memory/sub/x.md "
+fi
+
+echo "snapshot: commits more changed paths than one argument can hold"
+setup many
+long=$(printf '%0220d' 0)
+mkdir -p "$PROJECTS/-repo/memory/$long/$long/$long"
+for ((n = 1; n <= 1600; n++)); do
+  : >"$PROJECTS/-repo/memory/$long/$long/$long/$n.md"
+done
+run init
+check_eq "init exits 0" "$STATUS" 0
+check_eq "one commit" "$(commit_count)" 1
+check_eq "every file recorded" "$(g ls-tree -r --name-only HEAD | grep -c "$long")" 1600
+
+echo "snapshot: keeps a change staged by hand when it commits nothing"
+setup staged
+run init
+echo "staged" >"$PROJECTS/-repo/memory/fact.md"
+g add -- -repo/memory/fact.md
+echo "fact" >"$PROJECTS/-repo/memory/fact.md"
+run snapshot
+check_eq "snapshot exits 0" "$STATUS" 0
+check_eq "still one commit" "$(commit_count)" 1
+check_eq "staged version kept" "$(g show :-repo/memory/fact.md)" staged
+
+echo "snapshot: keeps the index of a snapshot that finished after its own commit"
+setup overlap
+run init
+echo "first" >"$PROJECTS/-repo/memory/fact.md"
+PATH="$STUBS/git-stub:$PATH" GIT_STUB_MODE=overlap run snapshot
+check_eq "snapshot exits 0" "$STATUS" 0
+check_eq "three commits" "$(commit_count)" 3
+check_eq "HEAD holds the later snapshot" "$(g show HEAD:-repo/memory/fact.md)" second
+check_eq "index matches HEAD" "$(g status --porcelain)" ""
+
 echo "snapshot: commits while another git process holds the index lock"
 setup lock
 run init
@@ -251,6 +329,20 @@ run snapshot
 check_eq "next snapshot exits 0" "$STATUS" 0
 check_eq "next snapshot records the rewrite" "$(g show HEAD:-repo/memory/fact.md)" rewritten
 
+echo "snapshot: skips when a memory folder is replaced after staging listed it"
+setup swapped
+run init
+mkdir "$PROJECTS/-repo/prepared"
+echo "new" >"$PROJECTS/-repo/prepared/new.md"
+touch -t 202001010000 "$PROJECTS/-repo/prepared/new.md" "$PROJECTS/-repo/prepared"
+PATH="$STUBS/git-stub:$PATH" GIT_STUB_MODE=swap-memory run snapshot
+check_eq "snapshot exits 0" "$STATUS" 0
+assert "says it skipped" grep -q "Skipped" <<<"$OUT"
+check_eq "no new commit" "$(commit_count)" 1
+run snapshot
+check_eq "next snapshot exits 0" "$STATUS" 0
+check_eq "next snapshot records the new folder" "$(g ls-tree -r --name-only HEAD -- -repo | tr '\n' ' ')" "-repo/memory/new.md "
+
 echo "snapshot: tolerates a concurrent writer"
 setup concurrent
 run init
@@ -292,6 +384,24 @@ if [[ $EUID -ne 0 ]]; then
   check_eq "no new commit" "$(commit_count)" 1
 fi
 chmod 644 "$PROJECTS/-repo/memory/locked.md"
+
+echo "snapshot: fails on a memory folder it cannot read"
+setup unreadable-dir
+run init
+mkdir "$PROJECTS/-repo/memory/private"
+echo "note" >"$PROJECTS/-repo/memory/private/note.md"
+for dir in private sub; do
+  chmod 000 "$PROJECTS/-repo/memory/$dir"
+  touch -t 202001010000 "$PROJECTS/-repo/memory/$dir" "$PROJECTS/-repo/memory"
+  if [[ $EUID -ne 0 ]]; then
+    run snapshot
+    check_eq "snapshot fails on $dir" "$STATUS" 1
+    assert "error names $dir" grep -q "memory/$dir" <<<"$ERR"
+    check_eq "no new commit" "$(commit_count)" 1
+  fi
+  chmod 755 "$PROJECTS/-repo/memory/$dir"
+  rm -rf "$PROJECTS/-repo/memory/private"
+done
 
 echo "install: initializes, links the agent, and loads it"
 setup install
