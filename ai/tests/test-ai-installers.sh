@@ -427,13 +427,17 @@ fi
 allowed() { # rule
 	jq -e --arg rule "$1" '.permissions.allow | index($rule)' "$FAKE_HOME/.claude/settings.json" >/dev/null
 }
-printf '%s\n' '{"permissions": {"allow": ["Bash(gh api:*)", "Bash(my-own-tool:*)"]}}' >"$FAKE_HOME/.claude/settings.json"
+retired_rules=('Bash(gh api:*)' 'Bash(bash:*)' 'Bash(zsh:*)' 'Bash(curl:*)' 'Bash(python:*)' 'Bash(python3:*)' 'Bash(node:*)'
+	'Bash(python -c:*)' 'Bash(source:*)' 'Bash(npx:*)' 'Bash(xargs:*)' 'Bash(claude:*)')
+jq -n --args '{"permissions": {"allow": ($ARGS.positional + ["Bash(my-own-tool:*)"])}}' "${retired_rules[@]}" >"$FAKE_HOME/.claude/settings.json"
 if run_installer "${REPO_ROOT}/ai/configure-tool-permissions.sh"; then
-	if allowed 'Bash(gh api:*)'; then
-		fail "Permissions remove the retired gh api rule"
-	else
-		pass
-	fi
+	for rule in "${retired_rules[@]}"; do
+		if allowed "$rule"; then
+			fail "Permissions remove the retired rule $rule"
+		else
+			pass
+		fi
+	done
 	check "Permissions keep a hand-added rule" allowed 'Bash(my-own-tool:*)'
 	check "Permissions add the shipped rules" allowed 'Bash(git log:*)'
 else
