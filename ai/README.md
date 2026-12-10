@@ -28,6 +28,16 @@ CLAUDE_CONFIG_DIR=~/.claude-automation claude
 
 Run `/login` with the automation account and confirm it with `/status`. The jobs send Slack messages through the claude.ai Slack connector, so that account must have Slack connected on claude.ai; on a Team plan, an org owner may have to allow the connector first. `CLAUDE_CONFIG_DIR=~/.claude-automation claude mcp list` shows `claude.ai Slack` as connected once it is ready, and `/mcp` authenticates any other server that asks. A `claude setup-token` token does not work for this account, because it cannot load claude.ai connectors.
 
+## Memory history
+
+`bin/claude-memory-history` keeps a local Git history of Claude Code's memory files. The repository is `~/.claude/projects` itself, and it tracks only each project's `memory/` folder, so session transcripts and tool results never enter it. The memory folders stay in place instead of moving behind a link, because Claude Code asks for permission before every write that resolves through a link. The repository has no remote, because memory holds work details that should not leave this machine.
+
+Run `claude-memory-history install` once. It links the plist from `~/.dotfiles`, creates the repository, commits the current memory, and loads `com.haacked.claude-memory-history`, which runs `claude-memory-history snapshot` at 17 minutes past every hour and logs to `~/.local/state/claude-memory-history/launchd.log`. Each run records every memory file as it stands at that moment, so a file that sessions rewrite several times within one hour keeps only the version it had at the run. A run with no changes makes no commit.
+
+A snapshot builds its commit in a private index that starts empty and receives only the files on disk that match `*/memory/**`. No ignore file can widen what it commits, and a file outside memory that a commit made by hand added is absent from the next snapshot. The private index also means the snapshot never waits on `.git/index.lock`. After a commit, the snapshot replaces the shared index with the private one, which discards anything staged by hand. A run that commits nothing leaves the shared index alone. When a session deletes or rewrites a memory file while the snapshot reads it, or a memory or project folder is renamed, the run skips and exits 0, and the next run records the change. A memory file or folder that the snapshot cannot read fails the run. When a git command run by hand in the folder holds a ref lock, the snapshot waits up to 5 seconds for it, and it skips the run when that command moves HEAD. A ref lock that outlasts the wait fails the run, so the job shows as failing in `launchctl list`. A snapshot builds its commit with `git commit-tree`, which never signs, so it never asks Secretive for a key. Git runs with the global and system config turned off, so a snapshot runs none of the hooks they set. Browse the history with `git -C ~/.claude/projects log -p`.
+
+Only `~/.claude` is tracked. The other account folders (`~/.claude-max`, `~/.claude-personal`, `~/.claude-automation`) hold their own `projects` copies, most of them stale clones of `~/.claude/projects`, and they are left out for now.
+
 ## Shared sources
 
 - `AGENTS.md` contains global instructions and is linked as `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`.
