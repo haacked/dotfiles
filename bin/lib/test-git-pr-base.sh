@@ -395,8 +395,9 @@ assert "neither name has a PR: PR_HEAD is empty" test -z "$PR_HEAD"
 # `gh pr list --head` also returns a fork's PR from a branch of the same name.
 # The clone's origin is $UPSTREAM, so its owner is the directory above it.
 ORIGIN_OWNER=$(basename "$TESTTMP")
-pr_json() {  # $1 = head, $2 = head owner, $3 = base, $4 = number
-  printf '{"headRefName":"%s","headRepositoryOwner":{"login":"%s"},"baseRefName":"%s","number":%s}' "$@"
+pr_json() {  # $1 = head, $2 = head owner, $3 = base, $4 = number, $5 = head repository name
+  printf '{"headRefName":"%s","headRepositoryOwner":{"login":"%s"},"baseRefName":"%s","number":%s,"headRepository":{"name":"%s"}}' \
+    "$1" "$2" "$3" "$4" "${5:-upstream}"
 }
 rc=0; resolve GH_JSON="[$(pr_json security/foo someone-else main 99),$(pr_json security/foo "$ORIGIN_OWNER" parent 50)]" bash "$BIN" || rc=$?
 assert "fork PR listed first: PR is origin's" test "$PR" = 50
@@ -436,10 +437,19 @@ assert "fork has the local name, upstream lookup fails: NOTES carries the warnin
 # A push goes to origin's push URL, so that URL names the owner of the PR's
 # head repository.
 git remote set-url --push origin "$TESTTMP/pusher/repo.git"
-rc=0; resolve GH_JSON="[$(pr_json security/foo "$ORIGIN_OWNER" main 99),$(pr_json security/foo pusher parent 50)]" bash "$BIN" || rc=$?
+rc=0; resolve GH_JSON="[$(pr_json security/foo "$ORIGIN_OWNER" main 99),$(pr_json security/foo pusher parent 50 repo)]" bash "$BIN" || rc=$?
 assert "push URL has another owner: PR is the push owner's" test "$PR" = 50
 rc=0; resolve GH_JSON="[$(pr_json security/foo "$ORIGIN_OWNER" main 99)]" bash "$BIN" || rc=$?
 assert "push URL has another owner: the fetch owner's PR is not taken" test -z "$PR"
+git config --unset remote.origin.pushurl
+queried_heads >/dev/null
+
+# The fetch and push URLs name two repositories of one owner.
+git remote set-url --push origin "$TESTTMP/destination.git"
+rc=0; resolve GH_JSON="[$(pr_json security/foo "$ORIGIN_OWNER" main 99),$(pr_json security/foo "$ORIGIN_OWNER" parent 50 destination)]" bash "$BIN" || rc=$?
+assert "push URL names another repository: PR is in the push repository" test "$PR" = 50
+rc=0; resolve GH_JSON="[$(pr_json security/foo "$ORIGIN_OWNER" main 99)]" bash "$BIN" || rc=$?
+assert "push URL names another repository: the fetch repository's PR is not taken" test -z "$PR"
 git config --unset remote.origin.pushurl
 queried_heads >/dev/null
 
