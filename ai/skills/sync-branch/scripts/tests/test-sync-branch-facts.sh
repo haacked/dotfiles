@@ -84,12 +84,15 @@ git_quiet() {
 }
 
 # new_repo -> creates a clone of a fresh bare origin whose main has one
-# commit, checks out a feature branch, and cd's into the clone.
+# commit, checks out a feature branch, and cd's into the clone. The path of
+# origin ends in github.com/acme/origin.git, so derive_org_repo reads acme as
+# origin's owner.
 new_repo() {
     local dir
     dir=$(mktemp -d "${TESTTMP}/repo.XXXXXX")
-    git init -q --bare -b main "$dir/origin.git"
-    git clone -q "$dir/origin.git" "$dir/work" 2>/dev/null
+    mkdir -p "$dir/github.com/acme"
+    git init -q --bare -b main "$dir/github.com/acme/origin.git"
+    git clone -q "$dir/github.com/acme/origin.git" "$dir/work" 2>/dev/null
     cd "$dir/work"
     git config user.name "Me Myself"
     git config user.email "me@example.com"
@@ -121,7 +124,7 @@ facts() {
     eval "$out"
 }
 
-pr_json='[{"number":7,"author":{"login":"me"},"baseRefName":"main"}]'
+pr_json='[{"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"acme"}}]'
 
 pr_list_head() {
     sed -n '/^--head$/{n;p;}' "$STUB_PR_ARGS"
@@ -351,7 +354,7 @@ renamed_session_repo() {
     track session refs/heads/security/foo
 }
 
-pr_on_p_json='[{"number":7,"author":{"login":"me"},"baseRefName":"p"}]'
+pr_on_p_json='[{"number":7,"author":{"login":"me"},"baseRefName":"p","headRepositoryOwner":{"login":"acme"}}]'
 
 test_renamed_upstream_names_the_remote_branch() {
     renamed_session_repo
@@ -400,6 +403,43 @@ test_pr_on_another_base_refuses() {
     assert_eq "PR on another base: exit 1" 1 "$rc"
     assert_contains "PR on another base: message" "PR #7 targets 'p', but the base given is 'main'" "$err"
     assert_eq "PR on another base: no strategy" "" "$STRATEGY"
+}
+
+# `gh pr list --head` matches a fork's branch of the same name.
+test_fork_pr_with_the_same_branch_name_is_ignored() {
+    renamed_session_repo
+    STUB_PR_JSON='[
+        {"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"}},
+        {"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"Acme"}}]' \
+        STUB_REVIEWS_JSON='[{"state":"COMMENTED","user":{"login":"alice","type":"User"}}]' facts
+    assert_eq "fork PR listed first: exit 0" 0 "$rc"
+    assert_eq "fork PR listed first: origin's PR" 7 "$PR"
+    assert_eq "fork PR listed first: origin's PR author" me "$PR_AUTHOR"
+    assert_eq "fork PR listed first: merge" merge "$STRATEGY"
+}
+
+test_only_a_fork_pr_is_no_pr() {
+    renamed_session_repo
+    STUB_PR_JSON='[{"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"}}]' facts
+    assert_eq "only a fork PR: exit 0" 0 "$rc"
+    assert_eq "only a fork PR: no PR" "" "$PR"
+}
+
+test_unknown_origin_owner_is_unclear() {
+    renamed_session_repo
+    ln -s "$(git remote get-url origin)" ../plain.git
+    git remote set-url origin "$(cd .. && pwd)/plain.git"
+    STUB_PR_JSON="$pr_on_p_json" facts
+    assert_eq "unknown origin owner: exit 0" 0 "$rc"
+    assert_eq "unknown origin owner: no PR" "" "$PR"
+    assert_contains "unknown origin owner: unclear" "could not find origin's owner" "$UNCLEAR"
+}
+
+test_several_merge_entries_use_the_first() {
+    renamed_session_repo
+    git config --add branch.session.merge refs/heads/integration
+    facts
+    assert_eq "several merge entries: remote branch" security/foo "$REMOTE_BRANCH"
 }
 
 test_pr_on_given_stacked_base_passes() {
@@ -511,6 +551,10 @@ test_renamed_upstream_names_the_remote_branch
 test_renamed_upstream_ahead_refuses
 test_upstream_on_stacked_parent_is_unclear
 test_pr_on_another_base_refuses
+test_fork_pr_with_the_same_branch_name_is_ignored
+test_only_a_fork_pr_is_no_pr
+test_unknown_origin_owner_is_unclear
+test_several_merge_entries_use_the_first
 test_pr_on_given_stacked_base_passes
 test_excluded_or_foreign_upstream_uses_local_name
 test_upstream_on_default_under_stacked_base_uses_local_name

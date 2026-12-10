@@ -905,6 +905,33 @@ git -C "$RENAMED" config --unset branch.session.merge
 GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$RENAMED"
 check_eq "a branch with no upstream looks up its local name" "$(lookup_head)" "session"
 
+# Git reads the first of several merge entries as the branch's upstream.
+git -C "$RENAMED" config branch.session.remote origin
+git -C "$RENAMED" config branch.session.merge refs/heads/security/foo
+git -C "$RENAMED" config --add branch.session.merge refs/heads/integration
+GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$RENAMED"
+check_eq "several merge entries name the first as the PR's head branch" \
+    "$(lookup_head)" "security/foo"
+
+# A local branch named origin/main makes git shorten origin's default branch to
+# remotes/origin/main.
+git -C "$RENAMED" config --replace-all branch.session.merge refs/heads/main
+git -C "$RENAMED" branch -q origin/main main
+GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$RENAMED"
+check_eq "a local branch named origin/main keeps the default branch excluded" \
+    "$(lookup_head)" "session"
+
+# A detached checkout takes its branch name from the PR's head ref. A local
+# branch with that name can track another branch.
+DETACHED_TRACKED=$(new_repo detached-tracked)
+git -C "$DETACHED_TRACKED" branch -q -m session
+git -C "$DETACHED_TRACKED" config branch.session.remote origin
+git -C "$DETACHED_TRACKED" config branch.session.merge refs/heads/parent
+git -C "$DETACHED_TRACKED" checkout -q --detach HEAD
+GH_API_JSON='[{"head":{"sha":"SELF","ref":"session"},"state":"open"}]' \
+    GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$DETACHED_TRACKED"
+check_eq "a detached HEAD looks up the head ref GitHub resolved" "$(lookup_head)" "session"
+
 # A corrupt index makes git status fail, and an empty status must not read as a
 # clean tree.
 BROKEN_INDEX=$(new_repo broken-index)

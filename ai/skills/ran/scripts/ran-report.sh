@@ -78,8 +78,14 @@ fi
 
 # The PR lookup searches origin's repository by head branch name. That name can
 # differ from the local branch name. Every other use of the branch uses the
-# local name.
-pr_head_ref=$(origin_branch_name "$branch" "${base_ref#origin/}")
+# local name. A detached HEAD already has the PR's head branch name, and a local
+# branch with that name can track another branch. Git shortens the default
+# branch to remotes/origin/<name> when a local branch is named origin/<name>.
+pr_head_ref="$branch"
+if [ "$(git branch --show-current 2> /dev/null)" = "$branch" ]; then
+    default_branch="${base_ref#remotes/}"
+    pr_head_ref=$(origin_branch_name "$branch" "${default_branch#origin/}")
+fi
 
 # isCrossRepository drops a fork's PR that happens to use the same branch name.
 # An open PR wins over the newest closed or merged one. Each review thread

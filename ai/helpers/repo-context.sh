@@ -85,7 +85,8 @@ origin_branch_name() {
     local branch="$1" remote merge name excluded
     shift
     remote=$(git config --get "branch.${branch}.remote" 2> /dev/null) || remote=""
-    merge=$(git config --get "branch.${branch}.merge" 2> /dev/null) || merge=""
+    # Git reads the first of several merge entries as the upstream.
+    merge=$(git config --get-all "branch.${branch}.merge" 2> /dev/null | sed -n 1p) || merge=""
     name="${merge#refs/heads/}"
     if [ "$remote" != origin ] || [[ "$merge" != refs/heads/?* ]]; then
         name="$branch"

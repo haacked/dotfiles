@@ -36,7 +36,7 @@ git fetch origin "$BASE"
 FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS"
 ```
 
-If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, remote commits that HEAD lacks, or an open PR that targets another base than `BASE`): report its message and **stop**. The exception is the refusal for a PR on another base, which `git-pr-base.sh` misses when the PR's branch has another name from `BRANCH`. For that one, run `git fetch origin <pr-base>` and repeat this step with `git-pr-base.sh --parent origin/<pr-base>`, taking `<pr-base>` from the message. The `origin/` prefix keeps a stale local branch of that name from standing in for the fetched one.
+If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, remote commits that HEAD lacks, or an open PR that targets another base than `BASE`): report its message and **stop**. The exception is the refusal for a PR on another base, which `git-pr-base.sh` misses when the PR's branch has another name from `BRANCH`. For that one, run `git fetch origin "+refs/heads/<pr-base>:refs/remotes/origin/<pr-base>"` and repeat this step with `git-pr-base.sh --parent origin/<pr-base>`, taking `<pr-base>` from the message. The fetch names `refs/remotes/origin/<pr-base>` because a clone that fetches only some branches would otherwise leave `origin/<pr-base>` missing. The `origin/` prefix keeps a stale local branch of that name from standing in for the fetched one.
 
 The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets the commit count above which it picks squash.
 
@@ -102,10 +102,10 @@ Confirm `git branch --show-current` still prints `$BRANCH`. Never pass `--force`
 
 | Strategy | `REMOTE_SHA` empty | `REMOTE_SHA` set |
 | --- | --- | --- |
-| squash, rebase | `git push -u origin "HEAD:refs/heads/$REMOTE_BRANCH"` | `git push --force-with-lease="refs/heads/$REMOTE_BRANCH:$REMOTE_SHA" origin "HEAD:refs/heads/$REMOTE_BRANCH"` |
-| merge | `git push -u origin "HEAD:refs/heads/$REMOTE_BRANCH"` | `git push origin "HEAD:refs/heads/$REMOTE_BRANCH"` |
+| squash, rebase | `git push -u origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` | `git push --force-with-lease="refs/heads/$REMOTE_BRANCH:$REMOTE_SHA" origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` |
+| merge | `git push -u origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` | `git push origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` |
 
-Each push names `REMOTE_BRANCH` as its destination, so a local branch with another name from its PR's branch updates the PR instead of creating a branch named `BRANCH` on `origin`. The lease names `REMOTE_SHA` instead of relying on `origin/$REMOTE_BRANCH`, because any fetch moves that tracking ref and would let the push overwrite commits nobody here has seen.
+Each push names `refs/heads/$BRANCH` as its source instead of `HEAD`, so a checkout that moved to another branch after the check above cannot publish that branch's commit. Each push names `REMOTE_BRANCH` as its destination, so a local branch with another name from its PR's branch updates the PR instead of creating a branch named `BRANCH` on `origin`. The lease names `REMOTE_SHA` instead of relying on `origin/$REMOTE_BRANCH`, because any fetch moves that tracking ref and would let the push overwrite commits nobody here has seen.
 
 If the push is rejected, report git's message and **stop**. Do not retry with a stronger force.
 
