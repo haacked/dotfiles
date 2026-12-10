@@ -19,6 +19,21 @@
 #   COMMITS         non-merge commits on the branch over the base
 #   BEHIND          base commits the branch does not have
 #   REMOTE_SHA      sha of origin/<branch> on the remote, empty when it has none
+#   STACKED_PRS     comma-separated open PRs stacked on the branch at any level, such as "#12, #15"
+#   STACKED         one tab-separated row per PR in STACKED_PRS, breadth first, with these columns:
+#                     level       1 for a PR whose base is the branch, 2 for a PR on top of that, and so on
+#                     pr          PR number
+#                     head        the PR's branch
+#                     parent      the branch the PR targets
+#                     parent_sha  the parent's tip on origin, which the PR should contain
+#                     author      the PR author's login
+#                     cross_repo  true when the PR's branch lives in a fork
+#                     lease       the PR branch's sha on origin
+#                     local       absent | same | ahead | behind | diverged: the local branch against lease
+#                     worktree    the worktree that has the branch checked out, rebasing, or bisecting
+#                     eligible    yes when restack-children.sh may rebase and push the branch
+#                     reason      why eligible is no
+#                   A column with no value holds "-", because `read` collapses adjacent tabs.
 #   STRATEGY        merge | squash | rebase
 #   REASON          why STRATEGY was picked
 #   UNCLEAR         '; '-joined facts the script could not settle; empty when clean
@@ -30,9 +45,12 @@
 set -euo pipefail
 
 SQUASH_THRESHOLD=3
+MAX_STACK_DEPTH=5
 
 # shellcheck source=bin/lib/github-accounts.sh
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../../bin/lib/github-accounts.sh"
+# shellcheck source=ai/skills/sync-branch/scripts/stacked-branch-state.sh
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stacked-branch-state.sh"
 
 ref="${1:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
 base="${2:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
@@ -137,12 +155,104 @@ if [[ -n "$remote_sha" ]]; then
     fi
 fi
 
+login="" login_read=false
+read_login() {
+    $login_read && return
+    login_read=true
+    login=$(GH_PROMPT_DISABLED=1 gh api user --jq .login 2>/dev/null) || login=""
+    [[ -n "$login" ]] || note "could not read your GitHub login, so no stacked PR can be restacked"
+}
+
+# Prints the reasons, joined with '; ', that the PR at <head> may not be
+# restacked, and nothing when it may. Call read_login first.
+restack_refusals() {
+    local head="$1" author="$2" cross_repo="$3" parent_sha="$4" lease="$5" local_state="$6" worktree="$7"
+    local reasons=()
+    if [[ -z "$login" ]]; then
+        reasons+=("could not read your GitHub login")
+    elif [[ "${author,,}" != "${login,,}" ]]; then
+        reasons+=("its author is $author")
+    fi
+    if [[ "$cross_repo" != false ]]; then
+        reasons+=("its branch lives in a fork")
+    elif [[ "$lease" == - ]]; then
+        reasons+=("its branch could not be read from origin")
+    fi
+    [[ "$head" != "$base" && "$head" != "$default" ]] || reasons+=("its branch is $head")
+    [[ "$local_state" == absent || "$local_state" == same ]] || reasons+=("the local branch $(local_state_words "$local_state")")
+    [[ "$worktree" == - ]] || reasons+=("it is in use in $worktree")
+    if [[ "$parent_sha" == - ]]; then
+        reasons+=("its parent's tip is unknown")
+    elif [[ "$lease" != - ]]; then
+        if ! git merge-base --is-ancestor "$parent_sha" "$lease" 2>/dev/null; then
+            reasons+=("it does not contain its parent's tip ${parent_sha:0:7}")
+        elif [[ "$(git rev-list --merges --count "$parent_sha..$lease")" != 0 ]]; then
+            reasons+=("it has merge commits that a rebase would flatten")
+        fi
+    fi
+    local joined
+    joined=$(printf '%s; ' "${reasons[@]}")
+    printf '%s' "${joined%; }"
+}
+
+# Lists open PRs stacked on this branch, breadth first, one row per PR. The
+# columns are documented at the top of this file.
+stacked="" stacked_prs=""
+declare -A visited=(["$branch"]=1)
+queue=("1"$'\t'"$branch"$'\t'"${remote_sha:--}")
+while ((${#queue[@]})); do
+    IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
+    queue=("${queue[@]:1}")
+    if ! children_json=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit 100 \
+        --json number,headRefName,author,isCrossRepository 2>/dev/null) ||
+        ! children=$(jq -r '.[] | [.number, .headRefName, .author.login, .isCrossRepository] | @tsv' <<<"$children_json"); then
+        note "could not list the PRs stacked on $parent"
+        continue
+    fi
+    [[ -n "$children" ]] || continue
+    if ((level > MAX_STACK_DEPTH)); then
+        note "PRs are stacked more than $MAX_STACK_DEPTH levels above $branch; those above $parent were not checked"
+        continue
+    fi
+    (($(wc -l <<<"$children") < 100)) || note "$parent has 100 or more stacked PRs; only the first 100 were checked"
+    while IFS=$'\t' read -r number head author cross_repo; do
+        [[ -z "${visited[$head]:-}" ]] || continue
+        visited[$head]=1
+        lease="-"
+        if [[ "$cross_repo" == false ]] &&
+            lease_line=$(git ls-remote origin "refs/heads/$head" 2>/dev/null) && [[ -n "$lease_line" ]]; then
+            lease="${lease_line%%[[:space:]]*}"
+            git cat-file -e "$lease^{commit}" 2>/dev/null ||
+                git fetch --quiet origin "refs/heads/$head" 2>/dev/null || true
+            git cat-file -e "$lease^{commit}" 2>/dev/null || lease="-"
+        fi
+        local_state=$(local_branch_state "$head" "$lease")
+        worktree=$(branch_in_use_at "$head") || worktree="(unknown: git worktree list failed)"
+        worktree="${worktree:--}"
+        read_login
+        refusals=$(restack_refusals "$head" "$author" "$cross_repo" "$parent_sha" "$lease" "$local_state" "$worktree")
+        eligible=no
+        [[ -n "$refusals" ]] || eligible=yes
+        stacked+="$level"$'\t'"$number"$'\t'"$head"$'\t'"$parent"$'\t'"$parent_sha"$'\t'"$author"$'\t'"$cross_repo"$'\t'"$lease"$'\t'"$local_state"$'\t'"$worktree"$'\t'"$eligible"$'\t'"${refusals:--}"$'\n'
+        stacked_prs+="${stacked_prs:+, }#$number"
+        # A fork's branch name means nothing on origin. A PR from the default
+        # branch would list every PR in the repo as its child.
+        if [[ "$cross_repo" == false && "$head" != "$base" && "$head" != "$default" ]]; then
+            queue+=("$((level + 1))"$'\t'"$head"$'\t'"$lease")
+        fi
+    done <<<"$children"
+done
+stacked="${stacked%$'\n'}"
+
 if [[ -n "$reviewers" ]]; then
     strategy="merge"
     reason="PR #$pr has reviews from $reviewers"
 elif [[ -n "$other_authors" ]]; then
     strategy="merge"
     reason="the branch has commits from $other_authors"
+elif [[ -n "$stacked_prs" ]]; then
+    strategy="merge"
+    reason="PRs $stacked_prs are stacked on this branch, and a merge leaves their diffs unchanged"
 elif (( commits > SQUASH_THRESHOLD )); then
     strategy="squash"
     reason="no other humans reviewed or committed, and the branch has $commits commits (more than $SQUASH_THRESHOLD)"
@@ -161,6 +271,8 @@ printf 'UNKNOWN=%q\n' "$unknown"
 printf 'COMMITS=%q\n' "$commits"
 printf 'BEHIND=%q\n' "$behind"
 printf 'REMOTE_SHA=%q\n' "$remote_sha"
+printf 'STACKED_PRS=%q\n' "$stacked_prs"
+printf 'STACKED=%q\n' "$stacked"
 printf 'STRATEGY=%q\n' "$strategy"
 printf 'REASON=%q\n' "$reason"
 printf 'UNCLEAR=%q\n' "$unclear"

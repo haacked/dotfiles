@@ -8,78 +8,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FACTS="${SCRIPT_DIR}/../sync-branch-facts.sh"
 
-TESTTMP="$(mktemp -d)"
+TESTTMP="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "${TESTTMP}"' EXIT
 
-# The stub prints STUB_ORG for `gh repo view`, STUB_PR_JSON for `gh pr list`,
-# and STUB_REVIEWS_JSON for `gh api`. It answers the team query of
-# github-accounts.sh with a count of 1 for each login in STUB_TEAM_MEMBERS.
-# STUB_FAIL names the subcommand that exits non-zero.
-mkdir -p "${TESTTMP}/bin"
-cat > "${TESTTMP}/bin/gh" <<'STUB'
-#!/usr/bin/env bash
-cmd="$1"
-[[ "$cmd" == "pr" || "$cmd" == "repo" ]] && cmd="$1-$2"
-[[ "$cmd" == "api" && "$2" == "graphql" ]] && cmd="graphql"
-if [[ "$cmd" == "${STUB_FAIL:-}" ]]; then
-    echo "gh: stub failure" >&2
-    exit 1
-fi
-case "$cmd" in
-    repo-view) echo "${STUB_ORG-acme}" ;;
-    pr-list) echo "${STUB_PR_JSON:-[]}" ;;
-    graphql)
-        login="" count=0
-        for arg in "$@"; do
-            [[ "$arg" == login=* ]] && login="${arg#login=}"
-        done
-        for member in ${STUB_TEAM_MEMBERS:-}; do
-            [[ "$member" == "$login" ]] && count=1
-        done
-        echo "{\"data\":{\"organization\":{\"teams\":{\"totalCount\":$count}}}}"
-        ;;
-    api) echo "${STUB_REVIEWS_JSON:-[]}" ;;
-    *) echo "unexpected gh call: $*" >&2; exit 2 ;;
-esac
-STUB
-chmod +x "${TESTTMP}/bin/gh"
-export PATH="${TESTTMP}/bin:${PATH}"
-export STUB_TEAM_MEMBERS="alice carol"
-export GITHUB_ACCOUNTS_FILE="${TESTTMP}/accounts.tsv"
-
-passes=0
-failures=0
-
-assert_eq() {
-    local description="$1" expected="$2" actual="$3"
-    if [[ "$actual" == "$expected" ]]; then
-        passes=$((passes + 1))
-    else
-        echo "FAIL: $description"
-        echo "  expected: $expected"
-        echo "  actual:   $actual"
-        failures=$((failures + 1))
-    fi
-}
-
-assert_contains() {
-    local description="$1" needle="$2" haystack="$3"
-    if [[ "$haystack" == *"$needle"* ]]; then
-        passes=$((passes + 1))
-    else
-        echo "FAIL: $description"
-        echo "  expected to contain: $needle"
-        echo "  actual: $haystack"
-        failures=$((failures + 1))
-    fi
-}
-
-git_quiet() {
-    git -c commit.gpgsign=false "$@" >/dev/null 2>&1
-}
+# shellcheck source=ai/skills/sync-branch/scripts/tests/lib.sh
+source "${SCRIPT_DIR}/lib.sh"
 
 # new_repo -> creates a clone of a fresh bare origin whose main has one
-# commit, checks out a feature branch, and cd's into the clone.
+# commit, checks out a feature branch, and cd's into the clone. Each repo gets
+# its own STUB_CHILDREN_DIR, so stubbed PRs never leak into the next test.
 new_repo() {
     local dir
     dir=$(mktemp -d "${TESTTMP}/repo.XXXXXX")
@@ -93,6 +30,7 @@ new_repo() {
     git_quiet fetch origin
     git checkout -q -b feature
     : >"$GITHUB_ACCOUNTS_FILE"
+    export STUB_CHILDREN_DIR="$dir/children"
 }
 
 # commit_as <email> <name> [count]
@@ -103,12 +41,52 @@ commit_as() {
     done
 }
 
-# facts -> runs the script and evals its output. It sets rc and err.
+# stacked_repo -> new_repo with one pushed commit on feature, so REMOTE_SHA is set.
+stacked_repo() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin feature
+}
+
+# stacked_field <head> <column> -> prints one column of the STACKED row for <head>.
+stacked_field() {
+    local columns=(level pr head parent parent_sha author cross_repo lease local worktree eligible reason) i
+    for i in "${!columns[@]}"; do
+        [[ "${columns[i]}" == "$2" ]] && break
+    done
+    awk -F'\t' -v head="$1" -v col=$((i + 1)) '$3 == head { print $col }' <<<"$STACKED"
+}
+
+stacked_rows_for() {
+    awk -F'\t' -v head="$1" '$3 == head' <<<"$STACKED" | grep -c . || true
+}
+
+# assert_refused <label> <head> <keyword> -> the row is ineligible for exactly
+# one reason, and that reason contains <keyword>.
+assert_refused() {
+    local reason
+    reason=$(stacked_field "$2" reason)
+    assert_eq "$1: ineligible" no "$(stacked_field "$2" eligible)"
+    assert_contains "$1: reason names the condition" "$3" "$reason"
+    assert_not_contains "$1: no other condition fails" "; " "$reason"
+}
+
+# new_worktree -> prints a fresh directory path for git worktree add.
+new_worktree() {
+    local dir
+    dir=$(mktemp -d "${TESTTMP}/wt.XXXXXX")
+    rmdir "$dir"
+    echo "$dir"
+}
+
+# facts [args...] -> runs the script and evals its output. It sets rc and err.
+# The arguments default to origin/main main main.
 facts() {
-    local out
+    local out args=("$@")
+    ((${#args[@]})) || args=(origin/main main main)
     rc=0
-    BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR=""
-    out=$("$FACTS" origin/main main main 2>"${TESTTMP}/err") || rc=$?
+    BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR="" STACKED="" STACKED_PRS=""
+    out=$("$FACTS" "${args[@]}" 2>"${TESTTMP}/err") || rc=$?
     err=$(cat "${TESTTMP}/err")
     eval "$out"
 }
@@ -366,6 +344,420 @@ test_refuses_operation_in_progress() {
     assert_contains "rebase in progress: message" "in progress" "$err"
 }
 
+test_no_children_leaves_stacked_empty() {
+    stacked_repo
+    facts
+    assert_eq "no children: STACKED empty" "" "$STACKED"
+    assert_eq "no children: STACKED_PRS empty" "" "$STACKED_PRS"
+    assert_eq "no children: rebase" rebase "$STRATEGY"
+}
+
+test_child_pr_picks_merge() {
+    new_repo
+    commit_as me@example.com "Me Myself" 4
+    git_quiet push origin feature
+    child_branch child feature
+    stub_children feature "[$(pr_row 12 child)]"
+    facts
+    assert_eq "child PR: exit 0" 0 "$rc"
+    assert_eq "child PR: merge" merge "$STRATEGY"
+    assert_contains "child PR: reason names the PR" "#12" "$REASON"
+    assert_eq "child PR: STACKED_PRS" "#12" "$STACKED_PRS"
+}
+
+test_reviewers_win_over_child() {
+    new_repo
+    commit_as me@example.com "Me Myself" 5
+    git_quiet push origin feature
+    child_branch child feature
+    stub_children feature "[$(pr_row 12 child)]"
+    STUB_PR_JSON="$pr_json" \
+        STUB_REVIEWS_JSON='[{"state":"COMMENTED","user":{"login":"alice","type":"User"}}]' facts
+    assert_eq "reviewers over child: merge" merge "$STRATEGY"
+    assert_eq "reviewers over child: reason unchanged" "PR #7 has reviews from alice" "$REASON"
+    assert_eq "reviewers over child: child still listed" "#12" "$STACKED_PRS"
+}
+
+test_other_authors_win_over_child() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    commit_as bob@example.com "Bob Builder"
+    git_quiet push origin feature
+    child_branch child feature
+    stub_children feature "[$(pr_row 12 child)]"
+    facts
+    assert_eq "other authors over child: merge" merge "$STRATEGY"
+    assert_eq "other authors over child: reason unchanged" "the branch has commits from bob@example.com" "$REASON"
+}
+
+test_grandchild_listed_at_level_two() {
+    stacked_repo
+    child_branch child feature
+    child_branch grandchild child
+    stub_children feature "[$(pr_row 12 child)]"
+    stub_children child "[$(pr_row 15 grandchild)]"
+    facts
+    assert_eq "grandchild: STACKED_PRS in breadth-first order" "#12, #15" "$STACKED_PRS"
+    assert_eq "grandchild: child level" 1 "$(stacked_field child level)"
+    assert_eq "grandchild: child parent" feature "$(stacked_field child parent)"
+    assert_eq "grandchild: child parent_sha is REMOTE_SHA" "$REMOTE_SHA" "$(stacked_field child parent_sha)"
+    assert_eq "grandchild: child lease" "$(origin_sha child)" "$(stacked_field child lease)"
+    assert_eq "grandchild: level" 2 "$(stacked_field grandchild level)"
+    assert_eq "grandchild: parent" child "$(stacked_field grandchild parent)"
+    assert_eq "grandchild: parent_sha is the child's lease" "$(origin_sha child)" "$(stacked_field grandchild parent_sha)"
+    assert_eq "grandchild: eligible" yes "$(stacked_field grandchild eligible)"
+}
+
+test_slash_branch_names_are_followed() {
+    stacked_repo
+    child_branch me/child feature
+    child_branch me/grandchild me/child
+    stub_children feature "[$(pr_row 12 me/child)]"
+    stub_children me/child "[$(pr_row 15 me/grandchild)]"
+    facts
+    assert_eq "slash names: both listed" "#12, #15" "$STACKED_PRS"
+    assert_eq "slash names: grandchild parent" me/child "$(stacked_field me/grandchild parent)"
+    assert_eq "slash names: grandchild eligible" yes "$(stacked_field me/grandchild eligible)"
+}
+
+test_cycle_stops() {
+    stacked_repo
+    child_branch child feature
+    stub_children feature "[$(pr_row 12 child)]"
+    stub_children child "[$(pr_row 99 feature), $(pr_row 12 child)]"
+    facts
+    assert_eq "cycle: exit 0" 0 "$rc"
+    assert_eq "cycle: child listed once" 1 "$(stacked_rows_for child)"
+    assert_not_contains "cycle: the current branch is never eligible" yes "$(stacked_field feature eligible)"
+}
+
+# chain <length> -> pushes b1..b<length>, each stacked on the one before, and stubs their PRs.
+chain() {
+    local parent=feature i
+    for ((i = 1; i <= $1; i++)); do
+        child_branch "b$i" "$parent"
+        stub_children "$parent" "[$(pr_row $((20 + i)) "b$i")]"
+        parent="b$i"
+    done
+}
+
+test_depth_cap_is_unclear() {
+    stacked_repo
+    chain 6
+    facts
+    assert_eq "depth cap: exit 0" 0 "$rc"
+    assert_eq "depth cap: unclear" set "${UNCLEAR:+set}"
+    assert_eq "depth cap: first child listed" 1 "$(stacked_field b1 level)"
+}
+
+test_chain_at_depth_cap_is_clear() {
+    stacked_repo
+    chain 5
+    facts
+    assert_eq "chain of five: clear" "" "$UNCLEAR"
+    assert_eq "chain of five: deepest level" 5 "$(stacked_field b5 level)"
+}
+
+test_base_lookup_failure_is_unclear() {
+    new_repo
+    commit_as me@example.com "Me Myself" 4
+    git_quiet push origin feature
+    child_branch child feature
+    stub_children feature "[$(pr_row 12 child)]"
+    STUB_FAIL=pr-base facts
+    assert_eq "base lookup failure: exit 0" 0 "$rc"
+    assert_eq "base lookup failure: STACKED empty" "" "$STACKED"
+    assert_contains "base lookup failure: unclear" "could not list the PRs stacked on feature" "$UNCLEAR"
+    assert_eq "base lookup failure: strategy from the old cascade" squash "$STRATEGY"
+}
+
+test_grandchild_lookup_failure_is_unclear() {
+    stacked_repo
+    child_branch child feature
+    stub_children feature "[$(pr_row 12 child)]"
+    STUB_FAIL_BASE=child facts
+    assert_eq "grandchild lookup failure: child listed" "#12" "$STACKED_PRS"
+    assert_contains "grandchild lookup failure: unclear" "could not list the PRs stacked on child" "$UNCLEAR"
+}
+
+test_full_page_is_unclear() {
+    stacked_repo
+    local rows="" i
+    for ((i = 1; i <= 100; i++)); do
+        rows+="${rows:+,}$(pr_row $((100 + i)) "ghost-$i")"
+    done
+    stub_children feature "[$rows]"
+    facts
+    assert_eq "full page: exit 0" 0 "$rc"
+    assert_eq "full page: unclear" set "${UNCLEAR:+set}"
+    assert_eq "full page: missing heads are ineligible" no "$(stacked_field ghost-1 eligible)"
+}
+
+test_login_failure_makes_all_ineligible() {
+    stacked_repo
+    child_branch child feature
+    child_branch grandchild child
+    stub_children feature "[$(pr_row 12 child)]"
+    stub_children child "[$(pr_row 15 grandchild)]"
+    STUB_FAIL=api-user facts
+    assert_eq "login failure: exit 0" 0 "$rc"
+    assert_eq "login failure: child ineligible" no "$(stacked_field child eligible)"
+    assert_contains "login failure: child reason" "could not read your GitHub login" "$(stacked_field child reason)"
+    assert_eq "login failure: grandchild ineligible" no "$(stacked_field grandchild eligible)"
+    assert_contains "login failure: grandchild reason" "could not read your GitHub login" "$(stacked_field grandchild reason)"
+    assert_eq "login failure: unclear" set "${UNCLEAR:+set}"
+}
+
+test_no_login_call_without_children() {
+    stacked_repo
+    STUB_FAIL=api-user facts
+    assert_eq "no children, login failure: clear" "" "$UNCLEAR"
+}
+
+test_other_author_child_is_ineligible() {
+    stacked_repo
+    local author i=0
+    local authors=(alice app/posthog "posthog[bot]")
+    local rows=""
+    for author in "${authors[@]}"; do
+        i=$((i + 1))
+        child_branch "c$i" feature
+        rows+="${rows:+,}$(pr_row $((30 + i)) "c$i" "$author")"
+    done
+    stub_children feature "[$rows]"
+    facts
+    i=0
+    for author in "${authors[@]}"; do
+        i=$((i + 1))
+        assert_eq "author $author: recorded" "$author" "$(stacked_field "c$i" author)"
+        assert_refused "author $author" "c$i" "$author"
+    done
+}
+
+test_author_login_compared_case_insensitively() {
+    stacked_repo
+    child_branch child feature
+    stub_children feature "[$(pr_row 12 child Me)]"
+    facts
+    assert_eq "author Me, login me: eligible" yes "$(stacked_field child eligible)"
+    stub_children feature "[$(pr_row 12 child me)]"
+    STUB_USER=Me facts
+    assert_eq "author me, login Me: eligible" yes "$(stacked_field child eligible)"
+}
+
+test_cross_repo_child_is_ineligible() {
+    stacked_repo
+    child_branch forkchild feature
+    child_branch forkgrandchild forkchild
+    stub_children feature "[$(pr_row 12 forkchild me true)]"
+    stub_children forkchild "[$(pr_row 13 forkgrandchild)]"
+    facts
+    assert_eq "cross repo: recorded" true "$(stacked_field forkchild cross_repo)"
+    assert_eq "cross repo: ineligible" no "$(stacked_field forkchild eligible)"
+    assert_contains "cross repo: reason" fork "$(stacked_field forkchild reason)"
+    assert_eq "cross repo: no lease from origin's same-named branch" - "$(stacked_field forkchild lease)"
+    assert_eq "cross repo: its children are not listed" 0 "$(stacked_rows_for forkgrandchild)"
+    assert_eq "cross repo: STACKED_PRS" "#12" "$STACKED_PRS"
+}
+
+# local_state_repo -> a pushed child with two commits, stubbed as PR #12.
+local_state_repo() {
+    stacked_repo
+    child_branch child feature 2
+    stub_children feature "[$(pr_row 12 child)]"
+}
+
+test_local_absent_is_eligible() {
+    local_state_repo
+    git_quiet branch -D child
+    facts
+    assert_eq "local absent: state" absent "$(stacked_field child local)"
+    assert_eq "local absent: eligible" yes "$(stacked_field child eligible)"
+    assert_eq "local absent: no reason" - "$(stacked_field child reason)"
+}
+
+test_local_same_is_eligible() {
+    local_state_repo
+    facts
+    assert_eq "local same: state" same "$(stacked_field child local)"
+    assert_eq "local same: eligible" yes "$(stacked_field child eligible)"
+    assert_eq "local same: no reason" - "$(stacked_field child reason)"
+}
+
+test_local_ahead_is_ineligible() {
+    local_state_repo
+    git checkout -q child
+    commit_file local-work.txt
+    git checkout -q feature
+    facts
+    assert_eq "local ahead: state" ahead "$(stacked_field child local)"
+    assert_refused "local ahead" child ahead
+}
+
+test_local_behind_is_ineligible() {
+    local_state_repo
+    git branch -f child child~1
+    facts
+    assert_eq "local behind: state" behind "$(stacked_field child local)"
+    assert_refused "local behind" child behind
+}
+
+test_local_diverged_is_ineligible() {
+    local_state_repo
+    git branch -f child child~1
+    git checkout -q child
+    commit_file local-work.txt
+    git checkout -q feature
+    facts
+    assert_eq "local diverged: state" diverged "$(stacked_field child local)"
+    assert_refused "local diverged" child diverged
+}
+
+test_child_checked_out_in_other_worktree() {
+    local_state_repo
+    local wt
+    wt=$(new_worktree)
+    git worktree add -q "$wt" child
+    facts
+    assert_eq "checked out elsewhere: worktree" "$wt" "$(stacked_field child worktree)"
+    assert_refused "checked out elsewhere" child "$wt"
+}
+
+test_child_mid_rebase_in_other_worktree() {
+    local_state_repo
+    git checkout -q -b clash feature
+    echo clash >child-0.txt
+    git add child-0.txt
+    git_quiet commit -m clash
+    git checkout -q feature
+    local wt
+    wt=$(new_worktree)
+    git worktree add -q "$wt" child
+    git -C "$wt" -c commit.gpgsign=false rebase clash >/dev/null 2>&1 || true
+    assert_contains "mid rebase: fixture shows a detached worktree" detached "$(git worktree list --porcelain)"
+    facts
+    assert_eq "mid rebase: worktree" "$wt" "$(stacked_field child worktree)"
+    assert_refused "mid rebase" child "$wt"
+}
+
+# detached_worktree_git_dir <wt> -> checks out child detached at <wt> and prints its git dir.
+detached_worktree_git_dir() {
+    git worktree add -q --detach "$1" child
+    git -C "$1" rev-parse --absolute-git-dir
+}
+
+test_child_rebase_apply_in_other_worktree() {
+    local_state_repo
+    local wt gd
+    wt=$(new_worktree)
+    gd=$(detached_worktree_git_dir "$wt")
+    mkdir "$gd/rebase-apply"
+    echo refs/heads/child >"$gd/rebase-apply/head-name"
+    facts
+    assert_eq "rebase-apply: worktree" "$wt" "$(stacked_field child worktree)"
+    assert_refused "rebase-apply" child "$wt"
+}
+
+test_child_bisect_in_other_worktree() {
+    local_state_repo
+    local wt gd
+    wt=$(new_worktree)
+    gd=$(detached_worktree_git_dir "$wt")
+    echo child >"$gd/BISECT_START"
+    facts
+    assert_eq "bisect elsewhere: worktree" "$wt" "$(stacked_field child worktree)"
+    assert_refused "bisect elsewhere" child "$wt"
+}
+
+test_child_bisect_in_current_worktree() {
+    local_state_repo
+    echo child >"$(git rev-parse --absolute-git-dir)/BISECT_START"
+    facts
+    assert_eq "bisect here: worktree" "$PWD" "$(stacked_field child worktree)"
+    assert_refused "bisect here" child "$PWD"
+}
+
+test_child_with_merge_commit_is_ineligible() {
+    stacked_repo
+    git checkout -q -b child feature
+    commit_file child-0.txt
+    git checkout -q -b side
+    commit_file side.txt
+    git checkout -q child
+    git_quiet merge --no-ff side -m "merge side"
+    git_quiet push origin child
+    git checkout -q feature
+    stub_children feature "[$(pr_row 12 child)]"
+    facts
+    assert_refused "merge commit" child "merge commit"
+}
+
+test_child_missing_parent_tip_is_ineligible() {
+    stacked_repo
+    child_branch child feature
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin feature
+    stub_children feature "[$(pr_row 12 child)]"
+    facts
+    assert_eq "missing parent tip: parent_sha is the new remote tip" "$(git rev-parse HEAD)" "$(stacked_field child parent_sha)"
+    assert_refused "missing parent tip" child "does not contain"
+}
+
+test_child_head_default_is_ineligible() {
+    stacked_repo
+    git_quiet push origin feature:main
+    git_quiet branch -D main
+    child_branch under-main feature
+    stub_children feature "[$(pr_row 20 main)]"
+    stub_children main "[$(pr_row 21 under-main)]"
+    facts
+    assert_refused "head is the default branch" main main
+    assert_eq "head is the default branch: its children are not listed" 0 "$(stacked_rows_for under-main)"
+}
+
+test_child_head_base_is_ineligible() {
+    new_repo
+    git_quiet push origin main:develop
+    git_quiet fetch origin
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin feature
+    git_quiet push origin feature:develop
+    stub_children feature "[$(pr_row 20 develop)]"
+    facts origin/develop develop main
+    assert_eq "head is the base: exit 0" 0 "$rc"
+    assert_refused "head is the base" develop develop
+}
+
+test_child_missing_on_origin_is_ineligible() {
+    stacked_repo
+    stub_children feature "[$(pr_row 12 ghost)]"
+    facts
+    assert_eq "missing on origin: exit 0" 0 "$rc"
+    assert_eq "missing on origin: ineligible" no "$(stacked_field ghost eligible)"
+    assert_eq "missing on origin: no lease" - "$(stacked_field ghost lease)"
+}
+
+test_stacked_round_trips_with_sentinels() {
+    local_state_repo
+    git_quiet branch -D child
+    facts
+    local level pr head parent parent_sha author cross_repo lease local_state worktree eligible reason
+    IFS=$'\t' read -r level pr head parent parent_sha author cross_repo lease local_state worktree eligible reason <<<"$STACKED"
+    assert_eq "round trip: twelve columns" 12 "$(awk -F'\t' '{ print NF }' <<<"$STACKED")"
+    assert_eq "round trip: level" 1 "$level"
+    assert_eq "round trip: pr" 12 "$pr"
+    assert_eq "round trip: head" child "$head"
+    assert_eq "round trip: parent" feature "$parent"
+    assert_eq "round trip: parent_sha" "$REMOTE_SHA" "$parent_sha"
+    assert_eq "round trip: author" me "$author"
+    assert_eq "round trip: cross_repo" false "$cross_repo"
+    assert_eq "round trip: lease" "$(origin_sha child)" "$lease"
+    assert_eq "round trip: local" absent "$local_state"
+    assert_eq "round trip: worktree" - "$worktree"
+    assert_eq "round trip: eligible" yes "$eligible"
+    assert_eq "round trip: reason" - "$reason"
+}
+
 test_no_pr_one_commit_rebases
 test_threshold_commits_rebase
 test_over_threshold_squashes
@@ -391,6 +783,39 @@ test_refuses_default_branch_when_stacked
 test_refuses_detached_head
 test_refuses_dirty_tree
 test_refuses_operation_in_progress
+test_no_children_leaves_stacked_empty
+test_child_pr_picks_merge
+test_reviewers_win_over_child
+test_other_authors_win_over_child
+test_grandchild_listed_at_level_two
+test_slash_branch_names_are_followed
+test_cycle_stops
+test_depth_cap_is_unclear
+test_chain_at_depth_cap_is_clear
+test_base_lookup_failure_is_unclear
+test_grandchild_lookup_failure_is_unclear
+test_full_page_is_unclear
+test_login_failure_makes_all_ineligible
+test_no_login_call_without_children
+test_other_author_child_is_ineligible
+test_author_login_compared_case_insensitively
+test_cross_repo_child_is_ineligible
+test_local_absent_is_eligible
+test_local_same_is_eligible
+test_local_ahead_is_ineligible
+test_local_behind_is_ineligible
+test_local_diverged_is_ineligible
+test_child_checked_out_in_other_worktree
+test_child_mid_rebase_in_other_worktree
+test_child_rebase_apply_in_other_worktree
+test_child_bisect_in_other_worktree
+test_child_bisect_in_current_worktree
+test_child_with_merge_commit_is_ineligible
+test_child_missing_parent_tip_is_ineligible
+test_child_head_default_is_ineligible
+test_child_head_base_is_ineligible
+test_child_missing_on_origin_is_ineligible
+test_stacked_round_trips_with_sentinels
 
 echo ""
 echo "Results: $passes passed, $failures failed"

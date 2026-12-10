@@ -1,6 +1,6 @@
 ---
 name: sync-branch
-description: Bring the current branch up to date with its base branch and push it. Picks squash, rebase, or merge from the branch's reviewers, commit authors, and commit count, or takes the strategy as an argument.
+description: Bring the current branch up to date with its base branch and push it. Picks squash, rebase, or merge from the branch's reviewers, commit authors, commit count, and the PRs stacked on it, or takes the strategy as an argument. Can restack the PRs stacked on the branch after a squash or rebase.
 argument-hint: "[squash|rebase|merge]"
 model: sonnet
 metadata:
@@ -9,7 +9,7 @@ metadata:
 
 # Sync Branch
 
-Update the current branch with its base branch, then push it. The `squash` and `resolve-conflicts` skills do the history work; this skill picks the strategy, runs them in order, and pushes.
+Update the current branch with its base branch, then push it. The `squash` and `resolve-conflicts` skills do the history work; this skill picks the strategy, runs them in order, and pushes. It also finds open PRs stacked on the branch (PRs whose base is this branch, and PRs on top of those), because a squash or rebase leaves their branches built on commits the branch no longer has.
 
 `strategy_arg` = the text after `/sync-branch`: `squash`, `rebase`, `merge`, or empty. Any other text: show the accepted values and **stop**.
 
@@ -33,18 +33,22 @@ Example invocations:
 ```bash
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
 git fetch origin "$BASE"
-FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS"
+FACTS_FILE=$(git rev-parse --path-format=absolute --git-path sync-branch-facts)
+scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT" >"$FACTS_FILE" && eval "$(cat "$FACTS_FILE")"
 ```
+
+The facts file sits in this worktree's git directory, so it never shows up in `git status`. Step 6 reads it.
 
 If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, or remote commits that HEAD lacks): report its message and **stop**.
 
 The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets the commit count above which it picks squash.
 
-- `STRATEGY` and `REASON`: the automatic choice. It is `merge` when someone other than the PR author reviewed the PR (`REVIEWERS`) or the branch has commits from other people (`OTHER_AUTHORS`), `squash` when the branch has more than `SQUASH_THRESHOLD` commits, and `rebase` otherwise. Bots never count as reviewers or authors. A branch with no open PR has no reviewers.
+- `STRATEGY` and `REASON`: the automatic choice. It is `merge` when someone other than the PR author reviewed the PR (`REVIEWERS`), the branch has commits from other people (`OTHER_AUTHORS`), or open PRs are stacked on the branch (`STACKED_PRS`), `squash` when the branch has more than `SQUASH_THRESHOLD` commits, and `rebase` otherwise. Bots never count as reviewers or authors. A branch with no open PR has no reviewers.
 - `ORG` and `UNKNOWN`: `~/.dotfiles/bin/lib/github-accounts.sh` decides whether each reviewer and author in `ORG` is a bot. It counts a member of one of the org's teams as human, and it reads every other account from `~/.dotfiles/ai/config/github-accounts.tsv`. `UNKNOWN` lists the accounts it could not classify, and the script counts them as humans.
 - `BEHIND`: base commits the branch lacks.
 - `REMOTE_SHA`: the remote branch's sha at the time of this read, empty when the branch was never pushed. The force push uses it as its lease.
-- `UNCLEAR`: facts the script could not settle, such as a failed GitHub lookup or an author who shares the user's name under another email.
+- `STACKED_PRS` and `STACKED`: the open PRs stacked on the branch at any level, such as `#12, #15`, and one tab-separated row per PR. The header of `sync-branch-facts.sh` lists the row's columns. A row's `eligible` is `yes` only when all of these hold: the user authored the PR; its branch is on origin and not in a fork; the local branch is absent or matches origin; no worktree has it checked out, rebasing, or bisecting; and it contains its parent's tip with no merge commits on top. Otherwise `reason` says which conditions failed. The automatic strategy is merge when any stacked PR exists, because the branch's old tip stays in its history. Every stacked PR then keeps the same diff, and no other branch is pushed.
+- `UNCLEAR`: facts the script could not settle, such as a failed GitHub lookup or an author who shares the user's name under another email. A failed lookup of stacked PRs lands here, so a squash or rebase asks first.
 
 ### 2. Classify Unknown Accounts
 
@@ -67,6 +71,12 @@ Ask the user before running squash or rebase when any of these hold, and stop un
 - `UNCLEAR` is non-empty.
 - `NOTES` from the helper is non-empty.
 - `BASE` differs from `DEFAULT`, so the branch is stacked on another branch. Name the base and how the helper found it (`SOURCE`, `PR`).
+- `STACKED_PRS` is non-empty. List each PR with its author and, when `eligible` is `no`, its `reason`. Say that a squash or rebase leaves those branches built on the old commits. Ask this together with any other question in this list, as one message, and offer:
+  1. Switch to merge (recommended), because a merge leaves every stacked PR's diff unchanged and pushes no other branch.
+  2. Rewrite, then restack the eligible PRs and print the commands for the rest.
+  3. Rewrite and only print the commands for every PR.
+
+  Only an explicit pick of 1, 2, or 3 counts; a bare "yes" or "continue" is not a pick, so ask again. Option 1 changes the strategy to merge for Steps 4 and 5. State the choice in your reply so Step 6 can find it. Restacking force-pushes branches other than this one, so it never runs without option 2.
 
 For merge, report a non-empty `UNCLEAR` and continue, because a merge rewrites no history.
 
@@ -108,10 +118,30 @@ The lease names `REMOTE_SHA` instead of relying on `origin/$BRANCH`, because any
 
 If the push is rejected, report git's message and **stop**. Do not retry with a stronger force.
 
-### 6. Report
+### 6. Restack Stacked PRs
+
+Skip this step unless the user chose option 2 or 3 in Step 3. The restack script runs after the push, because it refuses to run until origin has the new tip. Run exactly one of these commands.
+
+Option 2, which force-pushes the eligible PRs' branches:
+
+```bash
+FACTS_FILE=$(git rev-parse --path-format=absolute --git-path sync-branch-facts)
+scripts/restack-children.sh "$FACTS_FILE" "$(git rev-parse HEAD)"
+```
+
+Option 3, which pushes nothing:
+
+```bash
+FACTS_FILE=$(git rev-parse --path-format=absolute --git-path sync-branch-facts)
+scripts/restack-children.sh --print-only "$FACTS_FILE" "$(git rev-parse HEAD)"
+```
+
+The script rebases each eligible PR's branch in a temporary worktree onto its parent's new tip, and pushes it with a lease on the sha in the facts file. It never touches the current worktree. A PR on top of one it did not restack stays untouched. For every PR it does not restack, it prints the reason and the commands that restack the PR by hand. If it exits non-zero, report its message.
+
+### 7. Report
 
 ```bash
 git log --oneline "$REF"..HEAD
 ```
 
-Summarize the strategy and its reason, what `squash` and `resolve-conflicts` changed, and the push result.
+Summarize the strategy and its reason, what `squash` and `resolve-conflicts` changed, and the push result. When `STACKED_PRS` is non-empty, include the restack script's output as it printed it. Under merge, list each stacked PR as untouched, because the merge kept their diffs unchanged.
