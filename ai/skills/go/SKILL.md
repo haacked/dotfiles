@@ -309,7 +309,13 @@ Check for an existing PR on the current branch:
 gh pr list --head "$(git branch --show-current)" --json number --jq '.[0].number // empty'
 ```
 
-If the output is non-empty, a PR already exists — leave it alone and move on. If the output is empty, open one as a draft:
+If the output is non-empty, a PR already exists — leave it alone and move on. If the output is empty, check whether the branch's PR has another name on origin:
+
+```bash
+eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh" 2>/dev/null | grep -E '^(PR|PR_HEAD|NOTES)=')"
+```
+
+When `NOTES` says the helper found the PR through the upstream branch, `/go` stops. Its later pushes and PR lookups use the local branch name, so they would miss PR `$PR` on `origin/$PR_HEAD`. Write a `## Blocked` entry that names `PR` and `PR_HEAD` and says to run `git branch -m "$PR_HEAD"` when that PR is this branch's PR, or to set the branch's upstream to its base branch when it is not, and then run `/go` again. Under `--unattended` this follows Unattended runs, and in an attended run it stops the same way. Otherwise open one as a draft:
 
 ```text
 Skill("create-pr", args: "--force")

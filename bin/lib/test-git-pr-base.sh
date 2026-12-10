@@ -66,7 +66,9 @@ M1_SHA=$(git -C "$WORK" rev-parse origin/main~1)
 # what the "network" says. GH_TSV is the post-jq TSV line the helper parses
 # (<baseRefName>\t<prNumber>). The shim gives it for every head. Without
 # GH_TSV, the shim answers from the file that GH_PRS names, whose lines are
-# <head>\t<baseRefName>\t<prNumber>. The shim appends each --head it gets to
+# <head>\t<baseRefName>\t<prNumber>. With GH_JSON, a JSON array of PRs that each
+# carry headRefName, the shim keeps the PRs of the queried head and runs the
+# helper's own --jq filter over them. The shim appends each --head it gets to
 # $GH_LOG.
 # Some images, such as GitHub's Ubuntu runner, install the real gh in /usr/bin.
 # The test therefore links the system tools into a directory that leaves gh out.
@@ -84,15 +86,18 @@ make_shim() {
   cat > "$TESTTMP/bin/gh" <<'SHIM'
 #!/bin/bash
 [ -n "${GH_SLEEP-}" ] && sleep "$GH_SLEEP"
-head=""
+head="" jq_filter=""
 while [ "$#" -gt 0 ]; do
   [ "$1" = --head ] && head="$2"
+  [ "$1" = --jq ] && jq_filter="$2"
   shift
 done
 printf '%s\n' "$head" >> "$GH_LOG"
 [ -n "${GH_RC-}" ] && exit "$GH_RC"
 [ -n "${GH_RC_HEAD-}" ] && [ "$head" = "$GH_RC_HEAD" ] && exit 1
-if [ -n "${GH_TSV-}" ]; then
+if [ -n "${GH_JSON-}" ]; then
+  jq --arg head "$head" 'map(select(.headRefName == $head))' <<<"$GH_JSON" | jq -r "$jq_filter"
+elif [ -n "${GH_TSV-}" ]; then
   printf '%s\n' "$GH_TSV"
 elif [ -n "${GH_PRS-}" ] && line=$(grep -m1 "^$head"$'\t' "$GH_PRS"); then
   printf '%s\n' "${line#*$'\t'}"
@@ -387,6 +392,32 @@ assert "neither name has a PR: falls back to default" test "$SOURCE" = default
 assert "neither name has a PR: NOTES is empty" test -z "$NOTES"
 assert "neither name has a PR: PR_HEAD is empty" test -z "$PR_HEAD"
 
+# `gh pr list --head` also returns a fork's PR from a branch of the same name.
+# The clone's origin is $UPSTREAM, so its owner is the directory above it.
+ORIGIN_OWNER=$(basename "$TESTTMP")
+pr_json() {  # $1 = head owner, $2 = base, $3 = number
+  printf '{"headRefName":"security/foo","headRepositoryOwner":{"login":"%s"},"baseRefName":"%s","number":%s}' "$@"
+}
+rc=0; resolve GH_JSON="[$(pr_json someone-else main 99),$(pr_json "$ORIGIN_OWNER" parent 50)]" bash "$BIN" || rc=$?
+assert "fork PR listed first: PR is origin's" test "$PR" = 50
+assert "fork PR listed first: BASE is origin's PR base" test "$BASE" = parent
+assert "fork PR listed first: PR_HEAD" test "$PR_HEAD" = security/foo
+
+rc=0; resolve GH_JSON="[$(pr_json someone-else parent 99)]" bash "$BIN" || rc=$?
+assert "only a fork has the upstream name: no PR" test -z "$PR"
+assert "only a fork has the upstream name: falls back to default" test "$SOURCE" = default
+assert "only a fork has the upstream name: PR_HEAD is empty" test -z "$PR_HEAD"
+
+rc=0; resolve GH_JSON="[$(pr_json "$(tr '[:lower:]' '[:upper:]' <<<"$ORIGIN_OWNER")" parent 50)]" bash "$BIN" || rc=$?
+assert "origin's owner in another case: PR" test "$PR" = 50
+queried_heads >/dev/null
+
+git remote set-url origin 'https://example.com/no owner/repo.git'
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "origin's URL shows no owner: only the local name is queried" "$(queried_heads)" child
+assert "origin's URL shows no owner: falls back to default" test "$SOURCE" = default
+git remote set-url origin "$UPSTREAM"
+
 set_upstream fork refs/heads/security/foo
 rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
 check_eq "upstream on another remote: only the local name is queried" "$(queried_heads)" child
@@ -417,6 +448,18 @@ for recorded in parent origin/parent; do
   assert_not "upstream is the recorded parent ($recorded): no upstream note" notes_contain 'through the upstream'
   git config --unset branch.child.parent
 done
+
+# tree-me records a parent branch that is itself named origin/topic under that
+# full name.
+git update-ref refs/remotes/origin/origin/topic origin/parent
+set_upstream origin refs/heads/origin/topic
+git config branch.child.parent origin/topic
+printf 'origin/topic\tmain\t77\n' > "$PRS.prefixed"
+rc=0; resolve GH_PRS="$PRS.prefixed" bash "$BIN" || rc=$?
+check_eq "recorded parent named origin/topic: only the local name is queried" "$(queried_heads)" child
+assert "recorded parent named origin/topic: its PR is not taken" test -z "$PR"
+git config --unset branch.child.parent
+git update-ref -d refs/remotes/origin/origin/topic
 
 set_upstream origin refs/heads/child
 

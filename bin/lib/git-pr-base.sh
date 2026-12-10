@@ -29,9 +29,10 @@
 # The PR lookup tries the local branch name first. When that finds no PR, it
 # tries the name of the branch's upstream on origin, as origin_branch_name in
 # git-origin-branch.sh reads it. The upstream lookup skips an upstream that is
-# the default branch or the recorded parent. A branch created with --track from
-# a stacked parent has the parent as its upstream. A PR found through the
-# upstream name therefore adds a note. /ran and sync-branch-facts.sh look up the upstream
+# the default branch or the recorded parent. It takes only a PR whose head
+# repository has origin's owner. A branch created with --track from a stacked
+# parent has the parent as its upstream. A PR found through the upstream name
+# therefore adds a note. /ran and sync-branch-facts.sh look up the upstream
 # name first, so they can pick another PR when both names have one.
 # An open PR's base is what GitHub actually diffs and merges against, so it
 # only has to resolve to a local ref. A config candidate must also strictly
@@ -52,11 +53,32 @@ source "$_pr_base_lib_dir/git-origin-branch.sh"
 
 # Prints "<baseRefName>\t<number>" for the open PR whose head is <head>, or a
 # line with empty fields when there is none. Fails when gh fails or times out.
-# Args: $1 = head branch name, $2 = timeout in seconds
+# `gh pr list --head` also returns a fork's PR from a branch of the same name.
+# With <owner>, only a PR whose head repository <owner> owns counts.
+# Args: $1 = head branch name, $2 = timeout in seconds,
+#       $3 = lowercased head repository owner (optional)
 _pr_base_open_pr() {
+  local pick='.[0]'
+  if [ -n "${3:-}" ]; then
+    pick="map(select((.headRepositoryOwner.login // \"\" | ascii_downcase) == \"$3\"))[0]"
+  fi
   run_bounded "$2" env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
-    gh pr list --head "$1" --state open --json number,baseRefName \
-    --jq '.[0] // {} | [(.baseRefName // ""), (.number // "" | tostring)] | @tsv'
+    gh pr list --head "$1" --state open --json number,baseRefName,headRepositoryOwner \
+    --jq "$pick"' // {} | [(.baseRefName // ""), (.number // "" | tostring)] | @tsv'
+}
+
+# Prints the lowercased owner of origin's repository, read from origin's URL.
+# Prints nothing when the URL shows no owner that is safe to put in a jq filter.
+_pr_base_origin_owner() {
+  local url="" owner=""
+  url=$(git remote get-url origin 2>/dev/null) || return 0
+  url="${url%/}"
+  url="${url%.git}"
+  url="${url%/*}"
+  owner="${url##*[:/]}"
+  if [[ "$owner" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    printf '%s\n' "$owner" | tr '[:upper:]' '[:lower:]'
+  fi
 }
 
 _pr_base_ref_exists() {
@@ -181,12 +203,16 @@ get_pr_base() {
   #    hand-created stacked PRs. `gh pr list --head` queries the API by branch
   #    name, so it works in worktrees and after re-clones.
   if [ -z "$base" ] && [ -n "$branch" ] && command -v gh >/dev/null 2>&1; then
-    local pr_line="" pr_rc=0 pr_base="" lookup_head="$branch"
+    local pr_line="" pr_rc=0 pr_base="" lookup_head="$branch" origin_owner=""
     pr_line=$(_pr_base_open_pr "$branch" "$deadline") || pr_rc=$?
     if [ "$pr_rc" -eq 0 ] && [ -z "${pr_line%%$'\t'*}" ]; then
-      lookup_head=$(origin_branch_name "$branch" "$default" "${cfg_parent#origin/}")
-      if [ "$lookup_head" != "$branch" ]; then
-        pr_line=$(_pr_base_open_pr "$lookup_head" "$deadline") || pr_rc=$?
+      # The recorded parent is a bare branch name, or a name spelled with an
+      # origin/ prefix. A bare name can itself start with origin/, so both
+      # readings are excluded.
+      lookup_head=$(origin_branch_name "$branch" "$default" "$cfg_parent" "${cfg_parent#origin/}")
+      origin_owner=$(_pr_base_origin_owner)
+      if [ "$lookup_head" != "$branch" ] && [ -n "$origin_owner" ]; then
+        pr_line=$(_pr_base_open_pr "$lookup_head" "$deadline" "$origin_owner") || pr_rc=$?
       fi
     fi
     if [ "$pr_rc" -ne 0 ]; then
