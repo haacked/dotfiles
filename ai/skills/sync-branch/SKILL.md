@@ -69,9 +69,7 @@ Ask the user before running squash or rebase when any of these hold, and stop un
 - `NOTES` from the helper is non-empty.
 - `BASE` differs from `DEFAULT`, so the branch is stacked on another branch. Name the base and how the helper found it (`SOURCE`, `PR`).
 
-For merge, report a non-empty `UNCLEAR` and continue, because a merge rewrites no history.
-
-For every strategy, when `REMOTE_BRANCH` differs from `BRANCH`, ask the user and stop unless they confirm. Name both branches and `PR`, and say that the push updates `origin/$REMOTE_BRANCH`.
+For merge, report a non-empty `UNCLEAR` and continue, because a merge rewrites no history. The exception is a `REMOTE_BRANCH` that differs from `BRANCH`: ask the user and stop unless they confirm, because the push updates `origin/$REMOTE_BRANCH`. For every strategy, that question names both branches and `PR`.
 
 ### 4. Update the Branch
 
