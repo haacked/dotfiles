@@ -28,6 +28,16 @@ CLAUDE_CONFIG_DIR=~/.claude-automation claude
 
 Run `/login` with the automation account and confirm it with `/status`. The jobs send Slack messages through the claude.ai Slack connector, so that account must have Slack connected on claude.ai; on a Team plan, an org owner may have to allow the connector first. `CLAUDE_CONFIG_DIR=~/.claude-automation claude mcp list` shows `claude.ai Slack` as connected once it is ready, and `/mcp` authenticates any other server that asks. A `claude setup-token` token does not work for this account, because it cannot load claude.ai connectors.
 
+## Memory history
+
+`bin/claude-memory-history` keeps a local Git history of Claude Code's memory files. The repository is `~/.claude/projects` itself, and it tracks only each project's `memory/` folder, so session transcripts and tool results never enter it. The memory folders stay in place instead of moving behind a link, because Claude Code asks for permission before every write that resolves through a link. The repository has no remote, because memory holds work details that should not leave this machine.
+
+Run `claude-memory-history install` once. It links the plist from `~/.dotfiles`, creates the repository, commits the current memory, and loads `com.haacked.claude-memory-history`, which runs `claude-memory-history snapshot` at 17 minutes past every hour and logs to `~/.local/state/claude-memory-history/launchd.log`. An hourly run keeps each version of a memory file that sessions rewrite during the day, and a run with no changes makes no commit.
+
+A snapshot stages only paths that match `*/memory/**`, so no ignore file can widen what it commits. It builds the commit in a private index, so it never waits on `.git/index.lock`. When a session deletes or rewrites a memory file while the snapshot reads it, the run skips and exits 0, and the next run records the change. The run also skips when a git command run by hand in the folder holds a ref lock or moves HEAD. A ref lock older than an hour fails the run, so the job shows as failing in `launchctl list`. Git runs with the global and system config turned off, so a snapshot never signs a commit, never asks Secretive for a key, and runs no hooks. Browse the history with `git -C ~/.claude/projects log -p`.
+
+Only `~/.claude` is tracked. The other account folders (`~/.claude-max`, `~/.claude-personal`, `~/.claude-automation`) hold their own `projects` copies, most of them stale clones of `~/.claude/projects`, and they are left out for now.
+
 ## Shared sources
 
 - `AGENTS.md` contains global instructions and is linked as `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`.
