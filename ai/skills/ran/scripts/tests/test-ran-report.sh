@@ -26,6 +26,7 @@ LOG_FILE="${LOG_DIR}/haacked-breadcrumbs.jsonl"
 OUT_FILE="${TEST_ROOT}/stdout"
 ERR_FILE="${TEST_ROOT}/stderr"
 READER_STATUS=0
+export GH_ARGS_FILE="${TEST_ROOT}/gh-graphql-args"
 
 SHIM_BIN="${TEST_ROOT}/bin"
 mkdir -p "$FAKE_HOME" "$LOG_DIR" "$SHIM_BIN"
@@ -34,11 +35,14 @@ mkdir -p "$FAKE_HOME" "$LOG_DIR" "$SHIM_BIN"
 # its head commit. This shim answers from GH_API_JSON, where SELF stands in for
 # the sha under test, so the suite stays offline. The report's PR lookup is a
 # GraphQL call, which the shim answers from GH_GRAPHQL_JSON. An unset
-# GH_GRAPHQL_JSON fails the call the way an unreachable GitHub does.
+# GH_GRAPHQL_JSON fails the call the way an unreachable GitHub does. The shim
+# writes the GraphQL call's arguments to GH_ARGS_FILE, one per line, so a test
+# can check which head branch the report asked for.
 cat > "${SHIM_BIN}/gh" <<'SHIM'
 #!/usr/bin/env bash
 [ "$1" = api ] || exit 1
 if [ "$2" = graphql ]; then
+    printf '%s\n' "$@" > "$GH_ARGS_FILE"
     [ -n "${GH_GRAPHQL_JSON-}" ] || exit 1
     printf '%s\n' "$GH_GRAPHQL_JSON"
     exit 0
@@ -219,6 +223,10 @@ is_json() {
 json_row_status() { # step status
     jq -e --arg step "$1" --arg status "$2" \
         '.rows[] | select(.step == $step) | .status == $status' "$OUT_FILE" > /dev/null
+}
+
+lookup_head() {
+    sed -n 's/^head=//p' "$GH_ARGS_FILE"
 }
 
 json_has_error() {
@@ -846,6 +854,52 @@ GIT_COMMITTER_DATE="2026-08-31T10:00:00Z" git -C "$FETCHED" rebase -q origin/mai
 run_reader "$FETCHED"
 check_eq "a fetched patch keeps the time of the first run that held it" \
     "$(marker simplify)" "✓"
+
+# ── The PR lookup follows the branch's upstream ──────────────────────────────
+# A local branch can push to a branch with another name. The lookup asks for
+# the upstream's name when the upstream is on origin. The log, the header, and
+# the reflog keep the local name.
+
+RENAMED=$(new_repo renamed)
+git -C "$RENAMED" branch -q -m session
+commit_at "$RENAMED" "2026-08-27T13:00:00Z" "first"
+RENAMED_PR=$(pr_json 1320 OPEN "$(git -C "$RENAMED" rev-parse HEAD)" SUCCESS)
+clear_log
+
+git -C "$RENAMED" config branch.session.remote origin
+git -C "$RENAMED" config branch.session.merge refs/heads/security/foo
+GH_GRAPHQL_JSON="$RENAMED_PR" run_reader "$RENAMED"
+check_eq "an origin upstream names the PR's head branch" "$(lookup_head)" "security/foo"
+check_eq "the upstream's PR makes create-pr fresh" "$(marker create-pr)" "✓"
+check "the create-pr row names the upstream's PR" contains "$(row create-pr)" "#1320 open"
+check_eq "the upstream's PR makes ci-monitor fresh" "$(marker ci-monitor)" "✓"
+check "the header keeps the local branch name" out_has "Branch session @"
+
+git -C "$RENAMED" config branch.session.merge refs/heads/main
+GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$RENAMED"
+check_eq "an upstream on origin's default branch falls back to the local name" \
+    "$(lookup_head)" "session"
+
+git -C "$RENAMED" symbolic-ref --delete refs/remotes/origin/HEAD
+GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$RENAMED"
+check_eq "without origin/HEAD an upstream on origin/main falls back to the local name" \
+    "$(lookup_head)" "session"
+git -C "$RENAMED" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+
+git -C "$RENAMED" config branch.session.merge refs/pull/1320/head
+GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$RENAMED"
+check_eq "a pull ref upstream falls back to the local name" "$(lookup_head)" "session"
+
+git -C "$RENAMED" config branch.session.merge refs/heads/security/foo
+git -C "$RENAMED" config branch.session.remote fork
+GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$RENAMED"
+check_eq "an upstream on another remote falls back to the local name" \
+    "$(lookup_head)" "session"
+
+git -C "$RENAMED" config --unset branch.session.remote
+git -C "$RENAMED" config --unset branch.session.merge
+GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$RENAMED"
+check_eq "a branch with no upstream looks up its local name" "$(lookup_head)" "session"
 
 # A corrupt index makes git status fail, and an empty status must not read as a
 # clean tree.
