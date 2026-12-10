@@ -14,7 +14,8 @@ trap 'rm -rf "${TESTTMP}"' EXIT
 # The stub prints STUB_ORG for `gh repo view`, STUB_PR_JSON for `gh pr list`,
 # and STUB_REVIEWS_JSON for `gh api`. It answers the team query of
 # github-accounts.sh with a count of 1 for each login in STUB_TEAM_MEMBERS.
-# STUB_FAIL names the subcommand that exits non-zero.
+# STUB_FAIL names the subcommand that exits non-zero. The stub writes the
+# arguments of `gh pr list` to STUB_PR_ARGS, one per line.
 mkdir -p "${TESTTMP}/bin"
 cat > "${TESTTMP}/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -27,7 +28,10 @@ if [[ "$cmd" == "${STUB_FAIL:-}" ]]; then
 fi
 case "$cmd" in
     repo-view) echo "${STUB_ORG-acme}" ;;
-    pr-list) echo "${STUB_PR_JSON:-[]}" ;;
+    pr-list)
+        printf '%s\n' "$@" >"$STUB_PR_ARGS"
+        echo "${STUB_PR_JSON:-[]}"
+        ;;
     graphql)
         login="" count=0
         for arg in "$@"; do
@@ -46,6 +50,7 @@ chmod +x "${TESTTMP}/bin/gh"
 export PATH="${TESTTMP}/bin:${PATH}"
 export STUB_TEAM_MEMBERS="alice carol"
 export GITHUB_ACCOUNTS_FILE="${TESTTMP}/accounts.tsv"
+export STUB_PR_ARGS="${TESTTMP}/pr-list-args"
 
 passes=0
 failures=0
@@ -103,17 +108,29 @@ commit_as() {
     done
 }
 
-# facts -> runs the script and evals its output. It sets rc and err.
+# facts [base-ref base-name default-name] -> runs the script and evals its
+# output. It sets rc and err.
 facts() {
     local out
+    (($#)) || set -- origin/main main main
     rc=0
-    BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR=""
-    out=$("$FACTS" origin/main main main 2>"${TESTTMP}/err") || rc=$?
+    BRANCH="" REMOTE_BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR=""
+    out=$("$FACTS" "$@" 2>"${TESTTMP}/err") || rc=$?
     err=$(cat "${TESTTMP}/err")
     eval "$out"
 }
 
-pr_json='[{"number":7,"author":{"login":"me"}}]'
+pr_json='[{"number":7,"author":{"login":"me"},"baseRefName":"main"}]'
+
+pr_list_head() {
+    sed -n '/^--head$/{n;p;}' "$STUB_PR_ARGS"
+}
+
+# track <branch> <merge-ref> [remote] -> sets the current branch's upstream.
+track() {
+    git config "branch.$1.remote" "${3:-origin}"
+    git config "branch.$1.merge" "$2"
+}
 
 test_no_pr_one_commit_rebases() {
     new_repo
@@ -302,6 +319,8 @@ test_remote_sha_reported() {
     git_quiet push origin feature
     facts
     assert_eq "remote sha" "$(git rev-parse HEAD)" "$REMOTE_SHA"
+    assert_eq "no upstream: remote branch is the local name" feature "$REMOTE_BRANCH"
+    assert_eq "no upstream: PR lookup uses the local name" feature "$(pr_list_head)"
     assert_eq "pushed branch: clear" "" "$UNCLEAR"
 }
 
@@ -319,6 +338,97 @@ test_refuses_remote_ahead() {
     assert_eq "remote ahead: exit 1" 1 "$rc"
     assert_contains "remote ahead: message" "has 1 commit(s) that HEAD does not have" "$err"
     assert_eq "remote ahead: no strategy" "" "$STRATEGY"
+}
+
+# renamed_session_repo -> a local branch "session" whose upstream is the pushed
+# origin/security/foo.
+renamed_session_repo() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin HEAD:refs/heads/security/foo
+    git branch -q -m session
+    track session refs/heads/security/foo
+}
+
+pr_on_p_json='[{"number":7,"author":{"login":"me"},"baseRefName":"p"}]'
+
+test_renamed_upstream_names_the_remote_branch() {
+    renamed_session_repo
+    STUB_PR_JSON="$pr_json" facts
+    assert_eq "renamed upstream: exit 0" 0 "$rc"
+    assert_eq "renamed upstream: branch keeps the local name" session "$BRANCH"
+    assert_eq "renamed upstream: remote branch" security/foo "$REMOTE_BRANCH"
+    assert_eq "renamed upstream: PR lookup uses the remote branch" security/foo "$(pr_list_head)"
+    assert_eq "renamed upstream: PR" 7 "$PR"
+    assert_eq "renamed upstream: remote sha" "$(git rev-parse HEAD)" "$REMOTE_SHA"
+    assert_contains "renamed upstream: unclear asks the user to confirm" \
+        "pushes to origin/security/foo, which has another name" "$UNCLEAR"
+}
+
+test_renamed_upstream_ahead_refuses() {
+    renamed_session_repo
+    local other
+    other=$(mktemp -d "${TESTTMP}/other.XXXXXX")
+    git clone -q -b security/foo "$(git remote get-url origin)" "$other" 2>/dev/null
+    git -C "$other" -c user.name=Bob -c user.email=bob@example.com -c commit.gpgsign=false \
+        commit -q --allow-empty -m "remote work"
+    git -C "$other" push -q origin security/foo 2>/dev/null
+    facts
+    assert_eq "renamed upstream ahead: exit 1" 1 "$rc"
+    assert_contains "renamed upstream ahead: message" "origin/security/foo has 1 commit(s)" "$err"
+}
+
+# A child branch created with --track from a stacked parent has the parent as
+# its upstream. The script cannot tell it from a renamed PR branch. UNCLEAR
+# makes the skill ask before it rewrites history or pushes.
+test_upstream_on_stacked_parent_is_unclear() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin HEAD:refs/heads/parent
+    git checkout -q -b child
+    commit_as me@example.com "Me Myself"
+    track child refs/heads/parent
+    STUB_PR_JSON="$pr_json" facts
+    assert_eq "upstream on stacked parent: remote branch" parent "$REMOTE_BRANCH"
+    assert_contains "upstream on stacked parent: unclear" "confirm origin/parent is this branch's PR branch" "$UNCLEAR"
+}
+
+test_pr_on_another_base_refuses() {
+    renamed_session_repo
+    STUB_PR_JSON="$pr_on_p_json" facts
+    assert_eq "PR on another base: exit 1" 1 "$rc"
+    assert_contains "PR on another base: message" "PR #7 targets 'p', but the base given is 'main'" "$err"
+    assert_eq "PR on another base: no strategy" "" "$STRATEGY"
+}
+
+test_pr_on_given_stacked_base_passes() {
+    renamed_session_repo
+    git_quiet push origin main:refs/heads/p
+    git_quiet fetch origin
+    STUB_PR_JSON="$pr_on_p_json" facts origin/p p main
+    assert_eq "PR on the given stacked base: exit 0" 0 "$rc"
+    assert_eq "PR on the given stacked base: PR" 7 "$PR"
+}
+
+test_excluded_or_foreign_upstream_uses_local_name() {
+    local case
+    for case in "refs/heads/main origin" "refs/heads/security/foo fork"; do
+        new_repo
+        commit_as me@example.com "Me Myself"
+        # shellcheck disable=SC2086 # Splits the case into merge ref and remote.
+        track feature $case
+        facts
+        assert_eq "upstream $case: local name" feature "$REMOTE_BRANCH"
+        assert_eq "upstream $case: no remote sha" "" "$REMOTE_SHA"
+    done
+}
+
+test_upstream_on_default_under_stacked_base_uses_local_name() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    track feature refs/heads/main
+    facts origin/main parent main
+    assert_eq "upstream on default under a stacked base: local name" feature "$REMOTE_BRANCH"
 }
 
 test_refuses_base_branch() {
@@ -386,6 +496,13 @@ test_unreadable_reviews_are_unclear
 test_behind_count
 test_remote_sha_reported
 test_refuses_remote_ahead
+test_renamed_upstream_names_the_remote_branch
+test_renamed_upstream_ahead_refuses
+test_upstream_on_stacked_parent_is_unclear
+test_pr_on_another_base_refuses
+test_pr_on_given_stacked_base_passes
+test_excluded_or_foreign_upstream_uses_local_name
+test_upstream_on_default_under_stacked_base_uses_local_name
 test_refuses_base_branch
 test_refuses_default_branch_when_stacked
 test_refuses_detached_head

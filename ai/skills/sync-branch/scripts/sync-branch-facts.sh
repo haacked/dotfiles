@@ -9,6 +9,9 @@
 #
 # Output keys:
 #   BRANCH          current branch
+#   REMOTE_BRANCH   branch on origin that BRANCH pushes to: its upstream's name
+#                   when the upstream is on origin and is not the base or default
+#                   branch, and BRANCH otherwise
 #   PR              open PR number for the branch, empty when there is none
 #   PR_AUTHOR       login of the PR author
 #   ORG             owner of the GitHub repo, empty when gh could not find it
@@ -18,14 +21,15 @@
 #                   could not classify. They count as humans until someone records them.
 #   COMMITS         non-merge commits on the branch over the base
 #   BEHIND          base commits the branch does not have
-#   REMOTE_SHA      sha of origin/<branch> on the remote, empty when it has none
+#   REMOTE_SHA      sha of REMOTE_BRANCH on origin, empty when it has none
 #   STRATEGY        merge | squash | rebase
 #   REASON          why STRATEGY was picked
 #   UNCLEAR         '; '-joined facts the script could not settle; empty when clean
 #
 # Exits 1 without output when the branch must not be synced: detached HEAD,
-# the base or default branch, an operation in progress, a dirty tree, or a
-# remote branch with commits that HEAD lacks.
+# the base or default branch, an operation in progress, a dirty tree, a
+# remote branch with commits that HEAD lacks, or an open PR whose base is not
+# <base-name>.
 
 set -euo pipefail
 
@@ -33,6 +37,8 @@ SQUASH_THRESHOLD=3
 
 # shellcheck source=bin/lib/github-accounts.sh
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../../bin/lib/github-accounts.sh"
+# shellcheck source=ai/helpers/repo-context.sh
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../helpers/repo-context.sh"
 
 ref="${1:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
 base="${2:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
@@ -53,6 +59,7 @@ for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD;
 done
 [[ -z "$(git status --porcelain)" ]] || refuse "the working tree has uncommitted changes; commit or stash them first"
 git rev-parse --verify --quiet "$ref^{commit}" >/dev/null || refuse "base ref '$ref' does not resolve"
+remote_branch=$(origin_branch_name "$branch" "$base" "$default")
 
 unclear=""
 note() {
@@ -75,10 +82,24 @@ not_a_bot() {
 org=$(GH_PROMPT_DISABLED=1 gh repo view --json owner --jq .owner.login 2>/dev/null) || org=""
 [[ -n "$org" ]] || note "could not find the repo's owner on GitHub, so no reviewer or author can be classified"
 
+# A branch created from a stacked parent with --track has the parent as its
+# upstream. That looks the same in git as a local branch that pushes to its
+# PR's branch under another name. Only the user can tell the two apart.
+if [[ "$remote_branch" != "$branch" ]]; then
+    note "'$branch' pushes to origin/$remote_branch, which has another name; confirm origin/$remote_branch is this branch's PR branch and not a branch it was created from"
+fi
+
 pr="" pr_author="" reviewers=""
-if pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$branch" --state open --json number,author 2>/dev/null); then
+if pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state open --json number,author,baseRefName 2>/dev/null); then
     pr=$(jq -r '.[0].number // empty' <<<"$pr_json")
     pr_author=$(jq -r '.[0].author.login // empty' <<<"$pr_json")
+    pr_base=$(jq -r '.[0].baseRefName // empty' <<<"$pr_json")
+    # The caller resolves the base by the local branch name. It misses the PR
+    # of a branch that pushes under another name. Syncing onto the wrong base
+    # would rewrite the PR's history against a branch the PR does not target.
+    if [[ -n "$pr_base" && "$pr_base" != "$base" ]]; then
+        refuse "PR #$pr targets '$pr_base', but the base given is '$base'; fetch '$pr_base' and resolve the base with --parent origin/$pr_base"
+    fi
 else
     note "could not look up the branch's PR on GitHub, so its reviewers are unknown"
 fi
@@ -118,22 +139,22 @@ commits=$(git rev-list --count --no-merges "$ref..HEAD")
 behind=$(git rev-list --count "HEAD..$ref")
 
 remote_sha=""
-if remote_line=$(git ls-remote origin "refs/heads/$branch" 2>/dev/null); then
+if remote_line=$(git ls-remote origin "refs/heads/$remote_branch" 2>/dev/null); then
     remote_sha="${remote_line%%[[:space:]]*}"
 else
-    note "could not read origin/$branch from the remote"
+    note "could not read origin/$remote_branch from the remote"
 fi
 if [[ -n "$remote_sha" ]]; then
     if ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
-        git fetch --quiet origin "refs/heads/$branch" 2>/dev/null || true
+        git fetch --quiet origin "refs/heads/$remote_branch" 2>/dev/null || true
     fi
     # The push leases on remote_sha. A remote commit that HEAD lacks would pass
     # that lease, and the push would delete it.
     git cat-file -e "$remote_sha^{commit}" 2>/dev/null ||
-        refuse "could not fetch origin/$branch to check it for commits HEAD lacks"
+        refuse "could not fetch origin/$remote_branch to check it for commits HEAD lacks"
     if ! git merge-base --is-ancestor "$remote_sha" HEAD; then
         missing=$(git rev-list --count "HEAD..$remote_sha")
-        refuse "origin/$branch has $missing commit(s) that HEAD does not have; pull or reconcile them first"
+        refuse "origin/$remote_branch has $missing commit(s) that HEAD does not have; pull or reconcile them first"
     fi
 fi
 
@@ -152,6 +173,7 @@ else
 fi
 
 printf 'BRANCH=%q\n' "$branch"
+printf 'REMOTE_BRANCH=%q\n' "$remote_branch"
 printf 'ORG=%q\n' "$org"
 printf 'PR=%q\n' "$pr"
 printf 'PR_AUTHOR=%q\n' "$pr_author"

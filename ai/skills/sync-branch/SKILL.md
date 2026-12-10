@@ -36,14 +36,15 @@ git fetch origin "$BASE"
 FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS"
 ```
 
-If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, or remote commits that HEAD lacks): report its message and **stop**.
+If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, remote commits that HEAD lacks, or an open PR that targets another base than `BASE`): report its message and **stop**. The exception is the refusal for a PR on another base, which `git-pr-base.sh` misses when the PR's branch has another name from `BRANCH`. For that one, run `git fetch origin <pr-base>` and repeat this step with `git-pr-base.sh --parent origin/<pr-base>`, taking `<pr-base>` from the message. The `origin/` prefix keeps a stale local branch of that name from standing in for the fetched one.
 
 The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets the commit count above which it picks squash.
 
 - `STRATEGY` and `REASON`: the automatic choice. It is `merge` when someone other than the PR author reviewed the PR (`REVIEWERS`) or the branch has commits from other people (`OTHER_AUTHORS`), `squash` when the branch has more than `SQUASH_THRESHOLD` commits, and `rebase` otherwise. Bots never count as reviewers or authors. A branch with no open PR has no reviewers.
 - `ORG` and `UNKNOWN`: `~/.dotfiles/bin/lib/github-accounts.sh` decides whether each reviewer and author in `ORG` is a bot. It counts a member of one of the org's teams as human, and it reads every other account from `~/.dotfiles/ai/config/github-accounts.tsv`. `UNKNOWN` lists the accounts it could not classify, and the script counts them as humans.
 - `BEHIND`: base commits the branch lacks.
-- `REMOTE_SHA`: the remote branch's sha at the time of this read, empty when the branch was never pushed. The force push uses it as its lease.
+- `BRANCH` and `REMOTE_BRANCH`: the local branch, and the branch on `origin` it pushes to. `REMOTE_BRANCH` is the name of the branch's upstream when that upstream is on `origin` and is not `BASE` or `DEFAULT`, and `BRANCH` otherwise. The two differ after `gh pr checkout` or `git switch -c <name> origin/<branch>`. A branch created with `--track` from a stacked parent also has the parent as `REMOTE_BRANCH`, and git cannot tell that apart, so the script then adds a note to `UNCLEAR`. The PR lookup and `REMOTE_SHA` use `REMOTE_BRANCH`.
+- `REMOTE_SHA`: the sha of `REMOTE_BRANCH` on `origin` at the time of this read, empty when the branch was never pushed. The force push uses it as its lease.
 - `UNCLEAR`: facts the script could not settle, such as a failed GitHub lookup or an author who shares the user's name under another email.
 
 ### 2. Classify Unknown Accounts
@@ -99,12 +100,14 @@ If either check fails, or `resolve-conflicts` could not resolve a conflict, **st
 
 Confirm `git branch --show-current` still prints `$BRANCH`. Never pass `--force` or `-f`, and never push to `$BASE` or `$DEFAULT`.
 
+When `REMOTE_BRANCH` differs from `BRANCH` and the strategy is merge, ask the user before the push and stop unless they confirm. Name both branches and `PR`, and say that the push updates `origin/$REMOTE_BRANCH`. Squash and rebase already asked in Step 3, because the script notes the differing names in `UNCLEAR`.
+
 | Strategy | `REMOTE_SHA` empty | `REMOTE_SHA` set |
 | --- | --- | --- |
-| squash, rebase | `git push -u origin "$BRANCH"` | `git push --force-with-lease="refs/heads/$BRANCH:$REMOTE_SHA" origin "$BRANCH"` |
-| merge | `git push -u origin "$BRANCH"` | `git push origin "$BRANCH"` |
+| squash, rebase | `git push -u origin "HEAD:refs/heads/$REMOTE_BRANCH"` | `git push --force-with-lease="refs/heads/$REMOTE_BRANCH:$REMOTE_SHA" origin "HEAD:refs/heads/$REMOTE_BRANCH"` |
+| merge | `git push -u origin "HEAD:refs/heads/$REMOTE_BRANCH"` | `git push origin "HEAD:refs/heads/$REMOTE_BRANCH"` |
 
-The lease names `REMOTE_SHA` instead of relying on `origin/$BRANCH`, because any fetch moves that tracking ref and would let the push overwrite commits nobody here has seen.
+Each push names `REMOTE_BRANCH` as its destination, so a local branch with another name from its PR's branch updates the PR instead of creating a branch named `BRANCH` on `origin`. The lease names `REMOTE_SHA` instead of relying on `origin/$REMOTE_BRANCH`, because any fetch moves that tracking ref and would let the push overwrite commits nobody here has seen.
 
 If the push is rejected, report git's message and **stop**. Do not retry with a stronger force.
 
