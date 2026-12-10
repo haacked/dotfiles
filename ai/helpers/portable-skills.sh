@@ -19,7 +19,8 @@
 # git-pr appears without a sourcing line because lib/github.sh execs ../git-pr as
 # a command. lib/copilot.sh sources its sibling lib/github.sh and reads its sibling
 # lib/copilot-logins.json, so the three travel together. check-pending-reviews.sh
-# reads helpers/pending-reviews.jq at runtime, which imports lib/copilot-logins.json.
+# reads helpers/pending-reviews.jq and helpers/veria.graphql at runtime, and the jq
+# imports lib/copilot-logins.json.
 # correctness-review.py imports its sibling review_runner.py and reads its sibling
 # correctness-review-prompt.md, so the three travel together.
 #
@@ -43,6 +44,7 @@ address-pr-reviews:bin/lib/copilot-logins.json:scripts/lib/copilot-logins.json
 address-pr-reviews:bin/lib/fs.sh:scripts/lib/fs.sh
 address-pr-reviews:ai/skills/wait-for-pr-reviews/scripts/check-pending-reviews.sh:scripts/check-pending-reviews.sh
 address-pr-reviews:ai/skills/wait-for-pr-reviews/scripts/helpers/pending-reviews.jq:scripts/helpers/pending-reviews.jq
+address-pr-reviews:ai/skills/wait-for-pr-reviews/scripts/helpers/veria.graphql:scripts/helpers/veria.graphql
 address-pr-reviews:ai/skills/comment-cleanup/SKILL.md:references/comment-cleanup/SKILL.md
 address-pr-reviews:ai/skills/plain-writing/SKILL.md:references/plain-writing/SKILL.md
 address-pr-reviews:ai/skills/plain-writing/references/strict.md:references/plain-writing/references/strict.md
@@ -61,6 +63,7 @@ address-pr-reviews:ai/skills/go/scripts/correctness-review-prompt.md:scripts/cor
 PORTABLE_SKILL_OWN_FILES='wait-for-pr-reviews:SKILL.md
 wait-for-pr-reviews:scripts/check-pending-reviews.sh
 wait-for-pr-reviews:scripts/helpers/pending-reviews.jq
+wait-for-pr-reviews:scripts/helpers/veria.graphql
 wait-for-pr-reviews:scripts/reply-to-fixed-bot-comments.sh
 wait-for-pr-reviews:scripts/tests/test-pending-reviews.sh
 wait-for-pr-reviews:scripts/tests/test-portable-skill.sh

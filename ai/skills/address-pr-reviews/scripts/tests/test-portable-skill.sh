@@ -58,6 +58,18 @@ if [[ "$1 $2" == 'pr list' ]]; then
 elif [[ "$1 $2" == 'pr view' ]]; then
   [[ "$*" == *'98865'* && "$*" == *'--repo PostHog/posthog'* ]]
   echo '{"headRefName":"contributor-feature","headRefOid":"1f0a2b3c4d5e6f708192a3b4c5d6e7f809a1b2c3"}' | jq -r "$projection"
+elif [[ "$1 $2" == 'api graphql' && "$*" == *checkSuites* ]]; then
+  [[ "$*" == *'owner=PostHog'* && "$*" == *'name=posthog'* && "$*" == *'number=98865'* ]]
+  [[ "${MOCK_STATE:-}" != veria_failure ]] || exit 1
+  # Veria reviews this repo only in the veria_pending state, where its run at the head is IN_PROGRESS.
+  if [[ "${MOCK_STATE:-}" == veria_pending ]]; then history=1 runs='[{"name":"Veria AI - PR Review","status":"IN_PROGRESS","conclusion":null,"startedAt":"2026-09-15T10:00:10Z"}]'; else history=0 runs='[]'; fi
+  jq -n --argjson history "$history" --argjson runs "$runs" '{data: {repository: {
+    pullRequests: {nodes: [{commits: {nodes: [{commit: {checkSuites: {nodes: [{checkRuns: {totalCount: $history}}]}}}]}}]},
+    pullRequest: {isDraft: false, isCrossRepository: false, author: {__typename: "User", login: "human"},
+      timelineItems: {nodes: []},
+      commits: {nodes: [{commit: {oid: "1f0a2b3c4d5e6f708192a3b4c5d6e7f809a1b2c3",
+        veriaSuites: {nodes: [{createdAt: "2026-09-15T10:00:00Z", checkRuns: {nodes: $runs}}]},
+        checkSuites: {nodes: [{createdAt: "2026-09-15T10:00:00Z"}]}}}]}}}}}' | jq -r "$projection"
 elif [[ "$1 $2" == 'api graphql' ]]; then
   [[ "$*" == *'owner=PostHog'* ]]
   if [[ "$*" == *reviewThreads* ]]; then
@@ -125,6 +137,24 @@ assert_run 'record a dismissed comment through the bundled libraries' 0 \
 pending_filter='{pending: (.pending | sort_by(.reviewer)), warnings}'
 pending_verdict='{"pending":[{"reviewer":"copilot-pull-request-reviewer[bot]","signal":"requested_reviewer","since":null},{"reviewer":"greptile-apps[bot]","signal":"requested_reviewer","since":null},{"reviewer":"reviewhog","signal":"comment","since":"2026-09-15T10:00:00Z"}],"warnings":[]}'
 assert_run 'compute pending reviews from the copied helpers' 0 "$pending_filter" "$pending_verdict" \
+  "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
+
+# MOCK_STATE picks the Veria answer the gh mock gives. ASSERT_ENV has to be declared
+# local here: written as a command prefix on assert_run the array would become the
+# literal text of a scalar.
+assert_run_state() { # description mock_state expected_status jq_filter expected cmd...
+  local description="$1" mock_state="$2"
+  shift 2
+  # shellcheck disable=SC2034 # assert_run reads this through bash's dynamic scoping.
+  local -a ASSERT_ENV=(MOCK_STATE="$mock_state")
+  assert_run "$description" "$@"
+}
+assert_run 'report Veria as not applicable from the copied helpers' 0 '.veria.state' 'not_applicable' \
+  "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
+assert_run_state 'report Veria pending from the copied helpers' veria_pending 0 \
+  '[.veria.state, [.pending[] | select(.reviewer == "veria-ai[bot]") | .signal]]' '["pending",["check_run"]]' \
+  "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
+assert_run_state 'fail from the copied helpers when the Veria query fails' veria_failure 1 '' '' \
   "$scripts/check-pending-reviews.sh" PostHog/posthog 98865
 
 # Step 3 runs the bundled plain-writing lint, the only entry point outside scripts/.

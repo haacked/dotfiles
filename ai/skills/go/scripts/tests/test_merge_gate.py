@@ -1,7 +1,12 @@
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -71,6 +76,8 @@ def base_data(owner="PostHog"):
         "issue_comments": [],
         "timeline": [],
         "threads": [],
+        "veria_repo": NO_VERIA,
+        "now": LATER,
     }
 
 
@@ -101,6 +108,88 @@ def with_check(bucket, state, name="build"):
     data = posthog_ready()
     data["pr"]["checks"].append({"name": name, "state": state, "bucket": bucket, "after_failed_run": False})
     return data
+
+
+VERIA_CHECK = "Veria AI - PR Review"
+VERIA_LOGIN = "veria-ai[bot]"
+VERIA_REASON = "Veria AI is still reviewing"
+VERIA_SUITE = "2026-11-04T11:10:00Z"
+VERIA_STARTED = "2026-11-04T11:10:10Z"
+VERIA_COMMENTED = "2026-11-04T11:20:00Z"
+# Shares its first seven characters with HEAD.
+SAME_SHORT_SHA = "a" * 7 + "c" * 33
+
+
+def veria_run(started=VERIA_STARTED, completed=None):
+    return {"name": VERIA_CHECK, "startedAt": started, "status": "COMPLETED" if completed else "IN_PROGRESS", "completedAt": completed}
+
+
+def veria_repo(history=(1,), draft=False, fork=False, author="User", ready_at=None, oid=HEAD, runs=(), suite_at=VERIA_SUITE, veria_suite=True, first_suite_at=None, created_at=None):
+    """Return veria.graphql's data.repository in the shape Stage 1 verified live.
+
+    Veria's suites and runs sit under the head commit's veriaSuites field. The plain
+    checkSuites field holds only the head's earliest suite of any app.
+    """
+    suites = [{"createdAt": suite_at, "checkRuns": {"nodes": list(runs)}}] if veria_suite else []
+    earliest = first_suite_at or (suite_at if veria_suite else None)
+    return {
+        "pullRequests": {"nodes": [
+            {"commits": {"nodes": [{"commit": {"checkSuites": {"nodes": [{"checkRuns": {"totalCount": count}}]}}}]}}
+            for count in history
+        ]},
+        "pullRequest": {
+            "createdAt": created_at,
+            "isDraft": draft,
+            "isCrossRepository": fork,
+            "author": {"__typename": author, "login": "dependabot" if author == "Bot" else "haacked"},
+            "timelineItems": {"nodes": [{"createdAt": ready_at}] if ready_at else []},
+            "commits": {"nodes": [{"commit": {
+                "oid": oid,
+                "veriaSuites": {"nodes": suites},
+                "checkSuites": {"nodes": [{"createdAt": earliest}] if earliest else []},
+            }}]},
+        },
+    }
+
+
+NO_VERIA = veria_repo(history=(), veria_suite=False)
+RUNNING = veria_repo(runs=[veria_run()])
+COMPLETED_RUN = veria_repo(runs=[veria_run(completed="2026-11-04T11:15:00Z")])
+
+
+def veria_line(status, sha=HEAD):
+    return f"- [`{sha[:7]}`](https://github.com/PostHog/posthog/pull/7/commits/{sha}) \N{EM DASH} {status}"
+
+
+def veria_body(*lines):
+    return "### PR overview\n\nThis PR adds a flag.\n\n**PR risk:** 2/10\n\n### Reviews\n\n" + "\n".join(lines) + "\n"
+
+
+def veria_comment(*lines, updated=VERIA_COMMENTED, login=VERIA_LOGIN, kind="Bot", body=None):
+    return {"login": login, "type": kind, "body": body if body is not None else veria_body(*lines), "created_at": VERIA_SUITE, "updated_at": updated}
+
+
+def fenced_example(fence="```"):
+    """Return an overview body whose fenced example holds a done head line, while the real section lists an older commit."""
+    return f"### PR overview\n\n{fence}markdown\n### Reviews\n\n{veria_line('1 new issue')}\n{fence}\n\n### Reviews\n\n{veria_line('1 new issue', OLD)}\n"
+
+
+def ci_check_named_like_veria(state="IN_PROGRESS", bucket="pending"):
+    return {"name": VERIA_CHECK, "state": state, "bucket": bucket, "after_failed_run": False}
+
+
+def veria_node(status="IN_PROGRESS", conclusion=None):
+    return {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "", "status": status, "conclusion": conclusion, "startedAt": "2026-11-04T09:00:00Z"}
+
+
+def with_veria(data, repo, *comments, checks=()):
+    data["veria_repo"] = repo
+    data["issue_comments"] += list(comments)
+    data["pr"]["checks"] += list(checks)
+    return data
+
+
+READY_DATA = {"posthog": posthog_ready, "haacked": haacked_ready}
 
 
 class MergeGateTest(unittest.TestCase):
@@ -799,6 +888,201 @@ class ManualMergeTest(MergeGateTest):
         self.assertFalse(self.assert_merges(posthog_ready())["manual_merge"])
 
 
+class VeriaGateTest(MergeGateTest):
+    """Veria AI's check run is a reviewer, and the gate refuses while pending-reviews.jq says Veria is reviewing the head."""
+
+    def veria_reason(self, verdict):
+        return [reason for reason in verdict["reasons"] if VERIA_REASON in reason]
+
+    def assert_veria_refused(self, data, **kwargs):
+        verdict = decide(data, **kwargs)
+        self.assertFalse(verdict["merge"], verdict)
+        reasons = self.veria_reason(verdict)
+        self.assertEqual(len(reasons), 1, verdict["reasons"])
+        self.assertIn(HEAD[:7], reasons[0])
+        return verdict
+
+    def assert_no_veria_reason(self, verdict):
+        self.assertEqual(self.veria_reason(verdict), [], verdict["reasons"])
+
+    def test_veria_pending_at_head_refuses_in_every_policy(self):
+        for policy, ready in READY_DATA.items():
+            with self.subTest(policy=policy):
+                data = with_veria(ready(), RUNNING, veria_comment(veria_line("In progress")))
+                self.assert_veria_refused(data)
+
+    def test_veria_pending_at_head_refuses_when_pending_checks_are_allowed(self):
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("In progress")))
+        verdict = self.assert_veria_refused(data, allow_pending_checks=True)
+        self.assert_no_reason(verdict, f"check {VERIA_CHECK}")
+
+    def test_veria_run_without_a_comment_refuses(self):
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING))
+
+    def test_stuck_veria_check_with_a_done_head_line_merges(self):
+        for allowed in (False, True):
+            with self.subTest(allow_pending_checks=allowed):
+                data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")))
+                verdict = self.assert_merges(data, allow_pending_checks=allowed)
+                self.assert_no_veria_reason(verdict)
+
+    def test_actions_check_named_like_veria_refuses_without_pending_checks_allowed(self):
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")), checks=[ci_check_named_like_veria()])
+        verdict = self.assert_refused(data, f"check {VERIA_CHECK} is IN_PROGRESS")
+        self.assert_no_veria_reason(verdict)
+
+    def test_failed_actions_check_named_like_veria_refuses_when_pending_checks_are_allowed(self):
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")), checks=[ci_check_named_like_veria("FAILURE", "fail")])
+        self.assert_refused(data, f"check {VERIA_CHECK} is FAILURE", allow_pending_checks=True)
+
+    def test_head_line_in_progress_while_an_older_line_is_done_refuses(self):
+        comment = veria_comment(veria_line("1 new issue", OLD), veria_line("In progress"))
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, comment))
+
+    def test_only_an_older_commits_line_done_refuses(self):
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue", OLD))))
+
+    def test_line_whose_short_sha_matches_the_head_but_not_its_full_sha_refuses(self):
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue", SAME_SHORT_SHA))))
+
+    def test_done_head_line_from_a_person_or_another_bot_refuses(self):
+        for login, kind in (("haacked", "User"), (VERIA_LOGIN, "User"), ("github-actions[bot]", "Bot")):
+            with self.subTest(login=login, kind=kind):
+                comments = [veria_comment(veria_line("In progress"), updated=VERIA_STARTED), veria_comment(veria_line("1 new issue"), login=login, kind=kind)]
+                data = with_veria(posthog_ready(), RUNNING, *comments)
+                self.assert_veria_refused(data)
+
+    def test_newer_veria_comment_in_progress_beside_an_older_done_one_refuses(self):
+        comments = [veria_comment(veria_line("In progress"), updated=VERIA_COMMENTED), veria_comment(veria_line("1 new issue"), updated=VERIA_STARTED)]
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, *comments))
+
+    def test_first_state_comment_with_only_reviews_heading_is_read(self):
+        for status, refuses in (("In progress", True), ("No new issues", False)):
+            with self.subTest(status=status):
+                body = f"### Reviews\n\n{veria_line(status)}\n"
+                data = with_veria(posthog_ready(), RUNNING, veria_comment(body=body))
+                if refuses:
+                    self.assert_veria_refused(data)
+                else:
+                    self.assert_merges(data)
+
+    def test_in_progress_head_line_refuses_beside_a_later_run_at_the_same_commit(self):
+        repo = veria_repo(runs=[veria_run(started="2026-11-04T11:10:03Z"), veria_run(started="2026-11-04T11:12:00Z", completed="2026-11-04T11:13:00Z")])
+        self.assert_veria_refused(with_veria(posthog_ready(), repo, veria_comment(veria_line("In progress"), updated="2026-11-04T11:10:04Z")))
+
+    def test_completed_run_without_a_head_line_refuses(self):
+        for name, comments in (("no comment", []), ("only an older commit's line", [veria_comment(veria_line("1 new issue", OLD))])):
+            with self.subTest(name=name):
+                self.assert_veria_refused(with_veria(posthog_ready(), COMPLETED_RUN, *comments))
+
+    def test_done_head_line_inside_a_fenced_example_refuses(self):
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(body=fenced_example(fence))))
+
+    def test_done_head_line_that_is_not_a_reviews_list_line_at_column_0_refuses(self):
+        done = veria_line("No new issues")
+        bodies = {
+            "indented four spaces": f"### Reviews\n\n    {done}\n",
+            "after a fence in a list item": f"### Reviews\n\n- example:\n  ```\n  text\n```\n{done}\n```\n",
+            "under an indented heading": f"### Reviews\n\nEarlier reviews.\n  ### PR overview\n\n{done}\n",
+        }
+        for name, body in bodies.items():
+            with self.subTest(name=name):
+                self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(body=body)))
+
+    def test_in_progress_head_line_refuses_whenever_the_comment_was_updated(self):
+        for updated in (VERIA_SUITE, VERIA_STARTED, VERIA_COMMENTED):
+            with self.subTest(updated=updated):
+                self.assert_veria_refused(with_veria(posthog_ready(), COMPLETED_RUN, veria_comment(veria_line("In progress"), updated=updated)))
+
+    def test_in_progress_head_line_without_a_run_refuses_after_the_grace_window(self):
+        repo = veria_repo(suite_at=VERIA_SUITE)
+        self.assert_veria_refused(with_veria(posthog_ready(), repo, veria_comment(veria_line("In progress"))))
+
+    def test_in_progress_head_line_above_a_fenced_block_without_a_run_refuses_after_the_grace_window(self):
+        body = f"### Reviews\n\n{veria_line('In progress')}\n\n```\nexample\n```\n"
+        self.assert_veria_refused(with_veria(posthog_ready(), veria_repo(suite_at=VERIA_SUITE), veria_comment(body=body)))
+
+    def test_head_commit_bullet_outside_the_reviews_section_refuses(self):
+        body = f"### PR overview\n\n- [Latest commit](https://github.com/PostHog/posthog/pull/7/commits/{HEAD}) updates the default value\n\n### Reviews\n\n{veria_line('1 new issue', OLD)}\n"
+        self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(body=body)))
+
+    def test_unknown_head_line_status_merges(self):
+        self.assert_merges(with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("Skipped"))))
+
+    def test_query_head_other_than_the_pr_head_refuses(self):
+        repo = veria_repo(oid=OLD, runs=[veria_run()])
+        self.assert_veria_refused(with_veria(posthog_ready(), repo, veria_comment(veria_line("1 new issue"))))
+
+    def test_grace_window_expired_without_a_run_merges(self):
+        data = with_veria(posthog_ready(), veria_repo(suite_at=VERIA_SUITE))
+        verdict = self.assert_merges(data)
+        self.assert_no_veria_reason(verdict)
+
+    def test_no_run_within_the_grace_window_refuses(self):
+        self.assert_veria_refused(with_veria(posthog_ready(), veria_repo(suite_at="2026-11-04T11:58:00Z")))
+
+    def test_ready_event_within_the_grace_window_refuses_despite_an_old_suite(self):
+        self.assert_veria_refused(with_veria(posthog_ready(), veria_repo(suite_at=VERIA_SUITE, ready_at="2026-11-04T11:59:00Z")))
+
+    def test_another_apps_suite_within_the_grace_window_refuses_when_veria_has_no_suite(self):
+        self.assert_veria_refused(with_veria(posthog_ready(), veria_repo(veria_suite=False, first_suite_at="2026-11-04T11:59:00Z")))
+
+    def test_grace_window_boundary_reads_now_from_the_data(self):
+        for suite_at, refuses in (("2026-11-04T11:55:00Z", True), ("2026-11-04T11:54:59Z", False)):
+            with self.subTest(suite_at=suite_at):
+                data = with_veria(posthog_ready(), veria_repo(suite_at=suite_at))
+                if refuses:
+                    self.assert_veria_refused(data)
+                else:
+                    self.assert_no_veria_reason(self.assert_merges(data))
+
+    def test_now_after_the_grace_window_merges_the_same_pr(self):
+        data = with_veria(posthog_ready(), veria_repo(suite_at="2026-11-04T11:58:00Z"))
+        data["now"] = "2026-11-04T13:00:00Z"
+        self.assert_merges(data)
+
+    def test_no_suite_and_no_ready_event_refuses(self):
+        self.assert_veria_refused(with_veria(posthog_ready(), veria_repo(veria_suite=False)))
+
+    def test_repo_without_veria_gives_no_veria_reason(self):
+        for policy, ready in READY_DATA.items():
+            with self.subTest(policy=policy):
+                verdict = self.assert_merges(with_veria(ready(), NO_VERIA))
+                self.assert_no_veria_reason(verdict)
+
+    def test_history_of_bot_prs_without_a_completed_run_gives_no_veria_reason(self):
+        repo = veria_repo(history=(0, 0, 0), veria_suite=False)
+        self.assert_no_veria_reason(self.assert_merges(with_veria(posthog_ready(), repo)))
+
+    def test_pr_veria_does_not_review_gives_no_veria_reason(self):
+        for name, repo in (
+            ("draft", veria_repo(draft=True, suite_at="2026-11-04T11:59:00Z")),
+            ("fork", veria_repo(fork=True, veria_suite=False, first_suite_at="2026-11-04T11:59:00Z")),
+            ("bot author", veria_repo(author="Bot", runs=[veria_run(started=None)])),
+        ):
+            with self.subTest(name=name):
+                data = with_veria(posthog_ready(), repo)
+                self.assert_no_veria_reason(decide(data))
+
+    def test_veria_commented_review_after_addressing_addresses_again(self):
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")))
+        data["reviews"].append(review(VERIA_LOGIN, "COMMENTED", HEAD, LATER, "Bot"))
+        verdict = self.assert_refused(data, f"{VERIA_LOGIN} submitted a COMMENTED review")
+        self.assertTrue(verdict["address_again"])
+
+    def test_veria_review_comment_after_addressing_addresses_again(self):
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue")))
+        data["review_comments"].append({"login": VERIA_LOGIN, "type": "Bot", "created_at": LATER})
+        verdict = self.assert_refused(data, f"{VERIA_LOGIN} left a review comment at")
+        self.assertTrue(verdict["address_again"])
+
+    def test_veria_overview_comment_is_not_an_unanswered_comment(self):
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("1 new issue"), updated=LATER))
+        self.assert_no_reason(self.assert_merges(data), "commented on the PR")
+
+
 class SharedRulesTest(unittest.TestCase):
     def test_copilot_logins_come_from_the_shared_file(self):
         shared = json.loads((Path(__file__).resolve().parents[5] / "bin" / "lib" / "copilot-logins.json").read_text())
@@ -807,7 +1091,28 @@ class SharedRulesTest(unittest.TestCase):
     def test_reviewhog_round_comes_from_pending_reviews_jq(self):
         data = posthog_ready()
         data["issue_comments"].insert(0, conversation_comment("bob"))
-        self.assertEqual(merge_gate.reviewhog_round(data), {"requested_at": REQUESTED, "completed_at": REVIEWHOG_DONE, "triggers": [1]})
+        verdict = merge_gate.pending_reviews_verdict(data)
+        self.assertEqual(verdict["reviewhog"], {"requested_at": REQUESTED, "completed_at": REVIEWHOG_DONE, "triggers": [1]})
+
+    def test_veria_verdict_comes_from_pending_reviews_jq(self):
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("In progress")))
+        verdict = merge_gate.pending_reviews_verdict(data)
+        self.assertEqual(verdict["veria"], {"state": "pending", "reason": None, "head_sha": HEAD, "since": VERIA_STARTED})
+
+    def test_pending_reviews_jq_runs_once_per_decision(self):
+        data = with_veria(posthog_ready(), RUNNING, veria_comment(veria_line("In progress")))
+        real_run = subprocess.run
+        jq_runs = []
+
+        def recording_run(argv, *args, **kwargs):
+            if str(merge_gate.PENDING_REVIEWS_JQ) in [str(arg) for arg in argv]:
+                jq_runs.append(argv)
+            return real_run(argv, *args, **kwargs)
+
+        with mock.patch.object(merge_gate.subprocess, "run", recording_run):
+            decide(data)
+
+        self.assertEqual(len(jq_runs), 1)
 
 
 ROLLUP = [
@@ -833,6 +1138,7 @@ def raw_gh_output(rollup=ROLLUP):
             "statusCheckRollup": rollup,
         },
         "checks": merge_gate.checks_rollup(rollup),
+        "veria_repo": NO_VERIA,
         "repo": {"owner": {"login": "haacked"}, "name": "dotfiles", "defaultBranchRef": {"name": "main"}, "viewerDefaultMergeMethod": "MERGE", "mergeCommitAllowed": True, "squashMergeAllowed": False, "rebaseMergeAllowed": True},
         "reviews": [
             {"id": 1, "user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "state": "APPROVED", "commit_id": HEAD, "submitted_at": LATER, "body": ""},
@@ -880,9 +1186,16 @@ def raw_gh_output(rollup=ROLLUP):
     }
 
 
+def normalized(raw):
+    """Return normalize's data with the time that main() adds before it decides."""
+    data = merge_gate.normalize(raw)
+    data["now"] = LATER
+    return data
+
+
 class NormalizeTest(unittest.TestCase):
     def test_normalize_shapes(self):
-        data = merge_gate.normalize(raw_gh_output())
+        data = normalized(raw_gh_output())
         self.assertEqual(data["repo"]["owner"], "haacked")
         self.assertEqual(data["repo"]["default_branch"], "main")
         self.assertEqual(data["pr"]["base"], "main")
@@ -913,11 +1226,11 @@ class NormalizeTest(unittest.TestCase):
         )
 
     def test_code_owner_request_without_a_rule_requiring_it_is_not_a_code_owner(self):
-        data = merge_gate.normalize(mergeable_raw())
+        data = normalized(mergeable_raw())
         self.assertEqual(data["pr"]["code_owners"], [])
 
     def test_rerun_green_check_replaces_its_failed_run(self):
-        data = merge_gate.normalize(raw_gh_output(ROLLUP[:2]))
+        data = normalized(raw_gh_output(ROLLUP[:2]))
         self.assertEqual(data["pr"]["checks"], [{"name": "tests", "state": "SUCCESS", "bucket": "pass", "after_failed_run": False}])
 
     def test_running_check_with_an_earlier_failed_run_refuses_when_pending_checks_are_allowed(self):
@@ -927,7 +1240,7 @@ class NormalizeTest(unittest.TestCase):
                     {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "status": "COMPLETED", "conclusion": conclusion, "startedAt": "2026-11-04T08:00:00Z"},
                     {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-11-04T09:00:00Z"},
                 ]
-                data = merge_gate.normalize(raw_gh_output(rollup))
+                data = normalized(raw_gh_output(rollup))
                 self.assertEqual([c["state"] for c in data["pr"]["checks"]], ["IN_PROGRESS"])
                 verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
                 self.assertIn("check test is IN_PROGRESS, and its last finished run at this head did not pass", verdict["reasons"])
@@ -937,12 +1250,12 @@ class NormalizeTest(unittest.TestCase):
             {"__typename": "CheckRun", "name": "test", "workflowName": "Other", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-11-04T08:00:00Z"},
             {"__typename": "CheckRun", "name": "test", "workflowName": "CI", "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-11-04T09:00:00Z"},
         ]
-        data = merge_gate.normalize(raw_gh_output(rollup))
+        data = normalized(raw_gh_output(rollup))
         verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
         self.assertEqual([r for r in verdict["reasons"] if r.startswith("check test is IN_PROGRESS")], [])
 
     def running_check_reasons(self, rollup):
-        data = merge_gate.normalize(raw_gh_output(rollup))
+        data = normalized(raw_gh_output(rollup))
         verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
         return [reason for reason in verdict["reasons"] if reason.startswith("check ")]
 
@@ -984,7 +1297,7 @@ class NormalizeTest(unittest.TestCase):
 
     def test_normalized_cancelled_check_refuses_when_pending_checks_are_allowed(self):
         rollup = [{"__typename": "CheckRun", "name": "build", "workflowName": "CI", "status": "COMPLETED", "conclusion": "CANCELLED", "startedAt": "2026-11-04T09:00:00Z"}]
-        data = merge_gate.normalize(raw_gh_output(rollup))
+        data = normalized(raw_gh_output(rollup))
         verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
         self.assertIn("check build is CANCELLED", verdict["reasons"])
 
@@ -992,7 +1305,7 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual(merge_gate.checks_rollup(None), [])
 
     def test_normalized_running_checks_pass_when_pending_checks_are_allowed(self):
-        data = merge_gate.normalize(raw_gh_output())
+        data = normalized(raw_gh_output())
         verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
         self.assertFalse(any(reason.startswith("check ") for reason in verdict["reasons"]), verdict["reasons"])
 
@@ -1002,17 +1315,102 @@ class NormalizeTest(unittest.TestCase):
             {"__typename": "CheckRun", "name": "old", "workflowName": "CI", "status": "COMPLETED", "conclusion": "STALE", "startedAt": "2026-11-04T09:00:00Z"},
             {"__typename": "StatusContext", "context": "ci/blank", "state": "", "startedAt": "2026-11-04T09:00:00Z"},
         ]
-        data = merge_gate.normalize(raw_gh_output(rollup))
+        data = normalized(raw_gh_output(rollup))
         self.assertEqual({c["bucket"] for c in data["pr"]["checks"]}, {"pending"})
         verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
         for reason in ("check boot is STARTUP_FAILURE", "check old is STALE", "check ci/blank is UNKNOWN"):
             self.assertIn(reason, verdict["reasons"])
 
     def test_normalized_pending_checks_refuse(self):
-        data = merge_gate.normalize(raw_gh_output())
+        data = normalized(raw_gh_output())
         verdict = merge_gate.decide(data, HEAD, ADDRESSED, True)
         self.assertIn("check slow is IN_PROGRESS", verdict["reasons"])
         self.assertIn("check ci/legacy is PENDING", verdict["reasons"])
+
+    def test_normalize_carries_the_veria_repository(self):
+        raw = raw_gh_output()
+        raw["veria_repo"] = RUNNING
+        self.assertEqual(merge_gate.normalize(raw)["veria_repo"], RUNNING)
+
+    def test_normalize_leaves_veria_check_runs_out(self):
+        rollup = [
+            {"__typename": "CheckRun", "name": "tests", "workflowName": "CI", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-11-04T09:00:00Z"},
+            veria_node(),
+        ]
+        checks = merge_gate.normalize(raw_gh_output(rollup))["pr"]["checks"]
+        self.assertEqual([c["name"] for c in checks], ["tests"])
+
+    def test_veria_rerun_after_a_failed_run_does_not_mark_a_status_named_like_veria(self):
+        # The StatusContext's (name, workflow) key matches the key of Veria's check run.
+        rollup = [
+            {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-11-04T08:00:00Z"},
+            veria_node(),
+            {"__typename": "StatusContext", "context": VERIA_CHECK, "state": "PENDING", "startedAt": "2026-11-04T09:00:00Z"},
+        ]
+        checks = merge_gate.normalize(raw_gh_output(rollup))["pr"]["checks"]
+        self.assertEqual(checks, [{"name": VERIA_CHECK, "state": "PENDING", "bucket": "pending", "after_failed_run": False}])
+
+    def normalized_veria(self, rollup, repo, *comments):
+        raw = mergeable_raw(rollup)
+        raw["veria_repo"] = repo
+        data = normalized(raw)
+        data["issue_comments"] += list(comments)
+        data["now"] = LATER
+        return data
+
+    def test_normalized_stuck_veria_check_with_a_done_head_line_merges(self):
+        for workflow in ("", None):
+            for allowed in (False, True):
+                with self.subTest(workflow=workflow, allow_pending_checks=allowed):
+                    rollup = [
+                        *ROLLUP[:2],
+                        {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": workflow, "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-11-04T08:00:00Z"},
+                        {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": workflow, "status": "IN_PROGRESS", "conclusion": None, "startedAt": "2026-11-04T09:00:00Z"},
+                    ]
+                    data = self.normalized_veria(rollup, RUNNING, veria_comment(veria_line("1 new issue")))
+                    verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=allowed)
+                    self.assertTrue(verdict["merge"], verdict["reasons"])
+
+    def test_normalized_veria_check_in_every_unfinished_or_failed_state_does_not_refuse(self):
+        nodes = [veria_node(state) for state in (*RUNNING_STATES, *NOT_RUNNING_PENDING_STATES)]
+        nodes += [veria_node("COMPLETED", conclusion) for conclusion in ("FAILURE", "CANCELLED", "TIMED_OUT")]
+        for node in nodes:
+            with self.subTest(status=node["status"], conclusion=node["conclusion"]):
+                data = self.normalized_veria([*ROLLUP[:2], node], RUNNING, veria_comment(veria_line("No new issues")))
+                self.assertEqual([c["name"] for c in data["pr"]["checks"]], ["tests"])
+                verdict = merge_gate.decide(data, HEAD, ADDRESSED, True)
+                self.assertTrue(verdict["merge"], verdict["reasons"])
+
+    def test_normalized_veria_check_does_not_hide_a_failing_ci_check(self):
+        e2e = {"__typename": "CheckRun", "name": "e2e", "workflowName": "CI", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-11-04T09:00:00Z"}
+        data = self.normalized_veria([*ROLLUP[:2], veria_node(), e2e], RUNNING, veria_comment(veria_line("1 new issue")))
+        verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
+        self.assertEqual([r for r in verdict["reasons"] if r.startswith("check ")], ["check e2e is FAILURE"])
+
+    def test_normalized_veria_check_still_reviewing_refuses_with_the_veria_reason(self):
+        rollup = [*ROLLUP[:2], {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "", "status": "IN_PROGRESS", "conclusion": None, "startedAt": "2026-11-04T09:00:00Z"}]
+        data = self.normalized_veria(rollup, RUNNING, veria_comment(veria_line("In progress")))
+        verdict = merge_gate.decide(data, HEAD, ADDRESSED, True, allow_pending_checks=True)
+        self.assertEqual([r for r in verdict["reasons"] if r.startswith("check ")], [])
+        self.assertTrue(any(VERIA_REASON in r for r in verdict["reasons"]), verdict["reasons"])
+
+    def test_normalized_check_named_like_veria_that_is_not_an_app_check_run_refuses(self):
+        cases = {
+            "actions job": {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "CI", "status": "IN_PROGRESS", "conclusion": None, "startedAt": "2026-11-04T09:00:00Z"},
+            "status context": {"__typename": "StatusContext", "context": VERIA_CHECK, "state": "PENDING", "startedAt": "2026-11-04T09:00:00Z"},
+        }
+        for name, node in cases.items():
+            with self.subTest(name=name):
+                data = self.normalized_veria([*ROLLUP[:2], node], RUNNING, veria_comment(veria_line("1 new issue")))
+                verdict = merge_gate.decide(data, HEAD, ADDRESSED, True)
+                self.assertTrue(any(r.startswith(f"check {VERIA_CHECK} is ") for r in verdict["reasons"]), verdict["reasons"])
+
+    def test_failed_actions_job_named_like_veria_still_marks_its_rerun_behind_a_failed_run(self):
+        rollup = [
+            {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "CI", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-11-04T08:00:00Z"},
+            {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "CI", "status": "IN_PROGRESS", "conclusion": None, "startedAt": "2026-11-04T09:00:00Z"},
+        ]
+        self.assertEqual(self.running_check_reasons(rollup), [f"check {VERIA_CHECK} is IN_PROGRESS, and its last finished run at this head did not pass"])
 
 
 def mergeable_raw(rollup=ROLLUP[:2]):
@@ -1089,6 +1487,22 @@ class MainTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("GitHub reports the PR as UNKNOWN, not MERGEABLE", verdict["reasons"])
 
+    def test_grace_window_is_measured_from_a_clock_read_before_the_fetch(self):
+        raw = mergeable_raw()
+        raw["veria_repo"] = veria_repo(suite_at="2026-11-04T11:55:01Z")
+        clock = ["2026-11-04T12:00:00Z"]
+        out = io.StringIO()
+
+        def slow_fetch(_pr):
+            clock[0] = "2026-11-04T12:02:00Z"
+            return raw
+
+        with mock.patch.object(merge_gate, "fetch", slow_fetch), mock.patch.object(merge_gate.time, "strftime", lambda *_: clock[0]), mock.patch("sys.stdout", out):
+            code = merge_gate.main(["--head", HEAD, "--addressed-at", ADDRESSED])
+        verdict = json.loads(out.getvalue())
+        self.assertEqual(code, 3, verdict)
+        self.assertTrue(any(VERIA_REASON in reason for reason in verdict["reasons"]), verdict["reasons"])
+
     def test_fetch_failure_exits_1(self):
         code, verdict = self.run_main(["--head", HEAD], error="gh pr view failed")
         self.assertEqual(code, 1)
@@ -1108,6 +1522,295 @@ class MainTest(unittest.TestCase):
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as raised:
             merge_gate.main(["--head", HEAD, "--addressed-at", "2026-11-04 11:00"])
         self.assertEqual(raised.exception.code, 2)
+
+
+# A fake gh that answers merge-gate.py's and check-pending-reviews.sh's calls for
+# haacked/dotfiles#7 from the JSON file FAKE_GH_WORLD names. Any other call fails, so a new
+# call shape shows up as an error that names it.
+FAKE_GH = r'''
+import json, os, subprocess, sys
+
+args = sys.argv[1:]
+world = json.load(open(os.environ["FAKE_GH_WORLD"]))
+joined = " ".join(args)
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    sys.exit(1)
+
+
+def option(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def empty_page(field, extra=None):
+    return {"data": {"repository": {"pullRequest": {**(extra or {}), field: {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}}
+
+
+if args[:2] == ["pr", "view"]:
+    out = world["pr"]
+elif args[:2] == ["repo", "view"]:
+    out = world["repo"]
+elif args[:2] == ["api", "graphql"]:
+    if "veriaSuites" in joined:
+        if os.environ.get("FAKE_GH_VERIA_READ"):
+            open(os.environ["FAKE_GH_VERIA_READ"], "w").close()
+        if world["veria"] == "FAIL":
+            fail("HTTP 502: Bad Gateway")
+        out = world["veria"]
+    elif "reviewThreads" in joined:
+        out = empty_page("reviewThreads", {"reviewRequests": {"nodes": []}})
+    elif "lastEditedAt" in joined:
+        out = empty_page("reviews")
+    elif "reviewRequests" in joined:
+        out = {"data": {"repository": {"pullRequest": {"reviewRequests": {"nodes": []}}}}}
+    else:
+        fail("fake gh: unexpected call: gh " + joined)
+elif args[:1] == ["api"]:
+    path = next((a for a in args[1:] if a.startswith("repos/")), "").split("?")[0]
+    routes = {
+        "repos/haacked/dotfiles/pulls/7": {"head": {"sha": world["pr"]["headRefOid"]}},
+        "repos/haacked/dotfiles/pulls/7/reviews": world["reviews"],
+        "repos/haacked/dotfiles/pulls/7/comments": [],
+        "repos/haacked/dotfiles/issues/7/comments": world["issue_comments"],
+        "repos/haacked/dotfiles/issues/7/timeline": [],
+    }
+    if path not in routes:
+        fail("fake gh: unexpected call: gh " + joined)
+    out = routes[path]
+else:
+    fail("fake gh: unexpected call: gh " + joined)
+
+if "--slurp" in args:
+    out = [out]
+text = json.dumps(out)
+projection = option("--jq") or option("-q")
+if projection is not None:
+    result = subprocess.run(["jq", "-c", projection], input=text, capture_output=True, text=True)
+    if result.returncode != 0:
+        fail(result.stderr)
+    text = result.stdout
+print(text)
+'''
+
+CHECK_PENDING_REVIEWS = merge_gate.SKILLS_DIR / "wait-for-pr-reviews" / "scripts" / "check-pending-reviews.sh"
+CI_PASSED = {"__typename": "CheckRun", "name": "tests", "workflowName": "CI", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-11-04T09:00:00Z"}
+VERIA_NODE = {"__typename": "CheckRun", "name": VERIA_CHECK, "workflowName": "", "status": "IN_PROGRESS", "conclusion": None, "startedAt": VERIA_STARTED}
+
+
+def rest_comment(comment):
+    return {"user": {"login": comment["login"], "type": comment["type"]}, "body": comment["body"], "created_at": comment["created_at"], "updated_at": comment["updated_at"]}
+
+
+def gh_world(repo=NO_VERIA, comments=(), rollup=(CI_PASSED,), draft=False):
+    """Return a fake-gh world for a ready haacked/dotfiles#7 that the gate merges when Veria does not refuse it."""
+    return {
+        "pr": {
+            "number": 7, "url": "https://github.com/haacked/dotfiles/pull/7", "state": "OPEN", "isDraft": draft,
+            "headRefOid": HEAD, "baseRefName": "main", "author": {"login": "haacked"}, "reviewDecision": "",
+            "mergeable": "MERGEABLE", "statusCheckRollup": list(rollup),
+        },
+        "repo": {"owner": {"login": "haacked"}, "name": "dotfiles", "defaultBranchRef": {"name": "main"}, "viewerDefaultMergeMethod": "MERGE", "mergeCommitAllowed": True, "squashMergeAllowed": False, "rebaseMergeAllowed": True},
+        "reviews": [],
+        "issue_comments": [rest_comment(c) for c in comments],
+        "veria": "FAIL" if repo == "FAIL" else {"data": {"repository": repo}},
+    }
+
+
+class FakeGhTest(unittest.TestCase):
+    """Runs the real gh calls of merge-gate.py and check-pending-reviews.sh against a fake gh on PATH."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        gh = Path(cls.tmp.name) / "gh"
+        gh.write_text(f"#!{sys.executable}\n" + FAKE_GH)
+        gh.chmod(0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def env(self, world):
+        path = Path(self.tmp.name) / f"world-{self.id()}.json"
+        path.write_text(json.dumps(world))
+        return {"PATH": f"{self.tmp.name}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_WORLD": str(path)}
+
+    def run_gate(self, world, *argv):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(world)), mock.patch.object(merge_gate.time, "sleep"), mock.patch("sys.stdout", out):
+            code = merge_gate.main(["--head", HEAD, "--addressed-at", ADDRESSED, *argv])
+        return code, json.loads(out.getvalue())
+
+    def gate_veria(self, world):
+        """Return the Veria verdict the gate computes from its own fetch of the world."""
+        with mock.patch.dict(os.environ, self.env(world)):
+            data = normalized(merge_gate.fetch(None))
+        data["now"] = time_now()
+        return merge_gate.pending_reviews_verdict(data)["veria"]
+
+    def wait_loop_veria(self, world):
+        result = subprocess.run([str(CHECK_PENDING_REVIEWS), "haacked/dotfiles", "7"], env={**os.environ, **self.env(world)}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)["veria"]
+
+
+def time_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+class MainVeriaTest(FakeGhTest):
+    def veria_reasons(self, verdict):
+        return [r for r in verdict.get("reasons", []) if VERIA_REASON in r]
+
+    def test_the_fake_gh_world_merges_without_veria(self):
+        code, verdict = self.run_gate(gh_world())
+        self.assertEqual(code, 0, verdict)
+
+    def test_failed_veria_query_exits_1(self):
+        code, verdict = self.run_gate(gh_world("FAIL"))
+        self.assertEqual(code, 1, verdict)
+        self.assertFalse(verdict["merge"])
+        self.assertIn("error", verdict)
+
+    def test_veria_query_without_a_repository_exits_1(self):
+        code, verdict = self.run_gate(gh_world(None))
+        self.assertEqual(code, 1, verdict)
+        self.assertFalse(verdict["merge"])
+
+    def test_veria_query_without_a_pull_request_exits_1(self):
+        repo = {**RUNNING, "pullRequest": None}
+        code, verdict = self.run_gate(gh_world(repo))
+        self.assertEqual(code, 1, verdict)
+        self.assertFalse(verdict["merge"])
+
+    def test_veria_still_reviewing_the_head_exits_3(self):
+        world = gh_world(RUNNING, [veria_comment(veria_line("In progress"))], [CI_PASSED, VERIA_NODE])
+        code, verdict = self.run_gate(world)
+        self.assertEqual(code, 3, verdict)
+        self.assertEqual(len(self.veria_reasons(verdict)), 1, verdict["reasons"])
+
+    def test_stuck_veria_check_with_a_done_head_line_exits_0(self):
+        for argv in ((), ("--allow-pending-checks",)):
+            with self.subTest(argv=argv):
+                world = gh_world(RUNNING, [veria_comment(veria_line("1 new issue"))], [CI_PASSED, VERIA_NODE])
+                code, verdict = self.run_gate(world, *argv)
+                self.assertEqual(code, 0, verdict)
+
+    def test_expired_grace_window_reads_the_clock_in_a_format_jq_parses(self):
+        code, verdict = self.run_gate(gh_world(veria_repo(suite_at=VERIA_SUITE)))
+        self.assertEqual(code, 0, verdict)
+
+    def test_wait_loop_measures_the_grace_window_from_a_clock_read_before_the_veria_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mark = Path(tmp) / "veria-read"
+            date = Path(tmp) / "date"
+            date.write_text(f'#!/bin/bash\nif [[ -e "{mark}" ]]; then echo 2026-11-04T12:02:00Z; else echo 2026-11-04T12:00:00Z; fi\n')
+            date.chmod(0o755)
+            env = {**os.environ, **self.env(gh_world(veria_repo(suite_at="2026-11-04T11:55:01Z"))), "FAKE_GH_VERIA_READ": str(mark)}
+            env["PATH"] = f"{tmp}{os.pathsep}{env['PATH']}"
+            result = subprocess.run([str(CHECK_PENDING_REVIEWS), "haacked/dotfiles", "7"], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["veria"]["state"], "pending")
+
+    def test_veria_completion_is_read_before_the_reviews_and_review_comments(self):
+        calls = []
+
+        def recording_gh_json(*args):
+            joined = " ".join(args)
+            calls.append(joined)
+            if args[:2] == ("pr", "view"):
+                return {"url": "https://github.com/haacked/dotfiles/pull/7", "statusCheckRollup": []}
+            if "veriaSuites" in joined:
+                return {"data": {"repository": RUNNING}}
+            return []
+
+        def position(fragment):
+            return next(index for index, call in enumerate(calls) if fragment in call)
+
+        with mock.patch.object(merge_gate, "gh_json", recording_gh_json):
+            merge_gate.fetch(None)
+        completion = max(position("veriaSuites"), position("issues/7/comments"))
+        feedback = min(position("pulls/7/reviews"), position("pulls/7/comments"), position("reviewThreads"))
+        self.assertLess(completion, feedback, calls)
+
+    def test_pending_reviews_jq_runs_once_per_gate_run(self):
+        world = gh_world(RUNNING, [veria_comment(veria_line("In progress"))], [CI_PASSED, VERIA_NODE])
+        real_run = subprocess.run
+        jq_runs = []
+
+        def recording_run(argv, *args, **kwargs):
+            if str(merge_gate.PENDING_REVIEWS_JQ) in [str(arg) for arg in argv]:
+                jq_runs.append(argv)
+            return real_run(argv, *args, **kwargs)
+
+        with mock.patch.object(merge_gate.subprocess, "run", recording_run):
+            self.run_gate(world)
+
+        self.assertEqual(len(jq_runs), 1)
+
+
+# Each case is (veria repository, Veria comments, the Veria state both paths must reach). The comment bodies hold the characters
+# JSON escapes and the line endings a body can carry, because the wait loop reads the body
+# through jq and the gate reads it through Python before both hand it to pending-reviews.jq.
+ESCAPED_BODY = "### PR overview\n\n" + 'He said "don\'t merge" and pasted C:\\temp\\new\tfile \N{ROCKET}' + "\n\n### Reviews\n\n" + veria_line("In progress", OLD) + "\n" + veria_line("1 new issue") + "\n"
+PARITY_CASES = {
+    "head line in progress": (RUNNING, [veria_comment(veria_line("In progress"))], "pending"),
+    "head line done while the run is in progress": (RUNNING, [veria_comment(veria_line("2 new issues, 1 fixed"))], "done"),
+    "run without a comment": (RUNNING, [], "pending"),
+    "completed run without a comment": (COMPLETED_RUN, [], "pending"),
+    "completed run beside an in-progress head line": (COMPLETED_RUN, [veria_comment(veria_line("In progress"))], "pending"),
+    "done head line inside a fenced example": (RUNNING, [veria_comment(body=fenced_example())], "pending"),
+    "run without a start time or a comment": (veria_repo(runs=[veria_run(started=None)]), [], "pending"),
+    "only an older commit's line is done": (RUNNING, [veria_comment(veria_line("1 new issue", OLD))], "pending"),
+    "short sha matches but the full sha differs": (RUNNING, [veria_comment(veria_line("No new issues", SAME_SHORT_SHA))], "pending"),
+    "done line pasted by a person": (RUNNING, [veria_comment(veria_line("In progress"), updated=VERIA_STARTED), veria_comment(veria_line("1 new issue"), login="haacked", kind="User")], "pending"),
+    "newer comment in progress beside an older done one": (RUNNING, [veria_comment(veria_line("In progress")), veria_comment(veria_line("1 new issue"), updated=VERIA_STARTED)], "pending"),
+    "first-state comment": (RUNNING, [veria_comment(body=f"### Reviews\n\n{veria_line('No new issues')}\n")], "done"),
+    "unknown status word": (RUNNING, [veria_comment(veria_line("Skipped"))], "done"),
+    "escaped characters in the body": (RUNNING, [veria_comment(body=ESCAPED_BODY)], "done"),
+    "CRLF line endings": (RUNNING, [veria_comment(body=veria_body(veria_line("In progress")).replace("\n", "\r\n"))], "pending"),
+    "grace window expired": (veria_repo(suite_at=VERIA_SUITE), [], "not_started"),
+    "ready event long before a head with no suite": (veria_repo(veria_suite=False, ready_at=REQUESTED), [], "pending"),
+    "in-progress line without a run after the grace window": (veria_repo(suite_at=VERIA_SUITE), [veria_comment(veria_line("In progress"))], "pending"),
+    "run from before the PR opened": (veria_repo(runs=[veria_run()], created_at=VERIA_COMMENTED), [], "pending"),
+    "done line older than a run": (veria_repo(runs=[veria_run(started=VERIA_COMMENTED)]), [veria_comment(veria_line("No new issues"), updated=VERIA_STARTED)], "done"),
+    "head commit bullet outside the reviews section": (RUNNING, [veria_comment(body=f"### PR overview\n\n- [Latest commit](https://github.com/PostHog/posthog/pull/7/commits/{HEAD}) updates the default value\n\n### Reviews\n")], "pending"),
+    "prose link to the head commit": (RUNNING, [veria_comment(f"See [the latest commit](https://github.com/PostHog/posthog/pull/7/commits/{HEAD}).", veria_line("1 new issue", OLD))], "pending"),
+    "no suite and no ready event": (veria_repo(veria_suite=False), [], "pending"),
+    "query head differs from the PR head": (veria_repo(oid=OLD, runs=[veria_run()]), [veria_comment(veria_line("1 new issue"))], "pending"),
+    "repo without Veria": (NO_VERIA, [], "not_applicable"),
+    "history of bot PRs only": (veria_repo(history=(0, 0), veria_suite=False), [], "not_applicable"),
+    "draft": (veria_repo(draft=True, veria_suite=False), [], "not_applicable"),
+    "fork": (veria_repo(fork=True, veria_suite=False), [], "not_applicable"),
+    "bot author": (veria_repo(author="Bot", runs=[veria_run(started=None)]), [], "not_applicable"),
+}
+
+
+class WaitLoopAndGateParityTest(FakeGhTest):
+    """check-pending-reviews.sh and merge-gate.py must reach the same Veria verdict from the same GitHub state."""
+
+    def test_wait_loop_and_gate_agree_on_the_veria_verdict(self):
+        for name, (repo, comments, expected) in PARITY_CASES.items():
+            with self.subTest(case=name):
+                world = gh_world(repo, comments, [CI_PASSED, VERIA_NODE])
+                wait_loop = self.wait_loop_veria(world)
+                self.assertEqual(self.gate_veria(world), wait_loop)
+                self.assertEqual(wait_loop["state"], expected)
+
+    def test_gate_refuses_exactly_when_the_wait_loop_reports_veria_pending(self):
+        for name, (repo, comments, _) in PARITY_CASES.items():
+            with self.subTest(case=name):
+                world = gh_world(repo, comments, [CI_PASSED, VERIA_NODE])
+                pending = self.wait_loop_veria(world)["state"] == "pending"
+                _, verdict = self.run_gate(world)
+                refused = any(VERIA_REASON in r for r in verdict.get("reasons", []))
+                self.assertEqual(refused, pending, verdict)
+
+    def test_parity_cases_cover_every_veria_state(self):
+        states = {expected for _, _, expected in PARITY_CASES.values()}
+        self.assertEqual(states, {"pending", "done", "not_started", "not_applicable"})
 
 
 if __name__ == "__main__":

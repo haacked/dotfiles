@@ -79,6 +79,8 @@ Initialize `ALERTED_APPROVAL_RUNS` to an empty set. It tracks the `run_id`s of a
 
 Initialize `NO_CHECKS_RETRY_SHA` to empty. Step 2's `no_checks` route uses it to give a fresh commit one grace retry before concluding a PR genuinely has no CI.
 
+Initialize `HEAD_SEEN_SHA` to empty. Step 3 uses it to time how long this run has watched the current head.
+
 ### Step 2: Check CI Status
 
 Record the current time with `date -u +%Y-%m-%dT%H:%M:%SZ` as `CHECK_TS`, then run the status check:
@@ -88,6 +90,8 @@ Record the current time with `date -u +%Y-%m-%dT%H:%M:%SZ` as `CHECK_TS`, then r
 ```
 
 Save the output as `CHECK_DATA`.
+
+`CHECK_DATA.reviewer_checks` lists `{name, state}` for Veria AI's check run. Veria is a reviewer, not CI, and its run can stay `IN_PROGRESS` for an hour after its review posts, so `status`, `all_passed`, the counts, and `failed_checks` leave it out. A PR whose only check is Veria's reports `no_checks`. Do not wait on a reviewer check or triage it.
 
 **Route based on status:**
 
@@ -108,9 +112,11 @@ Checks are still running. Report progress:
 
 "CI checks in progress: $PASSED/$TOTAL passed, $PENDING pending. Waiting for them to finish…"
 
-Retain only the summary scalars from `CHECK_DATA` (status, total, passed, failed, pending). Discard the full JSON until status is `"completed"`.
+Retain only the summary scalars from `CHECK_DATA` (status, total, passed, failed, pending), and whether `reviewer_checks` lists a check whose `state` is `QUEUED`, `IN_PROGRESS`, `WAITING`, `PENDING`, or `REQUESTED`. Discard the full JSON until status is `"completed"`.
 
-**Under Switchboard** (`SB_SESSION_ID` is set, `UNATTENDED` is `false`, and no check has failed), hand the wait to `sbd` instead of sleeping, so the session stops while CI runs. An unattended run keeps the loop below, because its caller (such as `babysit-prs`) handles other PRs after this one returns and relies on `--timeout`. `sbd` resolves a `ci` wait as soon as any check fails, so once `failed` is above 0 the loop below is used as well:
+**While a reviewer check is running**, `sbd`'s `ci` wait and the `gh-events` `ci_completed` wait do not resolve when CI finishes, because both read every check on the PR head, Veria AI's included. Skip the wait that ends the turn below, and set `WAIT_SECONDS` to at most 60 for the blocking commands after it, so Step 2 reads the status about once a minute. Wait the same way for the first 300 seconds at a head: when `CHECK_DATA.head_sha` differs from `HEAD_SEEN_SHA`, set `HEAD_SEEN_SHA` to it and `HEAD_SEEN_AT` to the current time, and treat a reviewer check as running until 300 seconds after `HEAD_SEEN_AT`. Veria AI can register its check up to 300 seconds after a push or a ready flip, so until then a status read can come before that check exists.
+
+**Under Switchboard** (`SB_SESSION_ID` is set, `UNATTENDED` is `false`, no check has failed, and no reviewer check is running), hand the wait to `sbd` instead of sleeping, so the session stops while CI runs. An unattended run keeps the loop below, because its caller (such as `babysit-prs`) handles other PRs after this one returns and relies on `--timeout`. `sbd` resolves a `ci` wait as soon as any check fails, so once `failed` is above 0 the loop below is used as well:
 
 ```bash
 sb wait --kind ci --target "$ORG/$REPO#$PR_NUMBER" --note "ci-monitor: CI on #$PR_NUMBER"
@@ -118,7 +124,7 @@ sb wait --kind ci --target "$ORG/$REPO#$PR_NUMBER" --note "ci-monitor: CI on #$P
 
 If the command succeeds, tell the user "Waiting on CI for #$PR_NUMBER through Switchboard." and end your turn without running another tool. `sbd` resumes the session with a message such as `Switchboard: CI on #123: the checks passed.` once the checks finish. When that message arrives, set `START_TIME` to the current time and go back to **Step 2**. The wait has no timeout, so `--timeout` does not apply while it is open, and the loop's timeout counts from the resume. If `sb wait` fails, use the loop below.
 
-Otherwise block until CI may have finished. Set `WAIT_SECONDS` to the smaller of 540 and the seconds left before the timeout, at least 1, and give each command below a tool timeout above `WAIT_SECONDS` (600000 ms with Claude's Bash tool).
+Otherwise block until CI may have finished. Set `WAIT_SECONDS` to the smaller of 540 (60 while a reviewer check is running) and the seconds left before the timeout, at least 1, and give each command below a tool timeout above `WAIT_SECONDS` (600000 ms with Claude's Bash tool).
 
 Under Switchboard (`SB_SESSION_ID` is set), block on `sbd`, which already reads this PR, so nothing else polls it:
 
@@ -147,7 +153,7 @@ The command registers a CI watch on the PR with the daemon. It exits 0 and print
 sleep 60
 ```
 
-**Check timeout:** Calculate elapsed time. If elapsed exceeds `TIMEOUT_MINUTES * 60` seconds, tell the user "Timeout reached after $TIMEOUT_MINUTES minutes. $PENDING checks still pending." and show the current check status. Stop.
+**Check timeout:** Calculate elapsed time. If elapsed exceeds `TIMEOUT_MINUTES * 60` seconds, run Step 2's status check once more, because a wait that a reviewer check kept open ends without saying whether CI finished. When it has no `status`, the read failed: tell the user "Timeout reached after $TIMEOUT_MINUTES minutes. CI could not be verified: " followed by its `error`, and stop. When its `status` is not `"in_progress"`, route on it as Step 2 does. Otherwise tell the user "Timeout reached after $TIMEOUT_MINUTES minutes. $PENDING checks still pending." with the pending count from that read, and show the current check status. Stop.
 
 Go back to **Step 2** to re-check status.
 

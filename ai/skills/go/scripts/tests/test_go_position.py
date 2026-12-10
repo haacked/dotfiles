@@ -38,6 +38,7 @@ def done_entries(**changes):
         "correctness-review": H,
         "correctness-fix-review": H,
         "ci-started": H,
+        "veria": H,
         "test-plan": f"{H} passed",
         "stamphog": H,
         "report": H,
@@ -376,7 +377,7 @@ class PositionTest(unittest.TestCase):
 
     def ci_repairs(self, **kwargs):
         header = {"active-stage": "wait-for-ci", "next-action": "watch-ci", **kwargs.pop("header", {})}
-        entries = done_entries(ci_started=O, ci=None, test_plan=f"{O} passed", stamphog=O, report=O, **kwargs.pop("entries", {}))
+        entries = done_entries(ci_started=O, veria=O, ci=None, test_plan=f"{O} passed", stamphog=O, report=O, **kwargs.pop("entries", {}))
         return facts(entries, header=header, ancestor=kwargs.pop("ancestor", True), **kwargs)
 
     def test_ci_repairs_run_bookkeeping_first(self):
@@ -392,6 +393,126 @@ class PositionTest(unittest.TestCase):
     def test_ci_repairs_fall_through_after_bookkeeping(self):
         data = self.ci_repairs(header={"next-action": ""})
         self.assert_next(data, "CI")
+
+    VERIA_OUTCOMES = ("clean", "fixed", "timed-out", "not-started", "unchecked")
+
+    def test_veria_skipped_or_at_head_with_any_outcome_completes(self):
+        for value in ("skipped", *(f"{H} {outcome}" for outcome in self.VERIA_OUTCOMES)):
+            with self.subTest(value=value):
+                self.assert_next(facts(done_entries(veria=value)), "Final status")
+
+    def test_veria_missing_or_stale_resumes_at_veria_review(self):
+        for value, state in ((None, "missing"), (O, "stale"), (f"{O} clean", "stale"), (f"{O} skipped", "stale"), (f"{GONE} fixed", "stale"), ("bogus", "stale")):
+            with self.subTest(value=value):
+                result, _ = self.assert_next(facts(done_entries(veria=value)), "Veria review")
+                self.assertIn(state, result["reason"])
+
+    def test_veria_review_comes_after_ci(self):
+        self.assert_next(facts(done_entries(ci_started=None, veria=None)), "CI")
+
+    def test_veria_review_comes_before_test_plan(self):
+        self.assert_next(facts(entries_before("test-plan", veria=None)), "Veria review")
+
+    def test_checklist_lists_veria_review_between_ci_and_test_plan(self):
+        result, _ = decide(facts(done_entries(veria="skipped")))
+        steps = result["steps"]
+        ci = steps.index(f"✓ CI: {H}")
+        self.assertEqual(steps[ci + 1], "✓ Veria review: skipped")
+        self.assertTrue(steps[ci + 2].startswith("✓ Test plan"), steps)
+
+    def test_repairs_that_moved_veria_continue_at_test_plan(self):
+        moved = done_entries(ci=None, test_plan=f"{O} passed", stamphog=O, report=None)
+        self.assert_next(facts(moved), "Test plan")
+
+    def test_repairs_that_left_veria_behind_resume_at_veria_review(self):
+        moved = done_entries(ci=None, veria=f"{O} clean", test_plan=f"{O} passed", stamphog=O, report=None)
+        self.assert_next(facts(moved), "Veria review")
+
+    def test_after_ci_returns_the_first_later_step_missing_or_stale(self):
+        for veria, step in ((None, "Veria review"), (f"{O} fixed", "Veria review"), ("skipped", "Test plan"), (f"{H} clean", "Test plan")):
+            with self.subTest(veria=veria):
+                result, _ = decide(facts(done_entries(veria=veria, test_plan=None)), after="ci")
+                self.assertEqual(result["next"], step)
+
+    def test_after_veria_review_returns_the_first_later_step_missing_or_stale(self):
+        result, _ = decide(facts(done_entries(veria=None, test_plan=None)), after="veria-review")
+        self.assertEqual(result["next"], "Test plan")
+
+    REVIEW_ENTRIES_AT_OLD = {"reviewhog_requested": "skipped", "review_code": O, "reviews_addressed": O, "final_simplify": O, "correctness_review": O, "correctness_fix_review": O}
+
+    def veria_step(self, committed=True, header=None, ancestor=True, **kwargs):
+        """The Veria review step after its address pass. committed puts its fix commit on top of ci-started."""
+        header = {"active-stage": "veria-review", "next-action": "address-veria", **(header or {})}
+        moved = dict(self.REVIEW_ENTRIES_AT_OLD, ci_started=O) if committed else {}
+        entries = entries_before("test-plan", veria=None, **moved)
+        return facts(entries, header=header, ancestor=ancestor if committed else False, **kwargs)
+
+    def assert_resume_leaves_the_fixes_unreviewed_and_veria_unrecorded(self, result):
+        self.assertTrue(any("next-action" in item for item in result["handback"]), result["handback"])
+        self.assertTrue(any("record no veria entry and leave correctness-review" in item for item in result["handback"]), result["handback"])
+        self.assertNotIn("wait-for-pr-reviews", result["reason"])
+
+    def test_veria_step_commit_landed_resumes_at_the_bookkeeping(self):
+        result, _ = self.assert_next(self.veria_step(), "Veria review", "bookkeeping")
+        self.assert_resume_leaves_the_fixes_unreviewed_and_veria_unrecorded(result)
+
+    def test_veria_step_dirty_tree_resumes_at_commit(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                result, _ = self.assert_next(self.veria_step(committed=committed, dirty=True), "Veria review", "commit")
+                self.assert_resume_leaves_the_fixes_unreviewed_and_veria_unrecorded(result)
+
+    def test_veria_step_dirty_tree_on_top_of_commits_hands_back_the_commit_check(self):
+        for ancestor in (True, False):
+            with self.subTest(ancestor=ancestor):
+                result, _ = self.assert_next(self.veria_step(ancestor=ancestor, dirty=True), "Veria review", "commit")
+                self.assertTrue(any("ci-started..HEAD" in item for item in result["handback"]), result["handback"])
+                self.assertTrue(any("uncommitted" in item for item in result["handback"]), result["handback"])
+
+    def test_veria_step_dirty_tree_at_ci_started_hands_back_no_commit_check(self):
+        result, _ = self.assert_next(self.veria_step(committed=False, dirty=True), "Veria review", "commit")
+        self.assertFalse(any("ci-started..HEAD" in item for item in result["handback"]), result["handback"])
+
+    def test_the_table_reads_the_entries_a_veria_step_resume_writes(self):
+        """The resume moves the review entries before correctness-review to HEAD and records no veria entry."""
+        for correctness, step in ((O, "Correctness review"), (H, "CI")):
+            with self.subTest(correctness=correctness):
+                entries = entries_before("test-plan", veria=None, ci_started=O, correctness_review=correctness, correctness_fix_review=correctness)
+                self.assert_next(facts(entries, ancestor=True), step)
+
+    def test_veria_review_runs_once_after_a_resume_and_the_correctness_review_that_follows_it(self):
+        for veria, step in ((None, "Veria review"), (f"{H} fixed", "Test plan")):
+            with self.subTest(veria=veria):
+                result, _ = decide(facts(entries_before("test-plan", veria=veria)), after="ci")
+                self.assertEqual(result["next"], step)
+
+    def test_veria_step_resumes_before_a_fresh_review_result_is_validated(self):
+        self.assert_next(self.veria_step(review=self.REVIEWED), "Veria review", "bookkeeping")
+
+    def test_skip_ci_does_not_skip_veria_review(self):
+        self.assert_next(facts(done_entries(ci=None, veria=None, merge=f"{H} merged")), "Veria review", skip_ci=True, merge_pr=True)
+
+    def test_veria_step_dirty_tree_keeps_quality_passes_done(self):
+        result, _ = self.assert_next(self.veria_step(committed=False, dirty=True), "Veria review", "commit")
+        self.assertIn("✓ Quality passes: aaaaaaa", result["steps"])
+
+    def test_veria_step_without_a_commit_starts_over_from_the_table(self):
+        result, _ = self.assert_next(self.veria_step(committed=False), "Veria review")
+        self.assertIn("missing", result["reason"])
+
+    def test_veria_step_bookkeeping_needs_ci_started_strictly_behind_head(self):
+        data = self.veria_step(committed=False)
+        data["ci_started_is_ancestor"] = True
+        self.assert_next(data, "Veria review")
+
+    def test_veria_step_bookkeeping_needs_ci_started_to_be_an_ancestor(self):
+        self.assert_next(self.veria_step(ancestor=False), "Review")
+
+    def test_veria_step_substeps_need_active_stage_and_next_action(self):
+        for header in ({"next-action": ""}, {"next-action": "watch-ci"}, {"active-stage": "test-plan"}, {"active-stage": "wait-for-ci"}, {"active-stage": ""}):
+            with self.subTest(header=header):
+                self.assert_next(self.veria_step(header=header), "Review")
+                self.assert_next(self.veria_step(committed=False, header=header, dirty=True), "Quality passes")
 
     def review(self, next_action="validate-review-fixes", **kwargs):
         header = {"active-stage": "review-code", "next-action": next_action, **kwargs.pop("header", {})}
@@ -756,7 +877,7 @@ class EndToEndTest(unittest.TestCase):
 
     def test_completed_run_reads_no_github(self):
         short = self.head[:9]
-        self.write_state({"implement": "done", "simplify-commit": short, "pr": "7", "ci-started": self.head[:7], "ci": short, "test-plan": f"{short} skipped", "stamphog": "skipped", "report": self.head[:12]})
+        self.write_state({"implement": "done", "simplify-commit": short, "pr": "7", "ci-started": self.head[:7], "veria": "skipped", "ci": short, "test-plan": f"{short} skipped", "stamphog": "skipped", "report": self.head[:12]})
         code, result = self.run_script()
         self.assertEqual((code, result["next"]), (0, "Final status"), result)
         self.assertEqual(self.gh_calls(), [])
@@ -781,7 +902,7 @@ class EndToEndTest(unittest.TestCase):
 
     def done(self):
         short = self.head[:7]
-        return {"implement": "done", "simplify-commit": short, "pr": "7", "reviewhog-requested": "skipped", "review-code": short, "reviews-addressed": short, "final-simplify": short, "correctness-review": short, "correctness-fix-review": short, "ci-started": short, "test-plan": f"{short} skipped", "stamphog": "skipped", "report": short}
+        return {"implement": "done", "simplify-commit": short, "pr": "7", "reviewhog-requested": "skipped", "review-code": short, "reviews-addressed": short, "final-simplify": short, "correctness-review": short, "correctness-fix-review": short, "ci-started": short, "veria": f"{short} clean", "test-plan": f"{short} skipped", "stamphog": "skipped", "report": short}
 
     def test_after_reads_merge_pr_from_the_header(self):
         self.write_state(dict(self.done(), ci=self.head[:7]), header=["merge-pr: true"])
@@ -814,6 +935,40 @@ class EndToEndTest(unittest.TestCase):
         code, result = self.run_script()
         self.assertEqual((code, result["substep"]), (0, "repairs-bookkeeping"), result)
 
+    def test_veria_step_ancestry_is_read_from_git(self):
+        old = self.old[:7]
+        entries = {"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "reviewhog-requested": "skipped", "review-code": old, "reviews-addressed": old, "final-simplify": old, "correctness-review": old, "correctness-fix-review": old, "ci-started": old}
+        self.write_state(entries, header=["active-stage: veria-review", "next-action: address-veria"])
+        code, result = self.run_script()
+        self.assertEqual((code, result["next"], result["substep"]), (0, "Veria review", "bookkeeping"), result)
+
+    def test_after_veria_review_is_accepted(self):
+        self.write_state({key: value for key, value in self.done().items() if key != "test-plan"})
+        code, result = self.run_script("--after", "veria-review")
+        self.assertEqual((code, result["next"]), (0, "Test plan"), result)
+
+    def test_unreadable_veria_step_ancestry_exits_1(self):
+        self.break_ancestry("veria-review", "address-veria")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = go_position.main([])
+        self.assertEqual(code, 1)
+        self.assertIn("ancestor", json.loads(output.getvalue())["error"])
+
+    def test_veria_stage_without_address_veria_does_not_read_ancestry(self):
+        self.break_ancestry("veria-review", "watch-ci")
+        self.assertFalse(go_position.gather(self.repo)["ci_started_is_ancestor"])
+
+    def test_no_active_stage_does_not_read_ancestry(self):
+        self.break_ancestry(None, None)
+        self.assertFalse(go_position.gather(self.repo)["ci_started_is_ancestor"])
+
+    def test_after_does_not_read_veria_step_ancestry(self):
+        self.break_ancestry("veria-review", "address-veria")
+        self.assertFalse(go_position.gather(self.repo, after="ci")["ci_started_is_ancestor"])
+
     def test_unreadable_ci_started_ancestry_exits_1(self):
         self.break_ancestry()
         self.addCleanup(os.chdir, os.getcwd())
@@ -843,9 +998,10 @@ class EndToEndTest(unittest.TestCase):
         self.break_ancestry()
         self.assertFalse(go_position.gather(self.repo, after="wait-for-ci")["ci_started_is_ancestor"])
 
-    def break_ancestry(self):
+    def break_ancestry(self, stage="wait-for-ci", action="watch-ci"):
         missing = "f" * 40
-        state = "\n".join(["# /go state", "branch: feature", "plan: brief", "active-stage: wait-for-ci", "next-action: watch-ci", "", "- implement: done", f"- ci-started: {self.old[:7]}", ""])
+        header = [f"{name}: {value}" for name, value in (("active-stage", stage), ("next-action", action)) if value is not None]
+        state = "\n".join(["# /go state", "branch: feature", "plan: brief", *header, "", "- implement: done", f"- ci-started: {self.old[:7]}", ""])
         (self.repo / ".notes/go-state.md").write_text(state)
         real_git = go_position.subprocess.run
 
