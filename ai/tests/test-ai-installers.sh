@@ -348,9 +348,11 @@ edit_settings() { # jq_filter
 if run_installer "$CLAUDE_INSTALLER" --hooks-only; then
 	check_eq "Command log registers a UserPromptSubmit hook" "$(settings_hook_count UserPromptSubmit log-command)" "1"
 	check_eq "Command log registers a PostToolUse hook" "$(settings_hook_count PostToolUse log-command)" "1"
+	check_eq "Install registers the shell guard hook" "$(settings_hook_count PreToolUse shell-guard)" "1"
 	if run_installer "$CLAUDE_INSTALLER" --hooks-only; then
 		check_eq "Reinstalling adds no duplicate UserPromptSubmit hook" "$(settings_hook_count UserPromptSubmit log-command)" "1"
 		check_eq "Reinstalling adds no duplicate PostToolUse hook" "$(settings_hook_count PostToolUse log-command)" "1"
+		check_eq "Reinstalling adds no duplicate shell guard hook" "$(settings_hook_count PreToolUse shell-guard)" "1"
 	else
 		fail "Claude hook install is repeatable"
 	fi
@@ -425,13 +427,18 @@ fi
 allowed() { # rule
 	jq -e --arg rule "$1" '.permissions.allow | index($rule)' "$FAKE_HOME/.claude/settings.json" >/dev/null
 }
-printf '%s\n' '{"permissions": {"allow": ["Bash(gh api:*)", "Bash(my-own-tool:*)"]}}' >"$FAKE_HOME/.claude/settings.json"
+retired_rules=('Bash(gh api:*)' 'Bash(bash:*)' 'Bash(zsh:*)' 'Bash(curl:*)' 'Bash(python:*)' 'Bash(python3:*)' 'Bash(node:*)'
+	'Bash(python -c:*)' 'Bash(source:*)' 'Bash(npx:*)' 'Bash(xargs:*)' 'Bash(claude:*)'
+	'Bash(* > /tmp/*)' 'Bash(DJANGO_SETTINGS_MODULE=:*)')
+jq -n --args '{"permissions": {"allow": ($ARGS.positional + ["Bash(my-own-tool:*)"])}}' "${retired_rules[@]}" >"$FAKE_HOME/.claude/settings.json"
 if run_installer "${REPO_ROOT}/ai/configure-tool-permissions.sh"; then
-	if allowed 'Bash(gh api:*)'; then
-		fail "Permissions remove the retired gh api rule"
-	else
-		pass
-	fi
+	for rule in "${retired_rules[@]}"; do
+		if allowed "$rule"; then
+			fail "Permissions remove the retired rule $rule"
+		else
+			pass
+		fi
+	done
 	check "Permissions keep a hand-added rule" allowed 'Bash(my-own-tool:*)'
 	check "Permissions add the shipped rules" allowed 'Bash(git log:*)'
 else
