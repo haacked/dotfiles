@@ -6,7 +6,7 @@ argument-hint: "<task description> [--skip-planner] [--skip-reviewhog] [--plan-f
 
 # /go
 
-End-to-end orchestrator: plan → implement (one stage at a time when the plan is staged) → simplify → commit → open draft PR → request a ReviewHog round → run `review-code --fix` while ReviewHog works → address every review comment → simplify the review fixes → run a correctness review over the branch on the other model and fix what it confirms → review each commit of those fixes and fix what that review confirms, until a review confirms nothing or the cap of fix commits exists (three, or the number `--max-fix-rounds` gives), and stop before the push when the review of the last one still confirms a finding → push the branch and mark the PR ready, which starts CI → where Veria AI reviews the PR, wait for its review of the head and address it once → while CI runs, write a manual test plan when the change warrants one (in a PostHog repo, run it in a browser against the branch's devbox), request a stamphog approval unless a code owner has to review the PR, and explain the open items that need the user's judgment → unless `--skip-ci` skips the wait, wait for CI to finish, repairing failures; a repair moves HEAD, so the test plan and the stamphog verdict run again at the new head → with `--merge-pr`, merge the approved PR once CI is green at its head, or with `--skip-ci` as well, merge it without waiting for CI → give the final CI and merge status.
+End-to-end orchestrator: plan → implement (one stage at a time when the plan is staged) → simplify → commit → open draft PR → request a ReviewHog round → run `review-code --fix` while ReviewHog works → address every review comment → simplify the review fixes → run a correctness review over the branch on the other model and fix what it confirms → review each commit of those fixes and fix what that review confirms, until a review confirms nothing or the cap of fix commits exists (three, or the number `--max-fix-rounds` gives), and stop before the push when the review of the last one still confirms a finding → push the branch and mark the PR ready, which starts CI → where Veria AI reviews the PR, wait for its review of the head and address it once → while CI runs, write a manual test plan when the change warrants one (in a PostHog monorepo, run it in a browser against the branch's devbox), request a stamphog approval unless a code owner has to review the PR, and explain the open items that need the user's judgment → unless `--skip-ci` skips the wait, wait for CI to finish, repairing failures; a repair moves HEAD, so the test plan and the stamphog verdict run again at the new head → with `--merge-pr`, merge the approved PR once CI is green at its head, or with `--skip-ci` as well, merge it without waiting for CI → give the final CI and merge status.
 
 The run ends with a PR that the user can merge when CI is green and stamphog approves it, or keep working on when either is not. When the base branch requires code-owner review and the PR touches a path that CODEOWNERS assigns to a team or person, the run reports the PR as waiting on that code owner instead. Without `--merge-pr`, `/go` never merges or enqueues the PR. With it, the Merge step merges or enqueues the PR, and only when the merge gate finds it approved at its current head with CI green. With `--skip-ci` as well, the gate also accepts checks that are still running. A failed, cancelled, or unrecognized check still refuses the merge.
 
@@ -20,15 +20,15 @@ Set `GO_SKILL_DIR` to the absolute directory containing this `SKILL.md`, using t
 
 The `Skill(...)` and `Agent tool` examples below describe operations. In Claude, use the Skill and Agent tools. In Codex, read the named installed skill and follow it, applying the repository's execution-tier routing, and use its native subagent tools for agent dispatches. Use a fresh agent without inherited conversation when a prompt below calls for the spec alone. The Review step always uses the CLI runner, even when the review skill has an execution tier. The CI and Wait for CI steps have a separate Codex route because `ci-monitor` is excluded from Codex and the Codex route checks the merge queue before it pushes.
 
-## PostHog repos
+## PostHog monorepos
 
-A *PostHog repo* is one whose `gh repo view --json nameWithOwner -q .nameWithOwner` is `PostHog/posthog` or `PostHog/posthog-private`, compared case-insensitively. The two hold the same codebase, so every step below treats them alike.
+A *PostHog monorepo* is one whose `gh repo view --json nameWithOwner -q .nameWithOwner` is `PostHog/posthog` or `PostHog/posthog-private`, compared case-insensitively. The two hold the same codebase.
 
 ## Arguments
 
 - `<task description>` — what to build/fix. Omit to resume: `/go` detects the branch's position and continues from there (see Determine position).
 - `--skip-planner` — skip the `implementation-planner` sub-agent; implement directly from the description.
-- `--skip-reviewhog` — don't request or wait on a ReviewHog round; `review-code`, the correctness reviews, and the explain-open wrap-up still run. Applied automatically outside a PostHog repo (ReviewHog is PostHog-internal) and when the `@posthog review` trigger comment can't be posted.
+- `--skip-reviewhog` — don't request or wait on a ReviewHog round; `review-code`, the correctness reviews, and the explain-open wrap-up still run. Applied automatically outside a PostHog monorepo (ReviewHog is PostHog-internal) and when the `@posthog review` trigger comment can't be posted.
 - `--plan-file <path>` — use an already-approved plan file directly (e.g. one written by Plan Mode) instead of looking up or generating one. Implies skipping the planner.
 - `--staged` / `--single-pass` — override the plan's `**Execution**` line, which decides whether Implement runs its stage loop or its single pass.
 - `--unattended`: nobody is watching the run. `/go` runs from its resume point through Final status without asking, taking the defaults that Unattended runs lists, and stops only where that section says no safe default exists.
@@ -321,7 +321,7 @@ Record `- pr: <number>` in the state file, using the existing PR number when one
 
 If the test-gap dispatch from Determine position is still outstanding, collect and fold it in now as that step describes, before requesting the round.
 
-ReviewHog is PostHog-internal and runs only in a PostHog repo. On any other repo a trigger comment starts nothing and the wait would run to its timeout. If `SKIP_REVIEWHOG` is true, or the repo is not a PostHog repo, set `SKIP_REVIEWHOG=true`, record `- reviewhog-requested: skipped`, and go to Review. Tell the user when a PostHog-org repo lands here.
+ReviewHog is PostHog-internal, and as of 2026-12 its allowlist covers both PostHog monorepos. On any other repo a trigger comment starts nothing and the wait would run to its timeout. If `SKIP_REVIEWHOG` is true, or the repo is not a PostHog monorepo, set `SKIP_REVIEWHOG=true`, record `- reviewhog-requested: skipped`, and go to Review. Tell the user when a PostHog-org repo lands here.
 
 On a resume, run `~/.dotfiles/ai/skills/wait-for-pr-reviews/scripts/check-pending-reviews.sh <owner/repo> <pr>` first. When it reports `reviewhog` pending, a round is already running: go to Review without posting and without changing `reviewhog-requested`. A resume never stacks a second request onto a running round, and once that round finishes, a HEAD past the recorded sha still gets a fresh request.
 
@@ -611,15 +611,15 @@ When Determine position entered this step at its `commit` or `bookkeeping` subst
 
 ### Test plan
 
-This step decides whether the change warrants a manual test plan, and writes one when it does. In a PostHog repo in Claude, it then runs the plan in a visible Chrome against the branch's own labeled devbox. It runs after the CI step pushed the head and Veria review addressed Veria AI's review of it, while CI runs on GitHub, and before Request stamphog, so a failure is already a flagged call when Merge reads the flagged calls. The step never commits, pushes, edits the PR, or fixes the code, and it never asks a question, in attended and unattended runs alike. Its files live under `.notes/go-test-plan/<short HEAD sha>/`, so HEAD does not move and review does not reopen.
+This step decides whether the change warrants a manual test plan, and writes one when it does. In a PostHog monorepo in Claude, it then runs the plan in a visible Chrome against the branch's own labeled devbox. It runs after the CI step pushed the head and Veria review addressed Veria AI's review of it, while CI runs on GitHub, and before Request stamphog, so a failure is already a flagged call when Merge reads the flagged calls. The step never commits, pushes, edits the PR, or fixes the code, and it never asks a question, in attended and unattended runs alike. Its files live under `.notes/go-test-plan/<short HEAD sha>/`, so HEAD does not move and review does not reopen.
 
 It records `- test-plan: <short HEAD sha> <outcome>`, where the outcome is one of:
 
 - `skipped`: the tier script found no UI, HogQL, or cross-component change worth a plan.
-- `manual`: the plan was not run in a browser, and that does not block the merge. Either the repo is not a PostHog repo or no item can be checked in a browser. Report lists the items, when there is a plan, for the user to check by hand.
+- `manual`: the plan was not run in a browser, and that does not block the merge. Either the repo is not a PostHog monorepo or no item can be checked in a browser. Report lists the items, when there is a plan, for the user to check by hand.
 - `passed`: every browser item passed.
 - `failed`: a browser item failed, a limit kept an item from running, or the runner did not report an item. The step writes a `merge-blocker` flagged call that starts with `Test plan:`.
-- `not-run`: the plan was warranted in a PostHog repo, in any harness, but could not run. The step writes a `## Blocked` entry that names `Test plan`. The run does not stop for the entry: it continues to Request stamphog, Report, and Wait for CI, and the entry keeps the Merge step from merging like any other.
+- `not-run`: the plan was warranted in a PostHog monorepo, in any harness, but could not run. The step writes a `## Blocked` entry that names `Test plan`. The run does not stop for the entry: it continues to Request stamphog, Report, and Wait for CI, and the entry keeps the Merge step from merging like any other.
 
 A run of this step that reaches the end of its reference file removes its `Test plan:` flagged line and its `Test plan` entry in `## Blocked`, then writes the line back only for `failed` and the entry only for `not-run`. Nothing else removes them. So a fix at a new HEAD that passes can merge, and a `not-run` entry, which is stale on every `/go`, goes away once its cause is gone.
 
