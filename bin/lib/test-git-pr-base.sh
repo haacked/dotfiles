@@ -191,7 +191,7 @@ assert "unresolvable PR base falls through to default" test "$SOURCE" = default
 assert "unresolvable PR base: BASE is the default branch" test "$BASE" = main
 assert "unresolvable PR base: PR stays empty" test -z "$PR"
 assert "unresolvable PR base: PR_HEAD stays empty" test -z "$PR_HEAD"
-assert "unresolvable PR base: NOTES carries the fetch hint" notes_contain 'fetch origin nosuchbase'
+assert "unresolvable PR base: NOTES carries the fetch hint" notes_contain 'fetch origin nosuchbase:refs/remotes/origin/nosuchbase'
 
 helper_stderr GH_TSV=$'nosuchbase\t44' bash "$BIN"
 assert "unresolvable PR base: fetch hint on stderr" grep -q 'fetch origin nosuchbase' "$ERR"
@@ -395,21 +395,52 @@ assert "neither name has a PR: PR_HEAD is empty" test -z "$PR_HEAD"
 # `gh pr list --head` also returns a fork's PR from a branch of the same name.
 # The clone's origin is $UPSTREAM, so its owner is the directory above it.
 ORIGIN_OWNER=$(basename "$TESTTMP")
-pr_json() {  # $1 = head owner, $2 = base, $3 = number
-  printf '{"headRefName":"security/foo","headRepositoryOwner":{"login":"%s"},"baseRefName":"%s","number":%s}' "$@"
+pr_json() {  # $1 = head, $2 = head owner, $3 = base, $4 = number
+  printf '{"headRefName":"%s","headRepositoryOwner":{"login":"%s"},"baseRefName":"%s","number":%s}' "$@"
 }
-rc=0; resolve GH_JSON="[$(pr_json someone-else main 99),$(pr_json "$ORIGIN_OWNER" parent 50)]" bash "$BIN" || rc=$?
+rc=0; resolve GH_JSON="[$(pr_json security/foo someone-else main 99),$(pr_json security/foo "$ORIGIN_OWNER" parent 50)]" bash "$BIN" || rc=$?
 assert "fork PR listed first: PR is origin's" test "$PR" = 50
 assert "fork PR listed first: BASE is origin's PR base" test "$BASE" = parent
 assert "fork PR listed first: PR_HEAD" test "$PR_HEAD" = security/foo
 
-rc=0; resolve GH_JSON="[$(pr_json someone-else parent 99)]" bash "$BIN" || rc=$?
+rc=0; resolve GH_JSON="[$(pr_json security/foo someone-else parent 99)]" bash "$BIN" || rc=$?
 assert "only a fork has the upstream name: no PR" test -z "$PR"
 assert "only a fork has the upstream name: falls back to default" test "$SOURCE" = default
 assert "only a fork has the upstream name: PR_HEAD is empty" test -z "$PR_HEAD"
 
-rc=0; resolve GH_JSON="[$(pr_json "$(tr '[:lower:]' '[:upper:]' <<<"$ORIGIN_OWNER")" parent 50)]" bash "$BIN" || rc=$?
+rc=0; resolve GH_JSON="[$(pr_json security/foo "$(tr '[:lower:]' '[:upper:]' <<<"$ORIGIN_OWNER")" parent 50)]" bash "$BIN" || rc=$?
 assert "origin's owner in another case: PR" test "$PR" = 50
+queried_heads >/dev/null
+
+# A fork's PR from a branch with the local name does not hide origin's PR.
+rc=0; resolve GH_JSON="[$(pr_json child someone-else main 99),$(pr_json security/foo "$ORIGIN_OWNER" parent 50)]" bash "$BIN" || rc=$?
+check_eq "fork has the local name: the upstream is queried" "$(queried_heads)" child,security/foo
+assert "fork has the local name: PR is origin's upstream PR" test "$PR" = 50
+assert "fork has the local name: PR_HEAD" test "$PR_HEAD" = security/foo
+assert "fork has the local name: NOTES names the upstream" notes_contain "through the upstream branch 'security/foo'"
+
+rc=0; resolve GH_JSON="[$(pr_json child someone-else main 99),$(pr_json child "$ORIGIN_OWNER" parent 51),$(pr_json security/foo "$ORIGIN_OWNER" main 50)]" bash "$BIN" || rc=$?
+check_eq "fork and origin have the local name: only the local name is queried" "$(queried_heads)" child
+assert "fork and origin have the local name: PR is origin's" test "$PR" = 51
+assert "fork and origin have the local name: PR_HEAD" test "$PR_HEAD" = child
+
+rc=0; resolve GH_JSON="[$(pr_json child someone-else main 99),$(pr_json security/foo someone-else main 98)]" bash "$BIN" || rc=$?
+assert "only forks have either name: the local name's PR is taken" test "$PR" = 99
+assert "only forks have either name: PR_HEAD" test "$PR_HEAD" = child
+assert "only forks have either name: NOTES is empty" test -z "$NOTES"
+
+rc=0; resolve GH_RC_HEAD=security/foo GH_JSON="[$(pr_json child someone-else parent 99)]" bash "$BIN" || rc=$?
+assert "fork has the local name, upstream lookup fails: no PR" test -z "$PR"
+assert "fork has the local name, upstream lookup fails: NOTES carries the warning" notes_contain 'could not check GitHub'
+
+# A push goes to origin's push URL, so that URL names the owner of the PR's
+# head repository.
+git remote set-url --push origin "$TESTTMP/pusher/repo.git"
+rc=0; resolve GH_JSON="[$(pr_json security/foo "$ORIGIN_OWNER" main 99),$(pr_json security/foo pusher parent 50)]" bash "$BIN" || rc=$?
+assert "push URL has another owner: PR is the push owner's" test "$PR" = 50
+rc=0; resolve GH_JSON="[$(pr_json security/foo "$ORIGIN_OWNER" main 99)]" bash "$BIN" || rc=$?
+assert "push URL has another owner: the fetch owner's PR is not taken" test -z "$PR"
+git config --unset remote.origin.pushurl
 queried_heads >/dev/null
 
 git remote set-url origin 'https://example.com/no owner/repo.git'

@@ -32,12 +32,12 @@ Example invocations:
 
 ```bash
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
-git fetch origin "$BASE"
+git fetch origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
 git rev-parse --verify --quiet "refs/remotes/origin/$BASE" >/dev/null && REF="origin/$BASE"
 FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS"
 ```
 
-If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `NOTES` says an open PR targets a branch that has no local ref, the helper fell back to another base: run the `git fetch` command the note names, then repeat this step. The helper resolves `REF` before the fetch, so it names a local branch when `origin/$BASE` did not exist yet. That local branch can be behind the fetched one, so the line after the fetch points `REF` at `origin/$BASE`. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, remote commits that HEAD lacks, or an open PR that targets another base than `BASE`): report its message and **stop**.
+If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `NOTES` says an open PR targets a branch that has no local ref, the helper fell back to another base: run the `git fetch` command the note names, then repeat this step. The helper resolves `REF` before the fetch, so it names a local branch when `origin/$BASE` did not exist yet. That local branch can be behind the fetched one, so the line after the fetch points `REF` at `origin/$BASE`. The fetch names `refs/remotes/origin/$BASE` as its destination, because a clone that fetches only some branches, such as a single-branch clone, otherwise leaves that ref missing or old. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, remote commits that HEAD lacks, or an open PR that targets another base than `BASE`): report its message and **stop**.
 
 The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets the commit count above which it picks squash.
 

@@ -70,11 +70,11 @@ base="$BASE"                 # bare branch name: gh pr create --base and git ls-
 stacked=$([ "$base" != "$DEFAULT" ] && echo true || echo false)
 ```
 
-The helper resolves the stack-aware base, an existing open PR's base foremost (never silently retarget a PR someone already opened); the precedence and full key contract are documented in its header. This skill consumes `BASE` (bare name), `REF` (the diffable, origin-preferred form — use it for every log/diff below), `PR` (the open PR's number, if any), `PR_HEAD` (that PR's branch on origin), `DEFAULT`, and `NOTES` (non-empty when detection degraded). If the helper is not available or `base` is empty, tell the user and **stop**. If `NOTES` reports the PR's base has no local ref, it names the exact `git fetch` command — run it, then re-run the helper. If `NOTES` says the helper found the PR through the upstream branch, that PR may belong to the branch this one was created from: show the user `PR` and `PR_HEAD`, and **stop** until they confirm it is this branch's PR. On a no, this branch has no PR yet: remember `PR_HEAD` as the declined branch, ask which base the new PR should target, and re-run the helper with `--parent` set to it.
+The helper resolves the stack-aware base, an existing open PR's base foremost (never silently retarget a PR someone already opened); the precedence and full key contract are documented in its header. This skill consumes `BASE` (bare name), `REF` (the diffable, origin-preferred form — use it for every log/diff below), `PR` (the open PR's number, if any), `PR_HEAD` (that PR's branch on origin), `DEFAULT`, and `NOTES` (non-empty when detection degraded). If the helper is not available or `base` is empty, tell the user and **stop**. If `NOTES` reports the PR's base has no local ref, it names the exact `git fetch` command — run it, then re-run the helper. If `NOTES` says the helper found the PR through the upstream branch, that PR may belong to the branch this one was created from: show the user `PR` and `PR_HEAD`, and **stop** until they confirm it is this branch's PR. On a yes, continue, and Step 8 pushes to `PR_HEAD`. On a no, `BASE` and `REF` are that PR's base and not this branch's, so **stop**: tell the user to run `git config branch.<branch>.parent <PR_HEAD>` with the local branch name and the value of `PR_HEAD`, and then to run `/create-pr` again, with `--parent <base>` when the new PR should target another branch than `PR_HEAD`. The helper leaves a recorded parent out of its upstream lookup and takes the base from it. This rule holds for every run of the helper in this step.
 
 `PR` can be empty-but-wrong in exactly two cases: `NOTES` says GitHub was unreachable, or you passed `--parent` (the override skips the PR lookup). Settle both before gathering anything else.
 
-If `NOTES` says GitHub was unreachable and you passed no `--parent`, `BASE` and `REF` came from local signals and may not be the PR's base. Run the helper again as above and take all of its keys. If `NOTES` still says GitHub was unreachable, tell the user you cannot tell whether this branch has an open PR, and **stop**.
+If `NOTES` says GitHub was unreachable and you passed no `--parent`, `BASE` and `REF` came from local signals and may not be the PR's base. Run the whole block above again, so `base` and `stacked` follow the new `BASE`, and read `NOTES` as above. If `NOTES` still says GitHub was unreachable, tell the user you cannot tell whether this branch has an open PR, and **stop**.
 
 If you passed `--parent`, run the helper again without it and keep only its PR keys, so `BASE` and `REF` stay as the override set them:
 
@@ -86,8 +86,7 @@ Then read `NOTES` from that run:
 
 - It says GitHub was unreachable: tell the user you cannot tell whether this branch has an open PR, and **stop**.
 - It says the PR's base has no local ref: an open PR exists, but `PR` is empty. Run the `git fetch` command it names and repeat this lookup.
-- It says the helper found the PR through the upstream branch, and `PR_HEAD` is the branch the user declined above: that is the PR they already rejected. Set `PR=""` and `PR_HEAD=""` and go on to create a new PR.
-- It says the helper found the PR through the upstream branch, and the user has not been asked about it: show them `PR` and `PR_HEAD` and **stop** until they answer. On a no, set `PR=""` and `PR_HEAD=""` and go on to create a new PR.
+- It says the helper found the PR through the upstream branch: show the user `PR` and `PR_HEAD` and **stop** until they answer. On a no, set `PR=""` and `PR_HEAD=""` and go on to create a new PR against the `--parent` base.
 
 Then run in parallel:
 
