@@ -348,9 +348,11 @@ edit_settings() { # jq_filter
 if run_installer "$CLAUDE_INSTALLER" --hooks-only; then
 	check_eq "Command log registers a UserPromptSubmit hook" "$(settings_hook_count UserPromptSubmit log-command)" "1"
 	check_eq "Command log registers a PostToolUse hook" "$(settings_hook_count PostToolUse log-command)" "1"
+	check_eq "Install registers the shell guard hook" "$(settings_hook_count PreToolUse shell-guard)" "1"
 	if run_installer "$CLAUDE_INSTALLER" --hooks-only; then
 		check_eq "Reinstalling adds no duplicate UserPromptSubmit hook" "$(settings_hook_count UserPromptSubmit log-command)" "1"
 		check_eq "Reinstalling adds no duplicate PostToolUse hook" "$(settings_hook_count PostToolUse log-command)" "1"
+		check_eq "Reinstalling adds no duplicate shell guard hook" "$(settings_hook_count PreToolUse shell-guard)" "1"
 	else
 		fail "Claude hook install is repeatable"
 	fi
