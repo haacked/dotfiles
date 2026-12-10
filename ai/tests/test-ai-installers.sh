@@ -428,7 +428,8 @@ allowed() { # rule
 	jq -e --arg rule "$1" '.permissions.allow | index($rule)' "$FAKE_HOME/.claude/settings.json" >/dev/null
 }
 retired_rules=('Bash(gh api:*)' 'Bash(bash:*)' 'Bash(zsh:*)' 'Bash(curl:*)' 'Bash(python:*)' 'Bash(python3:*)' 'Bash(node:*)'
-	'Bash(python -c:*)' 'Bash(source:*)' 'Bash(npx:*)' 'Bash(xargs:*)' 'Bash(claude:*)')
+	'Bash(python -c:*)' 'Bash(source:*)' 'Bash(npx:*)' 'Bash(xargs:*)' 'Bash(claude:*)'
+	'Bash(* > /tmp/*)' 'Bash(DJANGO_SETTINGS_MODULE=:*)')
 jq -n --args '{"permissions": {"allow": ($ARGS.positional + ["Bash(my-own-tool:*)"])}}' "${retired_rules[@]}" >"$FAKE_HOME/.claude/settings.json"
 if run_installer "${REPO_ROOT}/ai/configure-tool-permissions.sh"; then
 	for rule in "${retired_rules[@]}"; do

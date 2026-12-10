@@ -43,8 +43,6 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Read(/tmp/**)",
       "Read(~/.claude/**)",
       "Read(//Users/haacked/dev/**)",
-      "Bash(* > /tmp/*)",
-      "Bash(DJANGO_SETTINGS_MODULE=:*)",
       "Bash([ -d :*)",
       "Bash([ -e :*)",
       "Bash([ -f :*)",
@@ -172,7 +170,9 @@ EOF
 # "Bash(gh api:*)" would let POST and DELETE requests skip auto mode's check, because an allow rule bypasses that check.
 # The bash, zsh, curl, python, node, source, npx and xargs rules let any command that starts with those programs skip that check, including a command that a page or a PR comment told the agent to run.
 # "Bash(claude:*)" would also let the agent start a nested session with --dangerously-skip-permissions.
-RETIRED_RULES='["Bash(cd :* && cargo:*)", "Bash(gh api:*)", "Bash(bash:*)", "Bash(zsh:*)", "Bash(curl:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(node:*)", "Bash(python -c:*)", "Bash(source:*)", "Bash(npx:*)", "Bash(xargs:*)", "Bash(claude:*)"]'
+# "Bash(* > /tmp/*)" matches any command that writes to /tmp, such as "bash -c '…' > /tmp/x".
+# "Bash(DJANGO_SETTINGS_MODULE=:*)" requires a space after the "=", so it matches no command.
+RETIRED_RULES='["Bash(cd :* && cargo:*)", "Bash(* > /tmp/*)", "Bash(DJANGO_SETTINGS_MODULE=:*)", "Bash(gh api:*)", "Bash(bash:*)", "Bash(zsh:*)", "Bash(curl:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(node:*)", "Bash(python -c:*)", "Bash(source:*)", "Bash(npx:*)", "Bash(xargs:*)", "Bash(claude:*)"]'
 if command -v jq > /dev/null 2>&1 && \
    jq -e --argjson retired "$RETIRED_RULES" '.permissions.allow[]? | select(test("\\*:\\*\\)$") or IN($retired[]))' "$SETTINGS_FILE" > /dev/null 2>&1; then
     if jq --argjson retired "$RETIRED_RULES" '.permissions.allow |= (map(select(IN($retired[]) | not) | sub("\\*:\\*\\)$"; "*)")) | unique)' "$SETTINGS_FILE" > "${SETTINGS_FILE}.tmp"; then
