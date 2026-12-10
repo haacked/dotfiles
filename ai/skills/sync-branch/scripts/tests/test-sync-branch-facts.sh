@@ -86,7 +86,7 @@ git_quiet() {
 # new_repo -> creates a clone of a fresh bare origin whose main has one
 # commit, checks out a feature branch, and cd's into the clone. The path of
 # origin ends in github.com/acme/origin.git, so the script reads acme as
-# origin's owner and origin as its repo.
+# origin's owner.
 new_repo() {
     local dir
     dir=$(mktemp -d "${TESTTMP}/repo.XXXXXX")
@@ -124,7 +124,7 @@ facts() {
     eval "$out"
 }
 
-pr_json='[{"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"acme"},"headRepository":{"name":"origin"}}]'
+pr_json='[{"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"acme"},"isCrossRepository":false}]'
 
 # pr_list_arg <flag> -> prints the value `gh pr list` got for <flag>.
 pr_list_arg() {
@@ -355,7 +355,7 @@ renamed_session_repo() {
     track session refs/heads/security/foo
 }
 
-pr_on_p_json='[{"number":7,"author":{"login":"me"},"baseRefName":"p","headRepositoryOwner":{"login":"acme"},"headRepository":{"name":"origin"}}]'
+pr_on_p_json='[{"number":7,"author":{"login":"me"},"baseRefName":"p","headRepositoryOwner":{"login":"acme"},"isCrossRepository":false}]'
 
 test_renamed_upstream_names_the_remote_branch() {
     renamed_session_repo
@@ -406,32 +406,69 @@ test_pr_on_another_base_refuses() {
     assert_eq "PR on another base: no strategy" "" "$STRATEGY"
 }
 
+alice_review='[{"state":"COMMENTED","user":{"login":"alice","type":"User"}}]'
+
 # `gh pr list --head` matches a fork's branch of the same name.
-test_fork_pr_with_the_same_branch_name_is_ignored() {
+test_fork_pr_listed_first_is_not_chosen() {
     renamed_session_repo
     STUB_PR_JSON='[
-        {"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"},"headRepository":{"name":"origin"}},
-        {"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"Acme"},"headRepository":{"name":"Origin"}}]' \
-        STUB_REVIEWS_JSON='[{"state":"COMMENTED","user":{"login":"alice","type":"User"}}]' facts
+        {"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"},"isCrossRepository":true},
+        {"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"Acme"},"isCrossRepository":false}]' \
+        STUB_REVIEWS_JSON="$alice_review" facts
     assert_eq "fork PR listed first: exit 0" 0 "$rc"
     assert_eq "fork PR listed first: origin's PR" 7 "$PR"
     assert_eq "fork PR listed first: origin's PR author" me "$PR_AUTHOR"
     assert_eq "fork PR listed first: merge" merge "$STRATEGY"
 }
 
-test_only_a_fork_pr_is_no_pr() {
+# Origin is the user's fork, so its PR is cross-repository like any other fork's.
+test_pr_of_the_push_owner_precedes_another_forks_pr() {
     renamed_session_repo
-    STUB_PR_JSON='[{"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"},"headRepository":{"name":"origin"}}]' facts
-    assert_eq "only a fork PR: exit 0" 0 "$rc"
-    assert_eq "only a fork PR: no PR" "" "$PR"
+    STUB_PR_JSON='[
+        {"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"},"isCrossRepository":true},
+        {"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"acme"},"isCrossRepository":true}]' facts
+    assert_eq "push owner's fork PR: exit 0" 0 "$rc"
+    assert_eq "push owner's fork PR: PR" 7 "$PR"
 }
 
-# The stub answers for whichever repo gh selects, as GH_REPO can make it.
-test_pr_from_another_repo_of_the_same_owner_is_ignored() {
+test_only_a_fork_pr_is_used() {
     renamed_session_repo
-    STUB_PR_JSON='[{"number":9,"author":{"login":"me"},"baseRefName":"release","headRepositoryOwner":{"login":"acme"},"headRepository":{"name":"service-b"}}]' facts
-    assert_eq "PR from another repo of the owner: exit 0" 0 "$rc"
-    assert_eq "PR from another repo of the owner: no PR" "" "$PR"
+    STUB_PR_JSON='[{"number":9,"author":{"login":"contributor"},"baseRefName":"main","headRepositoryOwner":{"login":"contributor"},"isCrossRepository":true}]' \
+        STUB_REVIEWS_JSON="$alice_review" facts
+    assert_eq "only a fork PR: exit 0" 0 "$rc"
+    assert_eq "only a fork PR: PR" 9 "$PR"
+    assert_eq "only a fork PR: merge" merge "$STRATEGY"
+}
+
+# The base check applies to a PR whose head owner is not origin's owner.
+# The caller's base helper reads the same `gh pr list` result.
+test_pr_of_another_owner_on_another_base_refuses() {
+    renamed_session_repo
+    STUB_PR_JSON='[{"number":9,"author":{"login":"me"},"baseRefName":"release","headRepositoryOwner":{"login":"other"},"isCrossRepository":false}]' facts
+    assert_eq "another owner's PR on another base: exit 1" 1 "$rc"
+    assert_contains "another owner's PR on another base: message" "PR #9 targets 'release', but the base given is 'main'" "$err"
+}
+
+# Origin's URL still names the repo's old owner and name after a rename.
+test_pr_from_a_renamed_repo_is_found() {
+    renamed_session_repo
+    STUB_PR_JSON='[{"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"newacme"},"isCrossRepository":false}]' \
+        STUB_REVIEWS_JSON="$alice_review" facts
+    assert_eq "renamed repo: exit 0" 0 "$rc"
+    assert_eq "renamed repo: PR" 7 "$PR"
+    assert_eq "renamed repo: merge" merge "$STRATEGY"
+}
+
+test_push_url_decides_the_owner() {
+    renamed_session_repo
+    mkdir -p ../github.com/pusher
+    ln -s "$(git remote get-url origin)" ../github.com/pusher/app.git
+    git remote set-url --push origin "$(cd .. && pwd)/github.com/pusher/app.git"
+    STUB_PR_JSON='[
+        {"number":9,"author":{"login":"me"},"baseRefName":"release","headRepositoryOwner":{"login":"acme"},"isCrossRepository":true},
+        {"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"pusher"},"isCrossRepository":true}]' facts
+    assert_eq "push URL owner: exit 0" 0 "$rc"
+    assert_eq "push URL owner: PR" 7 "$PR"
 }
 
 test_origin_on_another_host_finds_the_pr() {
@@ -439,8 +476,7 @@ test_origin_on_another_host_finds_the_pr() {
     mkdir -p ../ghe.example.com/acme
     ln -s "$(git remote get-url origin)" ../ghe.example.com/acme/app.git
     git remote set-url origin "$(cd .. && pwd)/ghe.example.com/acme/app.git/"
-    STUB_PR_JSON='[{"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"acme"},"headRepository":{"name":"app"}}]' \
-        STUB_REVIEWS_JSON='[{"state":"COMMENTED","user":{"login":"alice","type":"User"}}]' facts
+    STUB_PR_JSON="$pr_json" STUB_REVIEWS_JSON="$alice_review" facts
     assert_eq "origin on another host: exit 0" 0 "$rc"
     assert_eq "origin on another host: PR" 7 "$PR"
     assert_eq "origin on another host: merge" merge "$STRATEGY"
@@ -452,13 +488,14 @@ test_pr_lookup_lists_up_to_100() {
     assert_eq "PR lookup: limit" 100 "$(pr_list_arg --limit)"
 }
 
-test_origin_without_owner_and_repo_is_unclear() {
+test_origin_without_an_owner_prefers_a_pr_that_is_not_from_a_fork() {
     renamed_session_repo
     git remote set-url origin plain.git
-    STUB_PR_JSON="$pr_json" facts
-    assert_eq "origin without owner and repo: exit 0" 0 "$rc"
-    assert_eq "origin without owner and repo: no PR" "" "$PR"
-    assert_contains "origin without owner and repo: unclear" "could not read origin's owner and repo" "$UNCLEAR"
+    STUB_PR_JSON='[
+        {"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"},"isCrossRepository":true},
+        {"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"acme"},"isCrossRepository":false}]' facts
+    assert_eq "origin without an owner: exit 0" 0 "$rc"
+    assert_eq "origin without an owner: PR" 7 "$PR"
 }
 
 test_several_merge_entries_use_the_first() {
@@ -577,12 +614,15 @@ test_renamed_upstream_names_the_remote_branch
 test_renamed_upstream_ahead_refuses
 test_upstream_on_stacked_parent_is_unclear
 test_pr_on_another_base_refuses
-test_fork_pr_with_the_same_branch_name_is_ignored
-test_only_a_fork_pr_is_no_pr
-test_pr_from_another_repo_of_the_same_owner_is_ignored
+test_fork_pr_listed_first_is_not_chosen
+test_pr_of_the_push_owner_precedes_another_forks_pr
+test_only_a_fork_pr_is_used
+test_pr_of_another_owner_on_another_base_refuses
+test_pr_from_a_renamed_repo_is_found
+test_push_url_decides_the_owner
 test_origin_on_another_host_finds_the_pr
 test_pr_lookup_lists_up_to_100
-test_origin_without_owner_and_repo_is_unclear
+test_origin_without_an_owner_prefers_a_pr_that_is_not_from_a_fork
 test_several_merge_entries_use_the_first
 test_pr_on_given_stacked_base_passes
 test_excluded_or_foreign_upstream_uses_local_name
