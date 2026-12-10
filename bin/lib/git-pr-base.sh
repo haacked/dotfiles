@@ -14,6 +14,9 @@
 #   REF       diffable ref for the base, preferring origin/<BASE>
 #   SOURCE    override | pr | config | default
 #   PR        open PR number when SOURCE=pr, else empty
+#   PR_HEAD   the PR's head branch on origin when SOURCE=pr, else empty. It
+#             differs from the local branch name when the upstream name found
+#             the PR. A push to the PR must then target PR_HEAD.
 #   DEFAULT   repo default branch (bare name)
 #   NOTES     empty when resolution was clean; otherwise '; '-joined notes on
 #             everything that degraded it (GitHub unreachable, a recorded
@@ -23,6 +26,13 @@
 #
 # Resolution order: --parent override, the open PR's base branch (gh),
 # `git config branch.<name>.parent`, then the default branch.
+# The PR lookup tries the local branch name first. When that finds no PR, it
+# tries the name of the branch's upstream on origin, as origin_branch_name in
+# git-origin-branch.sh reads it. The upstream lookup skips an upstream that is
+# the default branch or the recorded parent. A branch created with --track from
+# a stacked parent has the parent as its upstream. A PR found through the
+# upstream name therefore adds a note. /ran and sync-branch-facts.sh look up the upstream
+# name first, so they can pick another PR when both names have one.
 # An open PR's base is what GitHub actually diffs and merges against, so it
 # only has to resolve to a local ref. A config candidate must also strictly
 # narrow `git merge-base HEAD <ref>` beyond the default branch, which rejects
@@ -37,6 +47,17 @@ _pr_base_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$_pr_base_lib_dir/git-default-branch.sh"
 # shellcheck source=bin/lib/bounded.sh
 source "$_pr_base_lib_dir/bounded.sh"
+# shellcheck source=bin/lib/git-origin-branch.sh
+source "$_pr_base_lib_dir/git-origin-branch.sh"
+
+# Prints "<baseRefName>\t<number>" for the open PR whose head is <head>, or a
+# line with empty fields when there is none. Fails when gh fails or times out.
+# Args: $1 = head branch name, $2 = timeout in seconds
+_pr_base_open_pr() {
+  run_bounded "$2" env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
+    gh pr list --head "$1" --state open --json number,baseRefName \
+    --jq '.[0] // {} | [(.baseRefName // ""), (.number // "" | tostring)] | @tsv'
+}
 
 _pr_base_ref_exists() {
   git rev-parse --verify --quiet "$1" >/dev/null 2>&1
@@ -124,12 +145,15 @@ get_pr_base() {
     esac
   done
 
-  local default="" default_ref="" branch="" base="" ref="" source="" pr="" notes="" vet_ref=""
+  local default="" default_ref="" branch="" base="" ref="" source="" pr="" pr_branch="" notes="" vet_ref="" cfg_parent=""
   default=$(run_bounded "$deadline" get_default_branch) || default=""
   [ -z "$default" ] && default="main"
   default_ref=$(_pr_base_resolve_ref "$default")
   default_ref="${default_ref:-$default}"
   branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=""
+  if [ -n "$branch" ]; then
+    cfg_parent=$(git config --get "branch.$branch.parent" 2>/dev/null) || cfg_parent=""
+  fi
 
   # 1. Explicit override: honored as given, preferring the ref exactly as
   #    spelled (a local branch stays local); falls back to the origin/ form
@@ -157,10 +181,14 @@ get_pr_base() {
   #    hand-created stacked PRs. `gh pr list --head` queries the API by branch
   #    name, so it works in worktrees and after re-clones.
   if [ -z "$base" ] && [ -n "$branch" ] && command -v gh >/dev/null 2>&1; then
-    local pr_line="" pr_rc=0 pr_base=""
-    pr_line=$(run_bounded "$deadline" env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
-      gh pr list --head "$branch" --state open --json number,baseRefName \
-      --jq '.[0] // {} | [(.baseRefName // ""), (.number // "" | tostring)] | @tsv') || pr_rc=$?
+    local pr_line="" pr_rc=0 pr_base="" pr_head="$branch"
+    pr_line=$(_pr_base_open_pr "$branch" "$deadline") || pr_rc=$?
+    if [ "$pr_rc" -eq 0 ] && [ -z "${pr_line%%$'\t'*}" ]; then
+      pr_head=$(origin_branch_name "$branch" "$default" "${cfg_parent#origin/}")
+      if [ "$pr_head" != "$branch" ]; then
+        pr_line=$(_pr_base_open_pr "$pr_head" "$deadline") || pr_rc=$?
+      fi
+    fi
     if [ "$pr_rc" -ne 0 ]; then
       _pr_base_note "warning: could not check GitHub for an open PR (gh failed or timed out); falling back to local signals"
     else
@@ -174,6 +202,10 @@ get_pr_base() {
           base="$pr_base"
           source="pr"
           pr="${pr_line#*$'\t'}"
+          pr_branch="$pr_head"
+          if [ "$pr_head" != "$branch" ]; then
+            _pr_base_note "found open PR #$pr through the upstream branch '$pr_head', not '$branch'; confirm origin/$pr_head is this branch's PR branch and not a branch it was created from"
+          fi
         else
           _pr_base_note "open PR targets '$pr_base' but no local ref matches; run 'git fetch origin $pr_base' and retry"
         fi
@@ -182,15 +214,11 @@ get_pr_base() {
   fi
 
   # 3. branch.<name>.parent, set by hand or left by older gt versions.
-  if [ -z "$base" ] && [ -n "$branch" ]; then
-    local cfg_parent=""
-    cfg_parent=$(git config --get "branch.$branch.parent" 2>/dev/null) || cfg_parent=""
-    if [ -n "$cfg_parent" ]; then
-      if _pr_base_vet "$cfg_parent" "$branch" "$default" "$default_ref"; then
-        base="$cfg_parent"
-        ref="$vet_ref"
-        source="config"
-      fi
+  if [ -z "$base" ] && [ -n "$cfg_parent" ]; then
+    if _pr_base_vet "$cfg_parent" "$branch" "$default" "$default_ref"; then
+      base="$cfg_parent"
+      ref="$vet_ref"
+      source="config"
     fi
   fi
 
@@ -219,6 +247,7 @@ get_pr_base() {
   printf 'REF=%q\n' "$ref"
   printf 'SOURCE=%q\n' "$source"
   printf 'PR=%q\n' "$pr"
+  printf 'PR_HEAD=%q\n' "$pr_branch"
   printf 'DEFAULT=%q\n' "$default"
   printf 'NOTES=%q\n' "$notes"
 }

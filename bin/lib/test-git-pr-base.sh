@@ -64,7 +64,10 @@ M1_SHA=$(git -C "$WORK" rev-parse origin/main~1)
 
 # gh shim: canned answers driven by env vars, so each invocation controls
 # what the "network" says. GH_TSV is the post-jq TSV line the helper parses
-# (<baseRefName>\t<prNumber>); the shim ignores its arguments.
+# (<baseRefName>\t<prNumber>). The shim gives it for every head. Without
+# GH_TSV, the shim answers from the file that GH_PRS names, whose lines are
+# <head>\t<baseRefName>\t<prNumber>. The shim appends each --head it gets to
+# $GH_LOG.
 # Some images, such as GitHub's Ubuntu runner, install the real gh in /usr/bin.
 # The test therefore links the system tools into a directory that leaves gh out.
 SYS_BIN="$TESTTMP/sysbin"
@@ -74,13 +77,27 @@ for tool in /usr/bin/* /bin/*; do
   [[ $name == gh || -e $SYS_BIN/$name || -L $SYS_BIN/$name ]] || ln -s "$tool" "$SYS_BIN/$name"
 done
 SHIM_PATH="$TESTTMP/bin:$SYS_BIN"
+GH_LOG="$TESTTMP/gh-heads"
+export GH_LOG
 
 make_shim() {
   cat > "$TESTTMP/bin/gh" <<'SHIM'
 #!/bin/bash
 [ -n "${GH_SLEEP-}" ] && sleep "$GH_SLEEP"
+head=""
+while [ "$#" -gt 0 ]; do
+  [ "$1" = --head ] && head="$2"
+  shift
+done
+printf '%s\n' "$head" >> "$GH_LOG"
 [ -n "${GH_RC-}" ] && exit "$GH_RC"
-printf '%s\n' "${GH_TSV-}"
+if [ -n "${GH_TSV-}" ]; then
+  printf '%s\n' "$GH_TSV"
+elif [ -n "${GH_PRS-}" ] && line=$(grep -m1 "^$head"$'\t' "$GH_PRS"); then
+  printf '%s\n' "${line#*$'\t'}"
+else
+  printf '\t\n'
+fi
 SHIM
   chmod +x "$TESTTMP/bin/gh"
 }
@@ -92,15 +109,21 @@ cd "$WORK" || exit 1
 # ── Runners ──────────────────────────────────────────────────────────────────
 
 # Runs the helper bounded, captures stdout, and evals it into fresh
-# BASE/REF/SOURCE/PR/DEFAULT/NOTES variables. Returns the helper's exit
+# BASE/REF/SOURCE/PR/PR_HEAD/DEFAULT/NOTES variables. Returns the helper's exit
 # status (124 if run_bounded had to kill it). Callers pass the full command
 # tail: env assignments first, then `bash "$BIN"` and any arguments.
 resolve() {  # resolve [VAR=value ...] bash "$BIN" [--parent <ref>]
   local out rc=0
-  BASE='' REF='' SOURCE='' PR='' DEFAULT='' NOTES=''
+  BASE='' REF='' SOURCE='' PR='' PR_HEAD='' DEFAULT='' NOTES=''
   out=$(run_bounded 10 env PATH="$SHIM_PATH" "$@") || rc=$?
   [ -n "$out" ] && eval "$out"
   return "$rc"
+}
+
+# Prints the heads the shim was asked about since the last call, comma-joined.
+queried_heads() {
+  paste -sd, - < "$GH_LOG" 2>/dev/null || true
+  : > "$GH_LOG"
 }
 
 # True when the last resolve()'s NOTES contains the given substring.
@@ -138,6 +161,7 @@ assert "PR tier: SOURCE" test "$SOURCE" = pr
 assert "PR tier: BASE is bare" test "$BASE" = parent
 assert "PR tier: REF is the remote-tracking ref" test "$REF" = origin/parent
 assert "PR tier: PR carries the number" test "$PR" = 42
+assert "PR tier: PR_HEAD is the local branch" test "$PR_HEAD" = child
 assert "PR tier: DEFAULT still reports the default branch" test "$DEFAULT" = main
 assert "PR tier: NOTES is empty on a clean resolution" test -z "$NOTES"
 
@@ -160,6 +184,7 @@ assert "unresolvable PR base exits 0" test "$rc" -eq 0
 assert "unresolvable PR base falls through to default" test "$SOURCE" = default
 assert "unresolvable PR base: BASE is the default branch" test "$BASE" = main
 assert "unresolvable PR base: PR stays empty" test -z "$PR"
+assert "unresolvable PR base: PR_HEAD stays empty" test -z "$PR_HEAD"
 assert "unresolvable PR base: NOTES carries the fetch hint" notes_contain 'fetch origin nosuchbase'
 
 helper_stderr GH_TSV=$'nosuchbase\t44' bash "$BIN"
@@ -316,6 +341,78 @@ assert "non-narrowing override: NOTES stays empty (explicit override)" test -z "
 helper_stderr bash "$BIN" --parent stale-fork
 assert "non-narrowing override: note on stderr" grep -q proceeding "$ERR"
 
+# ── Test: the PR lookup falls back to the upstream name on origin ───────────
+
+# The clone's child tracks origin/child. Each case points the upstream
+# somewhere else and restores it afterwards.
+PRS="$TESTTMP/prs"
+printf '%s\t%s\t%s\n' security/foo parent 50 parent main 10 main parent 60 > "$PRS.nolocal"
+{ printf 'child\tparent\t42\n'; cat "$PRS.nolocal"; } > "$PRS"
+set_upstream() {  # $1 = remote, $2 = merge ref
+  git config branch.child.remote "$1"
+  git config branch.child.merge "$2"
+}
+queried_heads >/dev/null
+
+set_upstream origin refs/heads/security/foo
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+assert "renamed branch: exits 0" test "$rc" -eq 0
+check_eq "renamed branch: queries the local name, then the upstream" "$(queried_heads)" child,security/foo
+assert "renamed branch: SOURCE" test "$SOURCE" = pr
+assert "renamed branch: BASE comes from the upstream's PR" test "$BASE" = parent
+assert "renamed branch: PR" test "$PR" = 50
+assert "renamed branch: PR_HEAD is the upstream name" test "$PR_HEAD" = security/foo
+assert "renamed branch: NOTES names the upstream" notes_contain "through the upstream branch 'security/foo'"
+
+rc=0; resolve GH_PRS="$PRS" bash "$BIN" || rc=$?
+assert "both names have a PR: the local name wins" test "$PR" = 42
+check_eq "both names have a PR: only the local name is queried" "$(queried_heads)" child
+assert_not "both names have a PR: no upstream note" notes_contain 'through the upstream'
+
+rc=0; resolve GH_RC=1 bash "$BIN" || rc=$?
+check_eq "failing gh with an upstream: one query" "$(queried_heads)" child
+assert "failing gh with an upstream: NOTES carries the warning" notes_contain 'could not check GitHub'
+assert_not "failing gh with an upstream: no upstream note" notes_contain 'through the upstream'
+
+rc=0; resolve bash "$BIN" || rc=$?
+check_eq "neither name has a PR: both are queried" "$(queried_heads)" child,security/foo
+assert "neither name has a PR: falls back to default" test "$SOURCE" = default
+assert "neither name has a PR: NOTES is empty" test -z "$NOTES"
+assert "neither name has a PR: PR_HEAD is empty" test -z "$PR_HEAD"
+
+set_upstream fork refs/heads/security/foo
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "upstream on another remote: only the local name is queried" "$(queried_heads)" child
+assert "upstream on another remote: falls back to default" test "$SOURCE" = default
+
+set_upstream origin refs/heads/main
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "upstream is the default branch: only the local name is queried" "$(queried_heads)" child
+assert "upstream is the default branch: falls back to default" test "$SOURCE" = default
+assert "upstream is the default branch: NOTES is empty" test -z "$NOTES"
+
+# A child created with --track from a stacked parent: the parent's PR answers.
+set_upstream origin refs/heads/parent
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "tracked stacked parent: queries the parent's name" "$(queried_heads)" child,parent
+assert "tracked stacked parent: takes the parent PR's base" test "$BASE" = main
+assert "tracked stacked parent: PR" test "$PR" = 10
+assert "tracked stacked parent: NOTES asks to confirm" notes_contain "confirm origin/parent is this branch's PR branch"
+
+# tree-me records the parent, and git sets the parent as the upstream. The
+# upstream lookup skips it, so the config tier answers.
+for recorded in parent origin/parent; do
+  git config branch.child.parent "$recorded"
+  rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+  check_eq "upstream is the recorded parent ($recorded): only the local name is queried" "$(queried_heads)" child
+  assert "upstream is the recorded parent ($recorded): SOURCE" test "$SOURCE" = config
+  assert "upstream is the recorded parent ($recorded): BASE" test "$BASE" = parent
+  assert_not "upstream is the recorded parent ($recorded): no upstream note" notes_contain 'through the upstream'
+  git config --unset branch.child.parent
+done
+
+set_upstream origin refs/heads/child
+
 # ── Test: detached HEAD skips every branch-keyed tier ─────────────────────────
 
 git checkout -q --detach
@@ -325,15 +422,15 @@ assert "detached HEAD ignores the PR answer" test "$SOURCE" = default
 assert "detached HEAD: BASE is the default branch" test "$BASE" = main
 git checkout -q child
 
-# ── Test: stdout is exactly the six contract keys, in order ──────────────────
+# ── Test: stdout is exactly the seven contract keys, in order ────────────────
 
 # On a stacked resolution the notes go to stderr and NOTES; stdout must stay
-# exactly the six eval-safe assignments.
+# exactly the seven eval-safe assignments.
 out=$(run_bounded 10 env PATH="$SHIM_PATH" GH_TSV=$'parent\t42' bash "$BIN") || true
-assert "stdout has exactly six lines" \
-  test "$(printf '%s\n' "$out" | wc -l | tr -d '[:space:]')" -eq 6
+assert "stdout has exactly seven lines" \
+  test "$(printf '%s\n' "$out" | wc -l | tr -d '[:space:]')" -eq 7
 assert "stdout keys and order match the contract" \
-  test "$(printf '%s\n' "$out" | cut -d= -f1 | paste -sd, -)" = "BASE,REF,SOURCE,PR,DEFAULT,NOTES"
+  test "$(printf '%s\n' "$out" | cut -d= -f1 | paste -sd, -)" = "BASE,REF,SOURCE,PR,PR_HEAD,DEFAULT,NOTES"
 
 # ── Test: GIT_PR_BASE_TIMEOUT bounds a hung gh ───────────────────────────────
 

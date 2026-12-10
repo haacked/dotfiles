@@ -70,7 +70,7 @@ base="$BASE"                 # bare branch name: gh pr create --base and git ls-
 stacked=$([ "$base" != "$DEFAULT" ] && echo true || echo false)
 ```
 
-The helper resolves the stack-aware base, an existing open PR's base foremost (never silently retarget a PR someone already opened); the precedence and full key contract are documented in its header. This skill consumes `BASE` (bare name), `REF` (the diffable, origin-preferred form — use it for every log/diff below), `PR` (the open PR's number, if any), `DEFAULT`, and `NOTES` (non-empty when detection degraded). If the helper is not available or `base` is empty, tell the user and **stop**. If `NOTES` reports the PR's base has no local ref, it names the exact `git fetch` command — run it, then re-run the helper.
+The helper resolves the stack-aware base, an existing open PR's base foremost (never silently retarget a PR someone already opened); the precedence and full key contract are documented in its header. This skill consumes `BASE` (bare name), `REF` (the diffable, origin-preferred form — use it for every log/diff below), `PR` (the open PR's number, if any), `PR_HEAD` (that PR's branch on origin), `DEFAULT`, and `NOTES` (non-empty when detection degraded). If the helper is not available or `base` is empty, tell the user and **stop**. If `NOTES` reports the PR's base has no local ref, it names the exact `git fetch` command — run it, then re-run the helper. If `NOTES` says the helper found the PR through the upstream branch, that PR may belong to the branch this one was created from: show the user `PR` and `PR_HEAD`, and **stop** until they confirm it is this branch's PR. On a no, ask which base the PR should target and re-run the helper with `--parent` set to it.
 
 Then run in parallel:
 
@@ -209,10 +209,14 @@ fi
 
 Don't push the parent automatically. Pushing it publishes another branch, so the user decides when.
 
-Then push HEAD:
+Then push HEAD to the PR's branch, which has another name from the local branch when the helper found the PR through the upstream:
 
 ```bash
-git push --set-upstream origin HEAD
+if [ -n "$PR_HEAD" ] && [ "$PR_HEAD" != "$(git branch --show-current)" ]; then
+  git push origin "HEAD:refs/heads/$PR_HEAD"
+else
+  git push --set-upstream origin HEAD
+fi
 ```
 
 If the push fails, report the error and stop.

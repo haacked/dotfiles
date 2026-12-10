@@ -37,8 +37,8 @@ SQUASH_THRESHOLD=3
 
 # shellcheck source=bin/lib/github-accounts.sh
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../../bin/lib/github-accounts.sh"
-# shellcheck source=ai/helpers/repo-context.sh
-source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../helpers/repo-context.sh"
+# shellcheck source=bin/lib/git-origin-branch.sh
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../../bin/lib/git-origin-branch.sh"
 
 ref="${1:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
 base="${2:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
@@ -94,9 +94,10 @@ if pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state ope
     pr=$(jq -r '.[0].number // empty' <<<"$pr_json")
     pr_author=$(jq -r '.[0].author.login // empty' <<<"$pr_json")
     pr_base=$(jq -r '.[0].baseRefName // empty' <<<"$pr_json")
-    # The caller resolves the base by the local branch name. It misses the PR
-    # of a branch that pushes under another name. Syncing onto the wrong base
-    # would rewrite the PR's history against a branch the PR does not target.
+    # git-pr-base.sh looks up the local name before the upstream name. An
+    # explicit --parent skips its PR lookup. Either way it can name another
+    # base from the PR found here. Syncing onto the wrong base would rewrite
+    # the PR's history against a branch the PR does not target.
     if [[ -n "$pr_base" && "$pr_base" != "$base" ]]; then
         refuse "PR #$pr targets '$pr_base', but the base given is '$base'"
     fi
