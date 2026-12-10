@@ -186,6 +186,7 @@ clear_log() {
 run_reader() { # repo [args...]
     local repo="$1"
     shift
+    rm -f "$GH_ARGS_FILE"
     : > "$OUT_FILE"
     : > "$ERR_FILE"
     (
@@ -865,6 +866,8 @@ git -C "$RENAMED" branch -q -m session
 commit_at "$RENAMED" "2026-08-27T13:00:00Z" "first"
 RENAMED_PR=$(pr_json 1320 OPEN "$(git -C "$RENAMED" rev-parse HEAD)" SUCCESS)
 clear_log
+entry "2026-08-27T13:30:00Z" simplify /simplify typed "$(short "$RENAMED")" \
+    > "${LOG_DIR}/session.jsonl"
 
 git -C "$RENAMED" config branch.session.remote origin
 git -C "$RENAMED" config branch.session.merge refs/heads/security/foo
@@ -874,6 +877,7 @@ check_eq "the upstream's PR makes create-pr fresh" "$(marker create-pr)" "✓"
 check "the create-pr row names the upstream's PR" contains "$(row create-pr)" "#1320 open"
 check_eq "the upstream's PR makes ci-monitor fresh" "$(marker ci-monitor)" "✓"
 check "the header keeps the local branch name" out_has "Branch session @"
+check_eq "the log keeps the local branch name" "$(marker simplify)" "✓"
 
 git -C "$RENAMED" config branch.session.merge refs/heads/main
 GH_GRAPHQL_JSON="$NO_PR_JSON" run_reader "$RENAMED"

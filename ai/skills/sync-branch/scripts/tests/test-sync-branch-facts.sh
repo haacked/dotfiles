@@ -113,6 +113,7 @@ commit_as() {
 facts() {
     local out
     (($#)) || set -- origin/main main main
+    rm -f "$STUB_PR_ARGS"
     rc=0
     BRANCH="" REMOTE_BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR=""
     out=$("$FACTS" "$@" 2>"${TESTTMP}/err") || rc=$?
@@ -126,7 +127,7 @@ pr_list_head() {
     sed -n '/^--head$/{n;p;}' "$STUB_PR_ARGS"
 }
 
-# track <branch> <merge-ref> [remote] -> sets the current branch's upstream.
+# track <branch> <merge-ref> [remote] -> sets <branch>'s upstream.
 track() {
     git config "branch.$1.remote" "${3:-origin}"
     git config "branch.$1.merge" "$2"
@@ -431,6 +432,16 @@ test_upstream_on_default_under_stacked_base_uses_local_name() {
     assert_eq "upstream on default under a stacked base: local name" feature "$REMOTE_BRANCH"
 }
 
+test_upstream_on_stacked_base_uses_local_name() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin main:refs/heads/parent
+    git_quiet fetch origin
+    track feature refs/heads/parent
+    facts origin/parent parent main
+    assert_eq "upstream on the stacked base: local name" feature "$REMOTE_BRANCH"
+}
+
 test_refuses_base_branch() {
     new_repo
     git checkout -q main
@@ -503,6 +514,7 @@ test_pr_on_another_base_refuses
 test_pr_on_given_stacked_base_passes
 test_excluded_or_foreign_upstream_uses_local_name
 test_upstream_on_default_under_stacked_base_uses_local_name
+test_upstream_on_stacked_base_uses_local_name
 test_refuses_base_branch
 test_refuses_default_branch_when_stacked
 test_refuses_detached_head

@@ -74,7 +74,7 @@ resolve_branch_name() {
 # Name the branch on origin that a local branch pushes to, and print it.
 #
 # A local branch can have another name from its branch on origin, as after
-# `gh pr checkout` or `git switch -c session origin/feature`. The name comes
+# `gh pr checkout` or `git switch -c session --track origin/feature`. The name comes
 # from branch.<branch>.merge when branch.<branch>.remote is origin. A branch
 # created from its base tracks the base. That upstream is the PR's base and not
 # its head, so an upstream named in <excluded> prints <branch>. An upstream on

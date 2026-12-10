@@ -43,7 +43,7 @@ The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets t
 - `STRATEGY` and `REASON`: the automatic choice. It is `merge` when someone other than the PR author reviewed the PR (`REVIEWERS`) or the branch has commits from other people (`OTHER_AUTHORS`), `squash` when the branch has more than `SQUASH_THRESHOLD` commits, and `rebase` otherwise. Bots never count as reviewers or authors. A branch with no open PR has no reviewers.
 - `ORG` and `UNKNOWN`: `~/.dotfiles/bin/lib/github-accounts.sh` decides whether each reviewer and author in `ORG` is a bot. It counts a member of one of the org's teams as human, and it reads every other account from `~/.dotfiles/ai/config/github-accounts.tsv`. `UNKNOWN` lists the accounts it could not classify, and the script counts them as humans.
 - `BEHIND`: base commits the branch lacks.
-- `BRANCH` and `REMOTE_BRANCH`: the local branch, and the branch on `origin` it pushes to. `REMOTE_BRANCH` is the name of the branch's upstream when that upstream is on `origin` and is not `BASE` or `DEFAULT`, and `BRANCH` otherwise. The two differ after `gh pr checkout` or `git switch -c <name> origin/<branch>`. A branch created with `--track` from a stacked parent also has the parent as `REMOTE_BRANCH`, and git cannot tell that apart, so the script then adds a note to `UNCLEAR`. The PR lookup and `REMOTE_SHA` use `REMOTE_BRANCH`.
+- `BRANCH` and `REMOTE_BRANCH`: the local branch, and the branch on `origin` it pushes to. `REMOTE_BRANCH` is the name of the branch's upstream when that upstream is on `origin` and is not `BASE` or `DEFAULT`, and `BRANCH` otherwise. The two differ after `gh pr checkout` or `git switch -c <name> --track origin/<branch>`. When git's `branch.autoSetupMerge` is `simple`, a branch created under another name without `--track` gets no upstream, so `REMOTE_BRANCH` is `BRANCH`. A branch created with `--track` from a stacked parent also has the parent as `REMOTE_BRANCH`, and git cannot tell that apart, so the script then adds a note to `UNCLEAR`. The PR lookup and `REMOTE_SHA` use `REMOTE_BRANCH`.
 - `REMOTE_SHA`: the sha of `REMOTE_BRANCH` on `origin` at the time of this read, empty when the branch was never pushed. The force push uses it as its lease.
 - `UNCLEAR`: facts the script could not settle, such as a failed GitHub lookup or an author who shares the user's name under another email.
 
@@ -70,6 +70,8 @@ Ask the user before running squash or rebase when any of these hold, and stop un
 - `BASE` differs from `DEFAULT`, so the branch is stacked on another branch. Name the base and how the helper found it (`SOURCE`, `PR`).
 
 For merge, report a non-empty `UNCLEAR` and continue, because a merge rewrites no history.
+
+For every strategy, when `REMOTE_BRANCH` differs from `BRANCH`, ask the user and stop unless they confirm. Name both branches and `PR`, and say that the push updates `origin/$REMOTE_BRANCH`.
 
 ### 4. Update the Branch
 
@@ -99,8 +101,6 @@ If either check fails, or `resolve-conflicts` could not resolve a conflict, **st
 ### 5. Push
 
 Confirm `git branch --show-current` still prints `$BRANCH`. Never pass `--force` or `-f`, and never push to `$BASE` or `$DEFAULT`.
-
-When `REMOTE_BRANCH` differs from `BRANCH` and the strategy is merge, ask the user before the push and stop unless they confirm. Name both branches and `PR`, and say that the push updates `origin/$REMOTE_BRANCH`. Squash and rebase already asked in Step 3, because the script notes the differing names in `UNCLEAR`.
 
 | Strategy | `REMOTE_SHA` empty | `REMOTE_SHA` set |
 | --- | --- | --- |
