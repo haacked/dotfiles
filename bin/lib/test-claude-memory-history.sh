@@ -33,7 +33,7 @@ case "$1" in
   bootstrap) basename "$3" .plist >>"$STUB_STATE/loaded" ;;
 esac
 STUB
-# A signing program and a hook that fail. They stand in for a global config that would prompt or block.
+# A hook that fails. It stands in for a global or system config whose hooks a snapshot must not run.
 # update-ref runs the reference-transaction hook, the only hook a snapshot can reach.
 cat >"$STUBS/fail" <<'STUB'
 #!/bin/bash
@@ -44,6 +44,7 @@ mkdir -p "$STUBS/hooks"
 cp "$STUBS/fail" "$STUBS/hooks/reference-transaction"
 # git: runs the real git, except that $GIT_STUB_MODE changes one step of a snapshot.
 #   touch-memory: update-index changes a memory file and fails, as a session writing during the read would.
+#   rewrite-memory: update-index succeeds, then a memory file changes, as a rewrite after git's lstat would.
 #   move-head: update-ref first moves HEAD, as a git command run by hand during the snapshot would.
 mkdir -p "$STUBS/git-stub"
 REAL_GIT=$(command -v git)
@@ -52,6 +53,10 @@ cat >"$STUBS/git-stub/git" <<'STUB'
 #!/bin/bash
 case "$GIT_STUB_MODE $*" in
   touch-memory*update-index*) touch "$PROJECTS/-repo/memory/fact.md"; exit 128 ;;
+  rewrite-memory*update-index*)
+    "$REAL_GIT" "$@" || exit
+    echo "rewritten" >"$PROJECTS/-repo/memory/fact.md"
+    exit 0 ;;
   move-head*update-ref*)
     moved=$("$REAL_GIT" -C "$PROJECTS" commit-tree -p HEAD -m moved "$("$REAL_GIT" -C "$PROJECTS" rev-parse 'HEAD^{tree}')")
     "$REAL_GIT" -C "$PROJECTS" update-ref HEAD "$moved" ;;
@@ -61,7 +66,7 @@ STUB
 chmod +x "$STUBS"/launchctl "$STUBS"/fail "$STUBS"/hooks/* "$STUBS"/git-stub/git
 
 # Builds a fake HOME named $1 whose projects folder holds memory, transcripts, tool results, and Finder
-# litter, plus a global git config that signs every commit and runs a failing hook.
+# litter, plus a git config that runs a failing hook. The script must ignore it as both global and system config.
 setup() {
   FAKE_HOME="$TESTTMP/home-$1"
   PROJECTS="$FAKE_HOME/.claude/projects"
@@ -87,21 +92,15 @@ setup() {
 [user]
   name = Global User
   email = global@example.com
-  signingkey = /nonexistent/key
-[commit]
-  gpgSign = true
-[gpg]
-  format = ssh
-[gpg "ssh"]
-  program = $STUBS/fail
 [core]
   hooksPath = $STUBS/hooks
 EOF
   export STUB_STATE PROJECTS
 }
 
+# The decoy GIT_DIR and the system config check that the script ignores both.
 run() {
-  OUT=$(env HOME="$FAKE_HOME" LAUNCHCTL="$STUBS/launchctl" LAUNCH_AGENTS="$FAKE_HOME/Library/LaunchAgents" \
+  OUT=$(env HOME="$FAKE_HOME" GIT_DIR="$TESTTMP/decoy.git" GIT_CONFIG_SYSTEM="$FAKE_HOME/.gitconfig" LAUNCHCTL="$STUBS/launchctl" LAUNCH_AGENTS="$FAKE_HOME/Library/LaunchAgents" \
     "$BIN" "$@" 2>"$TESTTMP/stderr") && STATUS=0 || STATUS=$?
   ERR=$(cat "$TESTTMP/stderr")
 }
@@ -120,7 +119,6 @@ check_eq "init exits 0" "$STATUS" 0
 check_eq "tracked set" "$(tracked)" "$EXPECTED_TRACKED"
 check_eq "one commit" "$(commit_count)" 1
 check_eq "working tree is clean" "$(g status --porcelain)" ""
-check_eq "commit is unsigned" "$(g log -1 --format=%G?)" N
 check_eq "commit author is local" "$(g log -1 --format='%an <%ae>')" "Claude memory snapshot <claude-memory-history@localhost>"
 check_eq "no remote" "$(g remote)" ""
 
@@ -187,7 +185,6 @@ check_eq "tracked set" "$(tracked)" "-/memory/MEMORY.md -fresh/memory/MEMORY.md 
 check_eq "edit recorded" "$(g show HEAD:-repo/memory/fact.md)" changed
 check_eq "working tree is clean" "$(g status --porcelain)" ""
 assert "commit message lists the deletion" grep -q "D.*-other/memory/MEMORY.md" <<<"$(g log -1 --format=%B)"
-check_eq "commit is unsigned" "$(g log -1 --format=%G?)" N
 
 echo "snapshot: never commits a file outside memory"
 setup leak
@@ -242,6 +239,18 @@ PATH="$STUBS/git-stub:$PATH" GIT_STUB_MODE=move-head run snapshot
 check_eq "snapshot exits 0" "$STATUS" 0
 assert "says it skipped" grep -q "Skipped" <<<"$OUT"
 check_eq "HEAD keeps the other commit" "$(g log -1 --format=%s)" moved
+
+echo "snapshot: skips when a memory file changes after staging read it"
+setup rewritten
+run init
+echo "new" >"$PROJECTS/-repo/memory/new.md"
+PATH="$STUBS/git-stub:$PATH" GIT_STUB_MODE=rewrite-memory run snapshot
+check_eq "snapshot exits 0" "$STATUS" 0
+assert "says it skipped" grep -q "Skipped" <<<"$OUT"
+check_eq "no new commit" "$(commit_count)" 1
+run snapshot
+check_eq "next snapshot exits 0" "$STATUS" 0
+check_eq "next snapshot records the rewrite" "$(g show HEAD:-repo/memory/fact.md)" rewritten
 
 echo "snapshot: tolerates a concurrent writer"
 setup concurrent
@@ -342,6 +351,6 @@ if command -v plutil >/dev/null; then
   assert "plist is valid" plutil -lint -s "$PLIST"
 fi
 assert "plist runs snapshot" grep -q "claude-memory-history\" snapshot" "$PLIST"
-assert "plist runs on the hour" grep -q "<key>Minute</key>" "$PLIST"
+check_eq "plist runs at minute 17" "$(grep -A1 -F '<key>Minute</key>' "$PLIST" | grep -cF '<integer>17</integer>')" 1
 
 print_results

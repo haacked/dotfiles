@@ -60,16 +60,18 @@ cmd_snapshot() (
   old=$(g rev-parse -q --verify HEAD || true)
   g read-tree "${old:---empty}"
   touch "$tmp/start"
-  if ! g ls-files -z --cached --others --exclude-from="$PROJECTS/.git/info/exclude" -- "$MEMORY_PATHSPEC" |
-    g update-index -z --add --remove --stdin; then
-    # A file that vanishes between git's lstat and open fails the update. A failure with no memory change
-    # since staging began has another cause, such as an unreadable file. That run fails.
-    if [[ -n "$(find "$PROJECTS"/*/memory -newer "$tmp/start" -print -quit 2>/dev/null)" ]]; then
-      echo "Skipped: a session changed memory while the snapshot read it"
-      exit 0
-    fi
-    exit 1
+  staged=true
+  g ls-files -z --cached --others --exclude-from="$PROJECTS/.git/info/exclude" -- "$MEMORY_PATHSPEC" |
+    g update-index -z --add --remove --stdin || staged=false
+  # A file that vanishes between git's lstat and open fails the update. A file that a session rewrites during
+  # the read can stage an empty or partial version, and the update still succeeds. Either change leaves a memory
+  # file newer than the start file. The run then skips. The next run records the finished file.
+  if [[ -n "$(find "$PROJECTS"/*/memory -newer "$tmp/start" -print -quit 2>/dev/null)" ]]; then
+    echo "Skipped: a session changed memory while the snapshot read it"
+    exit 0
   fi
+  # A failure with no memory change since staging began has another cause, such as an unreadable file.
+  [[ "$staged" == true ]] || exit 1
 
   changes=$(g diff --cached --name-status --no-renames)
   if [[ -n "$changes" ]]; then
