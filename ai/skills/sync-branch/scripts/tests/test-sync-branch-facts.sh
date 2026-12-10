@@ -428,7 +428,25 @@ test_cycle_stops() {
     facts
     assert_eq "cycle: exit 0" 0 "$rc"
     assert_eq "cycle: child listed once" 1 "$(stacked_rows_for child)"
-    assert_not_contains "cycle: the current branch is never eligible" yes "$(stacked_field feature eligible)"
+    assert_eq "cycle: the current branch is never listed" 0 "$(stacked_rows_for feature)"
+    assert_eq "cycle: STACKED_PRS" "#12" "$STACKED_PRS"
+}
+
+test_fork_prs_with_shared_head_names_are_listed() {
+    stacked_repo
+    stub_children feature "[$(pr_row 12 main alice true), $(pr_row 13 main bob true), $(pr_row 14 feature carol true)]"
+    facts
+    assert_eq "fork heads: exit 0" 0 "$rc"
+    assert_eq "fork heads: every PR listed" "#12, #13, #14" "$STACKED_PRS"
+    assert_eq "fork heads: merge" merge "$STRATEGY"
+}
+
+test_fork_pr_named_like_branch_picks_merge() {
+    stacked_repo
+    stub_children feature "[$(pr_row 14 feature carol true)]"
+    facts
+    assert_eq "fork named like the branch: listed" "#14" "$STACKED_PRS"
+    assert_eq "fork named like the branch: merge" merge "$STRATEGY"
 }
 
 # chain <length> -> pushes b1..b<length>, each stacked on the one before, and stubs their PRs.
@@ -446,7 +464,8 @@ test_depth_cap_is_unclear() {
     chain 6
     facts
     assert_eq "depth cap: exit 0" 0 "$rc"
-    assert_eq "depth cap: unclear" set "${UNCLEAR:+set}"
+    assert_contains "depth cap: unclear" "more than 5 levels" "$UNCLEAR"
+    assert_eq "depth cap: sixth level not listed" 0 "$(stacked_rows_for b6)"
     assert_eq "depth cap: first child listed" 1 "$(stacked_field b1 level)"
 }
 
@@ -558,6 +577,55 @@ test_cross_repo_child_is_ineligible() {
     assert_eq "cross repo: no lease from origin's same-named branch" - "$(stacked_field forkchild lease)"
     assert_eq "cross repo: its children are not listed" 0 "$(stacked_rows_for forkgrandchild)"
     assert_eq "cross repo: STACKED_PRS" "#12" "$STACKED_PRS"
+}
+
+# A fork's branch name comes from someone else, and both scripts eval STACKED.
+test_fork_head_with_shell_syntax_round_trips() {
+    stacked_repo
+    local name='x$(touch pwned)`touch pwned2`"q'"'"
+    stub_children feature "[$(jq -cn --arg head "$name" '{number: 12, headRefName: $head, author: {login: "alice"}, isCrossRepository: true}')]"
+    facts
+    assert_eq "shell syntax: exit 0" 0 "$rc"
+    assert_eq "shell syntax: head kept literally" "$name" "$(awk -F'\t' '{ print $3 }' <<<"$STACKED")"
+    assert_eq "shell syntax: nothing ran" "" "$(ls pwned pwned2 2>/dev/null)"
+}
+
+test_null_author_keeps_columns() {
+    stacked_repo
+    child_branch child feature
+    child_branch grandchild child
+    stub_children feature '[{"number":12,"headRefName":"child","author":null,"isCrossRepository":false}]'
+    stub_children child "[$(pr_row 15 grandchild)]"
+    facts
+    assert_eq "null author: author" - "$(stacked_field child author)"
+    assert_eq "null author: cross_repo" false "$(stacked_field child cross_repo)"
+    assert_refused "null author" child "its author is -"
+    assert_eq "null author: grandchild listed" 1 "$(stacked_rows_for grandchild)"
+}
+
+test_remote_only_child_lease_is_fetched() {
+    stacked_repo
+    local other
+    other=$(mktemp -d "${TESTTMP}/other.XXXXXX")
+    git clone -q -b feature "$(git remote get-url origin)" "$other" 2>/dev/null
+    git -C "$other" checkout -q -b child
+    git -C "$other" -c user.name="Me Myself" -c user.email=me@example.com -c commit.gpgsign=false \
+        commit -q --allow-empty -m "child work"
+    git -C "$other" push -q origin child 2>/dev/null
+    stub_children feature "[$(pr_row 12 child)]"
+    facts
+    assert_eq "remote-only child: lease fetched" "$(origin_sha child)" "$(stacked_field child lease)"
+    assert_eq "remote-only child: eligible" yes "$(stacked_field child eligible)"
+}
+
+test_worktree_list_failure_is_ineligible() {
+    local_state_repo
+    git_quiet branch -D child
+    fail_worktree_list
+    facts
+    restore_git
+    assert_eq "worktree list fails: exit 0" 0 "$rc"
+    assert_refused "worktree list fails" child "git worktree list failed"
 }
 
 # local_state_repo -> a pushed child with two commits, stubbed as PR #12.
@@ -790,6 +858,8 @@ test_other_authors_win_over_child
 test_grandchild_listed_at_level_two
 test_slash_branch_names_are_followed
 test_cycle_stops
+test_fork_prs_with_shared_head_names_are_listed
+test_fork_pr_named_like_branch_picks_merge
 test_depth_cap_is_unclear
 test_chain_at_depth_cap_is_clear
 test_base_lookup_failure_is_unclear
@@ -800,6 +870,10 @@ test_no_login_call_without_children
 test_other_author_child_is_ineligible
 test_author_login_compared_case_insensitively
 test_cross_repo_child_is_ineligible
+test_fork_head_with_shell_syntax_round_trips
+test_null_author_keeps_columns
+test_remote_only_child_lease_is_fetched
+test_worktree_list_failure_is_ineligible
 test_local_absent_is_eligible
 test_local_same_is_eligible
 test_local_ahead_is_ineligible

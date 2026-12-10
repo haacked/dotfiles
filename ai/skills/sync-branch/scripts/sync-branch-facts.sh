@@ -135,6 +135,14 @@ unknown=$(printf '%s' "$unknown" | join_lines)
 commits=$(git rev-list --count --no-merges "$ref..HEAD")
 behind=$(git rev-list --count "HEAD..$ref")
 
+# fetch_if_missing <sha> <branch> -> fetches origin's <branch> when <sha> is not
+# in the local repo. It fails when <sha> is still missing afterward.
+fetch_if_missing() {
+    git cat-file -e "$1^{commit}" 2>/dev/null ||
+        git fetch --quiet origin "refs/heads/$2" 2>/dev/null || true
+    git cat-file -e "$1^{commit}" 2>/dev/null
+}
+
 remote_sha=""
 if remote_line=$(git ls-remote origin "refs/heads/$branch" 2>/dev/null); then
     remote_sha="${remote_line%%[[:space:]]*}"
@@ -142,12 +150,9 @@ else
     note "could not read origin/$branch from the remote"
 fi
 if [[ -n "$remote_sha" ]]; then
-    if ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
-        git fetch --quiet origin "refs/heads/$branch" 2>/dev/null || true
-    fi
     # The push leases on remote_sha. A remote commit that HEAD lacks would pass
     # that lease, and the push would delete it.
-    git cat-file -e "$remote_sha^{commit}" 2>/dev/null ||
+    fetch_if_missing "$remote_sha" "$branch" ||
         refuse "could not fetch origin/$branch to check it for commits HEAD lacks"
     if ! git merge-base --is-ancestor "$remote_sha" HEAD; then
         missing=$(git rev-list --count "HEAD..$remote_sha")
@@ -178,7 +183,7 @@ restack_refusals() {
     elif [[ "$lease" == - ]]; then
         reasons+=("its branch could not be read from origin")
     fi
-    [[ "$head" != "$base" && "$head" != "$default" ]] || reasons+=("its branch is $head")
+    [[ "$head" != "$base" && "$head" != "$default" ]] || reasons+=("its branch is $head, the base or default branch")
     [[ "$local_state" == absent || "$local_state" == same ]] || reasons+=("the local branch $(local_state_words "$local_state")")
     [[ "$worktree" == - ]] || reasons+=("it is in use in $worktree")
     if [[ "$parent_sha" == - ]]; then
@@ -205,7 +210,7 @@ while ((${#queue[@]})); do
     queue=("${queue[@]:1}")
     if ! children_json=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit 100 \
         --json number,headRefName,author,isCrossRepository 2>/dev/null) ||
-        ! children=$(jq -r '.[] | [.number, .headRefName, .author.login, .isCrossRepository] | @tsv' <<<"$children_json"); then
+        ! children=$(jq -r '.[] | [.number, .headRefName, (.author.login // "" | if . == "" then "-" else . end), .isCrossRepository] | @tsv' <<<"$children_json"); then
         note "could not list the PRs stacked on $parent"
         continue
     fi
@@ -216,15 +221,17 @@ while ((${#queue[@]})); do
     fi
     (($(wc -l <<<"$children") < 100)) || note "$parent has 100 or more stacked PRs; only the first 100 were checked"
     while IFS=$'\t' read -r number head author cross_repo; do
-        [[ -z "${visited[$head]:-}" ]] || continue
-        visited[$head]=1
+        # Only same-repo heads are searched below, so only they can form a
+        # cycle. Two forks may open PRs from branches with the same name.
+        if [[ "$cross_repo" == false ]]; then
+            [[ -z "${visited[$head]:-}" ]] || continue
+            visited[$head]=1
+        fi
         lease="-"
         if [[ "$cross_repo" == false ]] &&
             lease_line=$(git ls-remote origin "refs/heads/$head" 2>/dev/null) && [[ -n "$lease_line" ]]; then
             lease="${lease_line%%[[:space:]]*}"
-            git cat-file -e "$lease^{commit}" 2>/dev/null ||
-                git fetch --quiet origin "refs/heads/$head" 2>/dev/null || true
-            git cat-file -e "$lease^{commit}" 2>/dev/null || lease="-"
+            fetch_if_missing "$lease" "$head" || lease="-"
         fi
         local_state=$(local_branch_state "$head" "$lease")
         worktree=$(branch_in_use_at "$head") || worktree="(unknown: git worktree list failed)"

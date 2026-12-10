@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Checks that sync-branch-facts.sh and restack-children.sh both run on a
-# branch stacked on the current one. Source this file.
+# Branch-state checks that sync-branch-facts.sh and restack-children.sh share.
+# Each one takes a branch that is stacked on the current one. Source this file.
 #
 #   branch_in_use_at <branch>
 #       Prints the path of the first worktree that has <branch> checked out,

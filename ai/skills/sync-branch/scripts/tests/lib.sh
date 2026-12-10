@@ -149,3 +149,19 @@ child_branch() {
 origin_sha() {
     git ls-remote origin "refs/heads/$1" | cut -f1
 }
+
+# fail_worktree_list -> makes `git worktree list` exit 1 and passes every other
+# git call to the real git. restore_git removes the shim.
+fail_worktree_list() {
+    local real
+    restore_git
+    real=$(command -v git)
+    printf '#!/usr/bin/env bash\n[[ "${1:-} ${2:-}" == "worktree list" ]] && exit 1\nexec %q "$@"\n' "$real" >"${TESTTMP}/bin/git"
+    chmod +x "${TESTTMP}/bin/git"
+    hash -r
+}
+
+restore_git() {
+    rm -f "${TESTTMP}/bin/git"
+    hash -r
+}

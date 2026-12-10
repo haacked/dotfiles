@@ -52,9 +52,16 @@ row() {
     lease=$(origin_sha "$head")
     [[ "$cross_repo" == true ]] && lease=-
     local_ref=$(local_sha "$head")
-    if [[ -n "$local_ref" ]]; then
+    if [[ -z "$local_ref" ]]; then
+        local_state=absent
+    elif [[ "$local_ref" == "$lease" ]]; then
         local_state=same
-        [[ "$local_ref" == "$lease" ]] || local_state=ahead
+    elif git merge-base --is-ancestor "$lease" "$local_ref" 2>/dev/null; then
+        local_state=ahead
+    elif git merge-base --is-ancestor "$local_ref" "$lease" 2>/dev/null; then
+        local_state=behind
+    else
+        local_state=diverged
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
         "$1" "$2" "$head" "$4" "$5" me "$cross_repo" "$lease" "$local_state" "${8:--}" "${6:-yes}" "${7:--}"
@@ -313,7 +320,7 @@ test_skips_child_checked_out_after_facts() {
     restack "$FACTS_FILE" "$NEW_TIP"
     assert_eq "checked out after facts: origin unchanged" "$lease" "$(origin_sha child)"
     assert_eq "checked out after facts: local branch unchanged" "$lease" "$(local_sha child)"
-    assert_contains "checked out after facts: rebase command" "$(manual_rebase "$NEW_TIP" "$OLD_TIP")" "$out"
+    assert_contains "checked out after facts: rebase runs in its worktree" "git -C $wt $(manual_rebase "$NEW_TIP" "$OLD_TIP")" "$out"
     assert_contains "checked out after facts: push command" "$(manual_push child "$lease")" "$out"
     assert_intact "checked out after facts" "$before"
 }
@@ -453,6 +460,98 @@ test_cleanup_after_failure() {
     assert_intact "failure" "$before"
 }
 
+# run_printed_commands -> runs every printed git command in $out, then checks out feature.
+run_printed_commands() {
+    local line
+    while IFS= read -r line; do
+        eval "$line" >/dev/null 2>&1
+    done < <(sed -n 's/^    \(git .*\)$/\1/p' <<<"$out")
+    git checkout -q feature
+}
+
+test_behind_local_branch_keeps_origin_commits() {
+    new_repo
+    child_branch child feature 2
+    local lease
+    lease=$(origin_sha child)
+    git branch -f child child~1
+    write_facts "$(row 1 12 child feature "$OLD_TIP" no "the local branch is behind origin")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_contains "behind: fast-forward before the rebase" \
+        "git switch child && git merge --ff-only $lease && git $(manual_rebase "$NEW_TIP" "$OLD_TIP")" "$out"
+    run_printed_commands
+    assert_restacked "behind: by hand" child "$NEW_TIP" "$OLD_TIP" "$lease"
+}
+
+test_diverged_local_branch_warns_first() {
+    new_repo
+    child_branch child feature 2
+    git branch -f child child~1
+    git checkout -q child
+    commit_file local-work.txt
+    git checkout -q feature
+    write_facts "$(row 1 12 child feature "$OLD_TIP" no "the local branch has diverged from origin")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_contains "diverged: reconcile warning" "Reconcile the local branch child with $(origin_sha child) first" "$out"
+}
+
+test_containment_failure_prints_log_command() {
+    new_repo
+    local stale lease
+    git checkout -q -b elsewhere main
+    commit_file elsewhere.txt
+    stale=$(git rev-parse HEAD)
+    git checkout -q feature
+    child_branch child feature
+    lease=$(origin_sha child)
+    write_facts "$(row 1 12 child feature "$stale" no "it does not contain its parent's tip ${stale:0:7}")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_contains "containment: log command" "git log --oneline $stale..$lease" "$out"
+}
+
+test_printed_commands_quote_branch_names() {
+    new_repo
+    local name='x;touch${IFS}pwned' lease
+    child_branch "$name" feature
+    lease=$(origin_sha "$name")
+    write_facts "$(row 1 12 "$name" feature "$OLD_TIP" no "its author is alice")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_contains "quoted: switch" 'git switch x\;touch\$\{IFS\}pwned && ' "$out"
+    assert_contains "quoted: push" "git push --force-with-lease=refs/heads/x\\;touch\\\$\\{IFS\\}pwned:$lease origin x\\;touch" "$out"
+    run_printed_commands
+    assert_eq "quoted: nothing ran from the name" "" "$(ls pwned 2>/dev/null || true)"
+    assert_restacked "quoted: by hand" "$name" "$NEW_TIP" "$OLD_TIP" "$lease"
+}
+
+test_worktree_list_failure_skips_row() {
+    new_repo
+    child_branch child feature
+    local lease
+    lease=$(origin_sha child)
+    write_facts "$(row 1 12 child feature "$OLD_TIP")"
+    rewrite_feature
+    fail_worktree_list
+    restack "$FACTS_FILE" "$NEW_TIP"
+    restore_git
+    assert_eq "worktree list fails: origin unchanged" "$lease" "$(origin_sha child)"
+    assert_contains "worktree list fails: reported" "could not list the worktrees" "$out"
+}
+
+test_unknown_worktree_prints_runnable_commands() {
+    new_repo
+    child_branch child feature
+    local unknown="(unknown: git worktree list failed)"
+    write_facts "$(row 1 12 child feature "$OLD_TIP" no "it is in use in $unknown" "$unknown")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_not_contains "unknown worktree: no git -C placeholder" "git -C (unknown" "$out"
+    assert_contains "unknown worktree: switch command" "git switch child && git $(manual_rebase "$NEW_TIP" "$OLD_TIP")" "$out"
+}
+
 test_facts_file_handoff() {
     new_repo
     child_branch child feature 2
@@ -493,6 +592,12 @@ test_refuses_missing_facts_file
 test_update_refs_config_ignored
 test_cleanup_after_failure
 test_facts_file_handoff
+test_behind_local_branch_keeps_origin_commits
+test_diverged_local_branch_warns_first
+test_containment_failure_prints_log_command
+test_printed_commands_quote_branch_names
+test_worktree_list_failure_skips_row
+test_unknown_worktree_prints_runnable_commands
 
 echo ""
 echo "Results: $passes passed, $failures failed"

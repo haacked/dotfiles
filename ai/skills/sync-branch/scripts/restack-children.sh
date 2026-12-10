@@ -8,7 +8,8 @@
 #   --print-only  restack nothing and print the commands for every PR
 #
 # It acts only on STACKED rows with eligible=yes, in the order the facts file
-# lists them, and checks each row's branch again right before acting. A row
+# lists them. Right before acting on a row, it confirms again that no worktree
+# uses the branch and that the local branch is absent or still at the lease. A row
 # below level 1 is restacked only when this run restacked its parent. Each
 # rebase runs in a temporary detached worktree, so no worktree ever has the
 # PR's branch checked out. Each push leases on the sha the facts file recorded.
@@ -50,7 +51,12 @@ remote_line=$(git ls-remote origin "refs/heads/$BRANCH") || refuse "could not re
     refuse "origin/$BRANCH is not at ${new_tip:0:7}; push $BRANCH before restacking the PRs on it"
 
 tmp=$(mktemp -d)
+temp_worktrees=()
 cleanup() {
+    local wt
+    for wt in "${temp_worktrees[@]}"; do
+        git worktree remove --force "$wt" >/dev/null 2>&1 || true
+    done
     rm -rf "$tmp"
     git worktree prune >/dev/null 2>&1 || true
 }
@@ -63,9 +69,12 @@ pr_of() {
     awk -F'\t' -v head="$1" '$3 == head { print $2; exit }' <<<"$STACKED"
 }
 
-# Prints the commands that restack a row by hand onto <new parent tip>.
+# Prints the commands that restack the current row by hand onto <new parent tip>.
+# It reads the row's fields from the read loop's variables.
 print_commands() {
-    local new_parent="$1"
+    local new_parent q_head switch="" git="git" rebase
+    printf -v new_parent '%q' "$1"
+    printf -v q_head '%q' "$head"
     if [[ "$parent_sha" == - ]]; then
         echo "    Its parent's tip is unknown, so check its history with git log before rebasing it."
         return
@@ -79,12 +88,30 @@ print_commands() {
         echo "    git rebase --onto $new_parent $parent_sha"
         return
     fi
-    if [[ "$worktree" != - ]]; then
-        echo "    git -C $worktree rebase --onto $new_parent $parent_sha"
+    if [[ "$worktree" == "(unknown"* ]]; then
+        echo "    git worktree list failed, so check whether a worktree uses $q_head first."
+        switch="git switch $q_head && "
+    elif [[ "$worktree" != - ]]; then
+        printf -v git 'git -C %q' "$worktree"
     else
-        echo "    git switch $head && git rebase --onto $new_parent $parent_sha"
+        switch="git switch $q_head && "
     fi
-    echo "    git push --force-with-lease=refs/heads/$head:$lease origin $head"
+    rebase="$git rebase --onto $new_parent $parent_sha"
+    # The push leases on origin's sha, so it would also replace commits that
+    # only origin has with a rebase of the stale local branch.
+    case "$local_state" in
+        behind)
+            echo "    $switch$git merge --ff-only $lease && $rebase"
+            ;;
+        diverged)
+            echo "    Reconcile the local branch $q_head with $lease first, or the push below drops the commits that only origin has."
+            echo "    $switch$rebase"
+            ;;
+        *)
+            echo "    $switch$rebase"
+            ;;
+    esac
+    printf '    git push --force-with-lease=%q origin %s\n' "refs/heads/$head:$lease" "$q_head"
 }
 
 # Prints why a row is skipped, and the commands to restack it by hand.
@@ -94,7 +121,7 @@ skip() {
     print_commands "$new_parent"
 }
 
-while IFS=$'\t' read -r -u 3 level pr head parent parent_sha _author cross_repo lease _local worktree eligible reason; do
+while IFS=$'\t' read -r -u 3 level pr head parent parent_sha _author cross_repo lease local_state worktree eligible reason; do
     [[ -n "$level" ]] || continue
     if [[ "$level" == 1 ]]; then
         new_parent="$new_tip"
@@ -125,23 +152,32 @@ while IFS=$'\t' read -r -u 3 level pr head parent parent_sha _author cross_repo 
     fi
     now_local=$(local_branch_state "$head" "$lease")
     if [[ "$now_local" != absent && "$now_local" != same ]]; then
+        local_state="$now_local"
         skip "since the facts were read, the local branch $(local_state_words "$now_local")" "$new_parent"
         continue
     fi
 
     wt="$tmp/$pr"
-    if ! git -c core.hooksPath=/dev/null worktree add --quiet --detach "$wt" "$lease" >/dev/null 2>&1; then
+    temp_worktrees+=("$wt")
+    # The worktree checks out only the root .gitignore, so a large repo does not
+    # write its whole tree to disk for each PR. `git sparse-checkout set` is not
+    # used because in a linked worktree it sets extensions.worktreeConfig in the
+    # shared repo config.
+    if ! git -c core.hooksPath=/dev/null worktree add --quiet --no-checkout --detach "$wt" "$lease" >/dev/null 2>&1 ||
+        ! sparse_file=$(git -C "$wt" rev-parse --path-format=absolute --git-path info/sparse-checkout) ||
+        ! mkdir -p "${sparse_file%/*}" || ! echo /.gitignore >"$sparse_file" ||
+        ! git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true read-tree -mu HEAD >/dev/null 2>&1; then
         skip "could not check out $lease in a temporary worktree" "$new_parent"
         continue
     fi
-    if ! git -C "$wt" -c core.hooksPath=/dev/null rebase --quiet --no-update-refs --onto "$new_parent" "$parent_sha" >/dev/null 2>&1; then
-        git -C "$wt" rebase --abort >/dev/null 2>&1 || true
+    if ! git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true rebase --quiet --no-update-refs --onto "$new_parent" "$parent_sha" >/dev/null 2>&1; then
+        git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true rebase --abort >/dev/null 2>&1 || true
         skip "the rebase onto ${new_parent:0:7} conflicts" "$new_parent"
         continue
     fi
     new_sha=$(git -C "$wt" rev-parse HEAD)
-    if ! git push --quiet --force-with-lease="refs/heads/$head:$lease" origin "$new_sha:refs/heads/$head" 2>/dev/null; then
-        skip "origin rejected the push, because origin/$head is no longer at ${lease:0:7}" "$new_parent"
+    if ! push_error=$(git push --quiet --force-with-lease="refs/heads/$head:$lease" origin "$new_sha:refs/heads/$head" 2>&1); then
+        skip "the push to origin failed: ${push_error//$'\n'/ }" "$new_parent"
         continue
     fi
     restacked[$head]="$new_sha"
