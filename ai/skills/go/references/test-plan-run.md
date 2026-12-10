@@ -68,6 +68,27 @@ Read `<dir>/plan.md`. Take the first route that applies:
 
 Each route other than the browser run goes to Finish.
 
+## Put a private branch on the box
+
+This section applies only when the repository is `PostHog/posthog-private`. `hogli devbox:worktree` clones the public `PostHog/posthog` onto the box, and the box has no GitHub login. So it cannot fetch the branch, its first sync fails to check the branch out, and the sync then reports a conflict for every file that differs. The parent pushes the branch to the box over SSH instead, which needs no GitHub access.
+
+Run `python3 "$GO_SKILL_DIR/scripts/devbox-stack.py" preflight` and route a nonzero exit as `up` below does. Take `workspace` and `label` from its JSON, and `branch` from `git branch --show-current`. Check whether the box's checkout already holds HEAD. `devbox:exec` can exit 0 when the remote command fails, so read the sentinel, not the exit code. When the output holds `BOX_AT_HEAD`, skip to Bring up the stack:
+
+```bash
+bin/hogli devbox:exec -n "$label" -- bash -c "cd ~/posthog && test \"\$(git rev-parse HEAD)\" = $(git rev-parse HEAD) && echo BOX_AT_HEAD"
+```
+
+Otherwise run these in order, and stop at the first that fails with the outcome `not-run`, the reason "moving the box to the private branch failed: <the step and its error>", and the unblock "fix the box's checkout or sync, then run `/go` again":
+
+```bash
+bin/hogli devbox:sync -n "$label" --terminate
+git push "coder.$workspace:posthog" "HEAD:refs/heads/$branch"
+bin/hogli devbox:exec -n "$label" -- bash -c "cd ~/posthog && git checkout -q -f -B '$branch' $(git rev-parse HEAD) && echo BOX_CHECKED_OUT"
+bin/hogli devbox:sync -n "$label" --no-checkout-branch
+```
+
+The checkout step succeeded only when its output holds `BOX_CHECKED_OUT`. The push target is the Coder SSH host that the sync already uses. `git checkout -f` discards the copies that the failed sync left on the box, and every one of them is a copy of a local file. Then read `bin/hogli devbox:sync -n "$label" --json` until its state is `watching`. When it lists conflicts and each conflict path lies under a `.ruff_cache` directory, delete those directories on the box with `devbox:exec` and read the state again, because the cache is not source. Any other conflict path stops the step as above.
+
 ## Bring up the stack
 
 Save `next-action: devbox-up`. Run the helper's subcommands in order from the worktree. Its docstring is the contract for each subcommand's JSON:
