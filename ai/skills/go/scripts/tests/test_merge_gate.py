@@ -1000,6 +1000,10 @@ class VeriaGateTest(MergeGateTest):
         repo = veria_repo(suite_at=VERIA_SUITE)
         self.assert_veria_refused(with_veria(posthog_ready(), repo, veria_comment(veria_line("In progress"))))
 
+    def test_in_progress_head_line_above_a_fenced_block_without_a_run_refuses_after_the_grace_window(self):
+        body = f"### Reviews\n\n{veria_line('In progress')}\n\n```\nexample\n```\n"
+        self.assert_veria_refused(with_veria(posthog_ready(), veria_repo(suite_at=VERIA_SUITE), veria_comment(body=body)))
+
     def test_head_commit_bullet_outside_the_reviews_section_refuses(self):
         body = f"### PR overview\n\n- [Latest commit](https://github.com/PostHog/posthog/pull/7/commits/{HEAD}) updates the default value\n\n### Reviews\n\n{veria_line('1 new issue', OLD)}\n"
         self.assert_veria_refused(with_veria(posthog_ready(), RUNNING, veria_comment(body=body)))

@@ -50,12 +50,17 @@
 # one line per commit, `- [<short>](…/commits/<full sha>) — <status>`. The
 # status reads "In progress" until Veria posts its review. The head's line is a
 # list line at column 0 in the first "### Reviews" section whose first link is
-# the head commit and that has status text after the link. A comment that holds
-# a code fence line has no head line. The jq reads the head's line from the
-# newest-updated comment from veria-ai[bot] with type Bot. Veria is done at the
-# head when the status is anything other than "In progress", so a wording change
-# ends the wait instead of hanging it. Veria is pending while the status reads
-# "In progress".
+# the head commit and that has status text after the link. The jq reads the
+# head's line from the newest-updated comment from veria-ai[bot] with type Bot.
+# Veria is done at the head when the status is anything other than "In progress",
+# so a wording change ends the wait instead of hanging it. Veria is pending while
+# the status reads "In progress".
+#
+# The line scan does not model code blocks or HTML. When that comment holds a
+# code fence line (three backticks or tildes after any indentation), "<!--", or
+# "<pre" in any letter case, Veria is pending, whatever the head's line, the runs,
+# and the grace window say. Such a comment never gives done or not_started, so
+# the wait times out and go's merge gate refuses that head.
 #
 # A check run never completes the review. A check suite belongs to an app and a
 # commit, not to a PR, so the head can carry a run from another PR at the same
@@ -68,7 +73,8 @@
 # Veria run, or this PR's head has a Veria run, or Veria commented on this PR.
 # Veria skips fork PRs and bot-authored PRs, and it reviews a draft only after
 # the draft is marked ready. Its run starts about 15 seconds after a push or a
-# ready flip. With no head line and no run at the head, Veria counts as pending
+# ready flip. With no head line, no run at the head, and no code fence line,
+# "<!--", or "<pre" in the comment, Veria counts as pending
 # for 300 seconds after the anchor: the latest of the head's Veria suite (or,
 # without one, the head's earliest suite), the PR's creation, and the latest
 # ready-for-review event. After that it is not_started, with a warning and no
@@ -153,23 +159,21 @@ def is_veria_comment: .login == VERIA_LOGIN and .type == "Bot";
 # so text that Markdown shows as code or as a comment cannot complete the review.
 # The section opens at the first line that is exactly "### Reviews" at column 0.
 # It holds blank lines and lines that start with "- [" or "* [" at column 0. Any
-# other line ends it, and no later heading opens another. A line whose first
-# characters after any indentation are three backticks or tildes makes the result
-# null, wherever it is.
+# other line ends it, and no later heading opens another.
 def veria_line_done($head):
-  [ (.body // "") | splits("\r?\n") ] as $lines
-  | if any($lines[]; test("^\\s*(```|~~~)")) then null else
-      [ foreach $lines[] as $text ("before";
-          if . == "before" then (if $text | test("^### Reviews\\s*$") then "open" else . end)
-          elif . == "open" and ($text | test("^\\s*$|^[-*] \\[")) then .
-          else "ended" end;
-          select(. == "open") | $text)
-        | capture("^[-*] \\[[^\\]]*\\]\\((?<url>[^)]*)\\)(?<status>.*)$")
-        | select(.url | endswith("/commits/\($head)"))
-        | .status | select(test("[[:alnum:]]"))
-        | test("in progress"; "i") | not ]
-      | if length == 0 then null else all end
-    end;
+  [ foreach ((.body // "") | splits("\r?\n")) as $text ("before";
+      if . == "before" then (if $text | test("^### Reviews\\s*$") then "open" else . end)
+      elif . == "open" and ($text | test("^\\s*$|^[-*] \\[")) then .
+      else "ended" end;
+      select(. == "open") | $text)
+    | capture("^[-*] \\[[^\\]]*\\]\\((?<url>[^)]*)\\)(?<status>.*)$")
+    | select(.url | endswith("/commits/\($head)"))
+    | .status | select(test("[[:alnum:]]"))
+    | test("in progress"; "i") | not ]
+  | if length == 0 then null else all end;
+
+def holds_code_block_or_html:
+  (.body // "") | test("(^|[\\r\\n])\\s*(```|~~~)|<!--|<pre"; "i");
 
 def veria($in; $head):
   ($in.veria_repo // null) as $repo
@@ -179,6 +183,7 @@ def veria($in; $head):
   | [ $veria_suites[] | .checkRuns.nodes[]? | select(.name == VERIA_CHECK) ] as $runs
   | ([ $in.comments[]? | select(is_veria_comment) ] | max_by(.updated_at)) as $comment
   | ($comment | veria_line_done($head)) as $line_done
+  | ($comment | holds_code_block_or_html) as $unreadable
   | (any($repo.pullRequests.nodes[]?.commits.nodes[]?.commit.checkSuites.nodes[]?;
          (.checkRuns.totalCount // 0) > 0)
      or ($runs | length) > 0 or $comment != null) as $uses_veria
@@ -191,8 +196,8 @@ def veria($in; $head):
   | ([ $suite_at, $pr.createdAt, $pr.timelineItems.nodes[0].createdAt? ] | map(select(. != null)) | max) as $anchor
   | if $reason != null then {state: "not_applicable", since: null}
     elif $commit.oid != $head then {state: "pending", since: null}
-    elif $line_done == true then {state: "done", since: null}
-    elif $line_done == false or ($runs | length) > 0 then
+    elif $line_done == true and ($unreadable | not) then {state: "done", since: null}
+    elif $unreadable or $line_done == false or ($runs | length) > 0 then
       {state: "pending", since: ([ $runs[].startedAt ] | max)}
     elif $suite_at == null then {state: "pending", since: null}
     elif ($in.now | fromdateiso8601) - ($anchor | fromdateiso8601) <= VERIA_GRACE_SECONDS then

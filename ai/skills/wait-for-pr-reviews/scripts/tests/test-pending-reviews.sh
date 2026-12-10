@@ -809,7 +809,7 @@ assert "a done head line under ### Reviews with CRLF line endings -> done" \
     '.veria.state' "done"
 
 # The head's line counts only in the first "### Reviews" section, and only at column 0. The section
-# holds blank lines and list lines. Any other line ends it, and a fence line anywhere hides every line.
+# holds blank lines and list lines. Any other line ends it.
 OLD_DONE="$(veria_line "${OTHER_SHA}" "1 new issue")"
 
 # assert_body '<description>' '<expected veria.state>' '<body line>'...
@@ -875,6 +875,38 @@ assert_body "a done head line under ### Reviews after a fenced block that closed
     "### PR overview" "" '```js' "const a = 1" '```' "" "### Reviews" "" "${HEAD_DONE}"
 assert_body "a done head line followed by a fence line -> pending" pending \
     "### Reviews" "" "${HEAD_DONE}" "" '~~~' "text" '~~~'
+
+# A comment that holds a code fence line, "<!--", or "<pre" can show Markdown that the line scan
+# does not model, so Veria stays pending whatever the scan, the runs, and the grace window say.
+assert_body "a <!-- block holding ### Reviews and a done head line above the real section in progress -> pending" pending \
+    "<!--" "### Reviews" "" "${HEAD_DONE}" "-->" "" "### Reviews" "" "${HEAD_IN_PROGRESS}"
+assert_body "a <!-- that opens on a line with other text, above the real section in progress -> pending" pending \
+    "Overview <!-- ### Reviews" "" "### Reviews" "" "${HEAD_DONE}" "-->" "" "### Reviews" "" "${HEAD_IN_PROGRESS}"
+assert_body "a <pre> block holding ### Reviews and a done head line above the real section in progress -> pending" pending \
+    "<pre>" "### Reviews" "" "${HEAD_DONE}" "</pre>" "" "### Reviews" "" "${HEAD_IN_PROGRESS}"
+assert_body "the same block in an uppercase <PRE> with an attribute -> pending" pending \
+    '<PRE lang="markdown">' "### Reviews" "" "${HEAD_DONE}" "</PRE>" "" "### Reviews" "" "${HEAD_IN_PROGRESS}"
+
+# assert_unreadable_without_run '<description>' '<body line>'... -> pending with no warning, 20 minutes after the anchor
+assert_unreadable_without_run() {
+    local description="$1"
+    shift
+    assert "${description}" \
+        "$(with_veria "$(veria_suites)" "$(jq -c -n --argjson c "$(comments_json "$(veria_comment "$(printf '%s\n' "$@")")")" \
+            '$c + {now: "2026-08-12T10:20:00Z"}')")" \
+        "[.veria.state, (${VERIA_ENTRY} | .since), (.warnings | length)]" '["pending",null,0]'
+}
+
+assert_unreadable_without_run "no run, head line 'In progress' above a fenced block, 20 minutes after the anchor -> pending" \
+    "### Reviews" "" "${HEAD_IN_PROGRESS}" "" '```' "example" '```'
+assert_unreadable_without_run "no run, head line 'In progress' above a ~~~ fence indented two spaces, 20 minutes after the anchor -> pending" \
+    "### Reviews" "" "${HEAD_IN_PROGRESS}" "" '  ~~~' "example" '  ~~~'
+assert_unreadable_without_run "no run, a done head line above a fenced block, 20 minutes after the anchor -> pending" \
+    "### Reviews" "" "${HEAD_DONE}" "" '```' "example" '```'
+assert_unreadable_without_run "no run, only another commit's line and a <!-- marker, 20 minutes after the anchor -> pending" \
+    "### Reviews" "" "${OLD_DONE}" "" "<!-- marker -->"
+assert_unreadable_without_run "no run, only another commit's line and a <pre> block, 20 minutes after the anchor -> pending" \
+    "### Reviews" "" "${OLD_DONE}" "" "<pre>text</pre>"
 
 assert "a run with Veria's name in another app's suite is not Veria's run" \
     "$(with_veria "$(jq -c -n --argjson a "$(suite 15368 "${V_SUITE}" "${HEAD_RUN}")" '{suites: [$a]}')" '{"now": "2026-08-12T10:06:00Z"}')" \
