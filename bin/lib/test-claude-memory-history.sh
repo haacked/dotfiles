@@ -35,13 +35,12 @@ esac
 STUB
 # A hook that fails. It stands in for a global or system config whose hooks a snapshot must not run.
 # update-ref runs the reference-transaction hook, the only hook a snapshot can reach.
-cat >"$STUBS/fail" <<'STUB'
+mkdir -p "$STUBS/hooks"
+cat >"$STUBS/hooks/reference-transaction" <<'STUB'
 #!/bin/bash
 echo "unexpected call: $0 $*" >&2
 exit 1
 STUB
-mkdir -p "$STUBS/hooks"
-cp "$STUBS/fail" "$STUBS/hooks/reference-transaction"
 # git: runs the real git, except that $GIT_STUB_MODE changes one step of a snapshot.
 #   touch-memory: update-index changes a memory file and fails, as a session writing during the read would.
 #   rewrite-memory: update-index succeeds, then a memory file changes, as a rewrite after git's lstat would.
@@ -63,7 +62,7 @@ case "$GIT_STUB_MODE $*" in
 esac
 exec "$REAL_GIT" "$@"
 STUB
-chmod +x "$STUBS"/launchctl "$STUBS"/fail "$STUBS"/hooks/* "$STUBS"/git-stub/git
+chmod +x "$STUBS"/launchctl "$STUBS"/hooks/* "$STUBS"/git-stub/git
 
 # Builds a fake HOME named $1 whose projects folder holds memory, transcripts, tool results, and Finder
 # litter, plus a git config that runs a failing hook. The script must ignore it as both global and system config.
@@ -138,7 +137,7 @@ assert_not "creates no folder" test -e "$PROJECTS"
 echo "init: refuses a repo it did not create"
 setup foreign
 g -c core.hooksPath=/dev/null init -q
-g -c commit.gpgSign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m foreign
+g -c core.hooksPath=/dev/null commit -q --allow-empty -m foreign
 run init
 check_eq "init fails" "$STATUS" 1
 check_eq "changes no config" "$(g config --local --get user.name || true)" ""

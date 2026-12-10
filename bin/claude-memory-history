@@ -22,7 +22,7 @@ MEMORY_PATHSPEC=':(glob)*/memory/**'
 
 # Git would otherwise act on whatever repository these name.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
-# The global config signs commits with a key that can prompt, and its hooks are meant for code repositories.
+# The global config's hooks are meant for code repositories.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 usage() {
