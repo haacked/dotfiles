@@ -33,35 +33,35 @@ case "$1" in
   bootstrap) basename "$3" .plist >>"$STUB_STATE/loaded" ;;
 esac
 STUB
-# A signing program and hooks that fail. They stand in for a global config that would prompt or block.
+# A signing program and a hook that fail. They stand in for a global config that would prompt or block.
+# update-ref runs the reference-transaction hook, the only hook a snapshot can reach.
 cat >"$STUBS/fail" <<'STUB'
 #!/bin/bash
 echo "unexpected call: $0 $*" >&2
 exit 1
 STUB
 mkdir -p "$STUBS/hooks"
-for hook in pre-commit prepare-commit-msg commit-msg post-commit; do
-  cp "$STUBS/fail" "$STUBS/hooks/$hook"
-done
+cp "$STUBS/fail" "$STUBS/hooks/reference-transaction"
 # git: runs the real git, except that $GIT_STUB_MODE changes one step of a snapshot.
 #   touch-memory: update-index changes a memory file and fails, as a session writing during the read would.
 #   move-head: update-ref first moves HEAD, as a git command run by hand during the snapshot would.
 mkdir -p "$STUBS/git-stub"
-cat >"$STUBS/git-stub/git" <<STUB
+REAL_GIT=$(command -v git)
+export REAL_GIT
+cat >"$STUBS/git-stub/git" <<'STUB'
 #!/bin/bash
-real=$(command -v git)
-case "\$GIT_STUB_MODE \$*" in
-  touch-memory*update-index*) touch "\$PROJECTS/-repo/memory/fact.md"; exit 128 ;;
+case "$GIT_STUB_MODE $*" in
+  touch-memory*update-index*) touch "$PROJECTS/-repo/memory/fact.md"; exit 128 ;;
   move-head*update-ref*)
-    moved=\$("\$real" -C "\$PROJECTS" commit-tree -p HEAD -m moved "\$("\$real" -C "\$PROJECTS" rev-parse HEAD^{tree})")
-    "\$real" -C "\$PROJECTS" update-ref HEAD "\$moved" ;;
+    moved=$("$REAL_GIT" -C "$PROJECTS" commit-tree -p HEAD -m moved "$("$REAL_GIT" -C "$PROJECTS" rev-parse 'HEAD^{tree}')")
+    "$REAL_GIT" -C "$PROJECTS" update-ref HEAD "$moved" ;;
 esac
-exec "\$real" "\$@"
+exec "$REAL_GIT" "$@"
 STUB
 chmod +x "$STUBS"/launchctl "$STUBS"/fail "$STUBS"/hooks/* "$STUBS"/git-stub/git
 
 # Builds a fake HOME named $1 whose projects folder holds memory, transcripts, tool results, and Finder
-# litter, plus a global git config that signs every commit and runs failing hooks.
+# litter, plus a global git config that signs every commit and runs a failing hook.
 setup() {
   FAKE_HOME="$TESTTMP/home-$1"
   PROJECTS="$FAKE_HOME/.claude/projects"
@@ -139,7 +139,7 @@ assert_not "creates no folder" test -e "$PROJECTS"
 
 echo "init: refuses a repo it did not create"
 setup foreign
-g init -q
+g -c core.hooksPath=/dev/null init -q
 g -c commit.gpgSign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m foreign
 run init
 check_eq "init fails" "$STATUS" 1
@@ -157,7 +157,7 @@ assert_not "creates no repo" test -e "$PROJECTS/.git"
 
 echo "snapshot: does not write to an enclosing repo"
 setup enclosing
-HOME="$FAKE_HOME" git -C "$FAKE_HOME" init -q
+HOME="$FAKE_HOME" git -C "$FAKE_HOME" -c core.hooksPath=/dev/null init -q
 HOME="$FAKE_HOME" git -C "$FAKE_HOME" config claude-memory-history.managed true
 run snapshot
 check_eq "snapshot fails" "$STATUS" 1
@@ -212,18 +212,16 @@ check_eq "new commit" "$(commit_count)" 2
 assert "says it committed" grep -q "Committed" <<<"$OUT"
 assert "leaves the lock in place" test -e "$PROJECTS/.git/index.lock"
 
-echo "snapshot: skips while another git command holds a ref lock"
+echo "snapshot: waits for another git command to release a ref lock"
 setup reflock
 run init
 echo "new" >"$PROJECTS/-repo/memory/new.md"
 : >"$PROJECTS/.git/refs/heads/main.lock"
+(sleep 1 && rm "$PROJECTS/.git/refs/heads/main.lock") &
 run snapshot
+wait
 check_eq "snapshot exits 0" "$STATUS" 0
-assert "says it skipped" grep -q "Skipped" <<<"$OUT"
-check_eq "no new commit" "$(commit_count)" 1
-rm "$PROJECTS/.git/refs/heads/main.lock"
-run snapshot
-check_eq "next run commits" "$(commit_count)" 2
+check_eq "new commit" "$(commit_count)" 2
 
 echo "snapshot: fails on a stale ref lock"
 setup stale
