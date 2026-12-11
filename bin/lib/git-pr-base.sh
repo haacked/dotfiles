@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
-# git-pr-base.sh - Resolve the base branch a PR from HEAD targets (stack-aware)
+# git-pr-base.sh - Resolve the base branch a PR from a branch targets (stack-aware)
 #
 # Source this file to get the resolution function:
 #   source "${SCRIPT_DIR}/lib/git-pr-base.sh"
 #   eval "$(get_pr_base)"
 #
 # Or run directly:
-#   eval "$(path/to/git-pr-base.sh [--parent <ref>])"
+#   eval "$(path/to/git-pr-base.sh [--branch <name>] [--parent <ref>])"
+#
+# --branch names the local branch to resolve. It defaults to the checked-out
+# branch. A caller that acts on a branch it read earlier passes that branch.
+# The answer then belongs to that branch even when a checkout changes HEAD
+# while the helper runs.
+# The helper fails and prints nothing when refs/heads/<name> does not exist.
 #
 # Prints eval-safe KEY=VALUE assignments on stdout, and nothing on failure, so
 # an eval of the output is a no-op and the caller's empty-var check fires:
@@ -20,7 +26,7 @@
 #   DEFAULT   repo default branch (bare name)
 #   NOTES     empty when resolution was clean; otherwise '; '-joined notes on
 #             everything that degraded it (GitHub unreachable, a recorded
-#             parent ignored, a stacked base no longer an ancestor of HEAD).
+#             parent ignored, a stacked base no longer an ancestor of the branch).
 #             History-rewriting callers should treat non-empty NOTES as a
 #             prompt to confirm the range. Notes are mirrored on stderr.
 #
@@ -40,7 +46,7 @@
 # pick another PR when both names have one.
 # An open PR's base is what GitHub actually diffs and merges against, so it
 # only has to resolve to a local ref. A config candidate must also strictly
-# narrow `git merge-base HEAD <ref>` beyond the default branch, which rejects
+# narrow `git merge-base <branch> <ref>` beyond the default branch, which rejects
 # rewritten or stale parents; rejected candidates fall through to the next
 # source. An explicit --parent is honored as given but must resolve to a ref.
 #
@@ -78,24 +84,12 @@ _pr_base_has_owned_pr() {
   [ -n "${1%%$'\t'*}" ] && [ "${1##*$'\t'}" != other ]
 }
 
-# Prints $1 as one word that bash and zsh both parse back to $1. Callers run
-# the commands that notes name. A branch name can hold shell syntax.
-_pr_base_shell_word() {
-  local sq="'" esc="'\\''"
-  case "$1" in
-    '' | *[!A-Za-z0-9._/-]*) printf "'%s'" "${1//$sq/$esc}" ;;
-    *) printf '%s' "$1" ;;
-  esac
-}
-
-# Prints the command that fetches origin's branch $1 into its tracking ref.
-# The source is a full ref, because git reads a "+" at the start of a refspec
-# as its force flag and then fetches the branch that the rest names.
-_pr_base_fetch_command() {
-  local quoted=""
-  quoted=$(_pr_base_shell_word "$1")
-  printf 'git fetch origin refs/heads/%s:refs/remotes/origin/%s' "$quoted" "$quoted"
-}
+# git fetch matches a refspec source such as refs/heads/<name> against other
+# refs on origin when origin has no branch <name>. A glob refspec maps each
+# refs/heads/<name> on origin to origin/<name> by its exact name. The hint
+# names the glob itself. A clone whose remote.origin.fetch names fewer branches
+# then also gets the tracking ref.
+_pr_base_fetch_hint='git fetch origin "+refs/heads/*:refs/remotes/origin/*"'
 
 # Prints the lowercased "<owner>/<name>" of the repository that a push to
 # origin reaches, read from origin's push URL. A PR's head branch is in that
@@ -136,14 +130,14 @@ _pr_base_note() {
 }
 
 # True when <ref> strictly narrows history beyond <default ref>: its
-# merge-base with HEAD must be a strict descendant of the default's. Equal
+# merge-base with <tip> must be a strict descendant of the default's. Equal
 # merge-bases mean a rewritten or stale parent; an older one means a parent
 # forked from older trunk, which would widen the range past trunk itself.
 # Treats an undeterminable merge-base as narrowing (nothing to compare).
 _pr_base_narrows() {
-  local ref="$1" default_ref="$2" mb_c="" mb_d=""
-  mb_c=$(git merge-base HEAD "$ref" 2>/dev/null) || mb_c=""
-  mb_d=$(git merge-base HEAD "$default_ref" 2>/dev/null) || mb_d=""
+  local ref="$1" default_ref="$2" tip="$3" mb_c="" mb_d=""
+  mb_c=$(git merge-base "$tip" "$ref" 2>/dev/null) || mb_c=""
+  mb_d=$(git merge-base "$tip" "$default_ref" 2>/dev/null) || mb_d=""
   if [ -z "$mb_c" ] || [ -z "$mb_d" ]; then
     return 0
   fi
@@ -154,9 +148,10 @@ _pr_base_narrows() {
 # diffable ref and returns 0 on acceptance; records a note and returns 1 on
 # rejection. Candidates may be spelled with an origin/ prefix; comparison and
 # resolution use the bare name. Runs unsubshelled so its notes reach NOTES.
-# Args: $1 = candidate, $2 = current branch, $3 = default name, $4 = default ref
+# Args: $1 = candidate, $2 = current branch, $3 = default name, $4 = default ref,
+#       $5 = the branch's full ref
 _pr_base_vet() {
-  local candidate="${1#origin/}" branch="$2" default="$3" default_ref="$4"
+  local candidate="${1#origin/}" branch="$2" default="$3" default_ref="$4" tip="$5"
   if [ "$candidate" = "$branch" ]; then
     _pr_base_note "ignoring recorded parent '$candidate' (it is the current branch)"
     return 1
@@ -167,29 +162,35 @@ _pr_base_vet() {
   fi
   vet_ref=$(_pr_base_resolve_ref "$candidate")
   if [ -z "$vet_ref" ]; then
-    _pr_base_note "ignoring recorded parent '$candidate' (no such ref; try '$(_pr_base_fetch_command "$candidate")')"
+    _pr_base_note "ignoring recorded parent '$candidate' (no such ref; try '$_pr_base_fetch_hint')"
     return 1
   fi
-  if ! _pr_base_narrows "$vet_ref" "$default_ref"; then
+  if ! _pr_base_narrows "$vet_ref" "$default_ref" "$tip"; then
     _pr_base_note "ignoring recorded parent '$candidate' (does not narrow history beyond '$default'; rewritten or stale?)"
     return 1
   fi
 }
 
 get_pr_base() {
-  local override="" deadline="${GIT_PR_BASE_TIMEOUT:-5}"
+  local override="" branch="" opt="" val="" deadline="${GIT_PR_BASE_TIMEOUT:-5}"
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --parent | --parent=*)
-        if [ "$1" = "--parent" ]; then
-          override="${2:-}"
+      --branch | --branch=* | --parent | --parent=*)
+        opt="${1%%=*}"
+        if [ "$1" = "$opt" ]; then
+          val="${2:-}"
           shift
         else
-          override="${1#--parent=}"
+          val="${1#*=}"
         fi
-        if [ -z "$override" ]; then
-          echo "git-pr-base: --parent requires a value (e.g. --parent main)" >&2
+        if [ -z "$val" ]; then
+          echo "git-pr-base: $opt requires a value" >&2
           return 2
+        fi
+        if [ "$opt" = --branch ]; then
+          branch="$val"
+        else
+          override="$val"
         fi
         shift
         ;;
@@ -200,15 +201,25 @@ get_pr_base() {
     esac
   done
 
-  local default="" default_ref="" branch="" base="" ref="" source="" pr="" pr_head="" notes="" vet_ref="" cfg_parent=""
+  if [ -n "$branch" ]; then
+    # rev-parse would also accept a revision expression such as <name>~1.
+    if ! git show-ref --verify --quiet "refs/heads/$branch"; then
+      echo "git-pr-base: --branch '$branch' is not a local branch" >&2
+      return 1
+    fi
+  else
+    # `git symbolic-ref --short HEAD` prints heads/<name> when a tag has the
+    # branch's name.
+    branch=$(git branch --show-current 2>/dev/null) || branch=""
+  fi
+
+  local default="" default_ref="" tip="HEAD" base="" ref="" source="" pr="" pr_head="" notes="" vet_ref="" cfg_parent=""
   default=$(run_bounded "$deadline" get_default_branch) || default=""
   [ -z "$default" ] && default="main"
   default_ref=$(_pr_base_resolve_ref "$default")
   default_ref="${default_ref:-$default}"
-  # `git symbolic-ref --short HEAD` prints heads/<name> when a tag has the
-  # branch's name.
-  branch=$(git branch --show-current 2>/dev/null) || branch=""
   if [ -n "$branch" ]; then
+    tip="refs/heads/$branch"
     cfg_parent=$(git config --get "branch.$branch.parent" 2>/dev/null) || cfg_parent=""
   fi
 
@@ -228,7 +239,7 @@ get_pr_base() {
     fi
     base="$override"
     source="override"
-    if [ "${override#origin/}" != "$default" ] && ! _pr_base_narrows "$ref" "$default_ref"; then
+    if [ "${override#origin/}" != "$default" ] && ! _pr_base_narrows "$ref" "$default_ref" "$tip"; then
       echo "git-pr-base: note: '$override' does not narrow history beyond '$default'; proceeding as instructed" >&2
     fi
   fi
@@ -283,7 +294,7 @@ get_pr_base() {
             _pr_base_note "found open PR #$pr through the upstream branch '$pr_head', not '$branch'; confirm origin/$pr_head is this branch's PR branch and not a branch it was created from"
           fi
         else
-          _pr_base_note "open PR targets '$pr_base' but no local ref matches; run '$(_pr_base_fetch_command "$pr_base")' and retry"
+          _pr_base_note "open PR targets '$pr_base' but no local ref matches; run '$_pr_base_fetch_hint' and retry"
         fi
       fi
     fi
@@ -291,7 +302,7 @@ get_pr_base() {
 
   # 3. branch.<name>.parent, set by hand or left by older gt versions.
   if [ -z "$base" ] && [ -n "$cfg_parent" ]; then
-    if _pr_base_vet "$cfg_parent" "$branch" "$default" "$default_ref"; then
+    if _pr_base_vet "$cfg_parent" "$branch" "$default" "$default_ref" "$tip"; then
       base="$cfg_parent"
       ref="$vet_ref"
       source="config"
@@ -308,8 +319,8 @@ get_pr_base() {
   # BASE is always the bare branch name; candidates may arrive origin/-prefixed.
   base="${base#origin/}"
 
-  if [ "$base" != "$default" ] && ! git merge-base --is-ancestor "$ref" HEAD 2>/dev/null; then
-    _pr_base_note "note: '$ref' is not an ancestor of HEAD; the base may have been rewritten or advanced since this branch was cut (rebase needed?)"
+  if [ "$base" != "$default" ] && ! git merge-base --is-ancestor "$ref" "$tip" 2>/dev/null; then
+    _pr_base_note "note: '$ref' is not an ancestor of '${branch:-HEAD}'; the base may have been rewritten or advanced since this branch was cut (rebase needed?)"
   fi
 
   if [ "$source" != "default" ]; then
