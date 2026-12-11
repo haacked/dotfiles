@@ -124,11 +124,10 @@ If the push is rejected, report git's message and **stop**. Do not retry with a 
 git log --oneline "$REF"..HEAD
 ```
 
-Summarize the strategy and its reason, what `squash` and `resolve-conflicts` changed, and the push result. When `STACKED_PRS` is non-empty, list each stacked PR with its author and the branch it targets, then add one of these, and give no commands:
+Summarize the strategy and its reason, what `squash` and `resolve-conflicts` changed, and the push result. When `STACKED_PRS` is non-empty, list each stacked PR with its author and the branch it targets, then add the first of these that applies, and give no commands:
 
 - `UNCLEAR` says that `gh` and origin name different repositories, or that the two could not be compared: say that the stacked PRs may belong to another repository, and give no shas and no restack advice.
 - The strategy was merge: say only that the merge did not rewrite the commits the stacked PRs are built on. Do not say that the stacked PRs need no change, because the merged base can conflict with one.
-- The strategy was squash or rebase, and `REMOTE_SHA` is empty or `git merge-base --is-ancestor "$REMOTE_SHA" HEAD` succeeds: say that the commits already on origin were not rewritten, and that commits of this branch that were never pushed may have been. Give the new tip (`git rev-parse HEAD`), and say that the author of a level 1 PR that holds a rewritten commit may need to restack it onto the new tip, followed by the PRs stacked on that one. Do not say that the stacked PRs need no change.
-- Otherwise: say that this branch's tip on origin moved from `REMOTE_SHA` to the new tip (`git rev-parse HEAD`), that the commits between the base and the old tip were rewritten, and that the author of each level 1 PR may need to restack it onto the new tip, followed by the PRs stacked on that one. Give the two shas, and for a deeper PR its `parent_sha` when it is not `-`, as the tip its parent had on origin at Step 1. Do not say which commit a PR was built on.
+- The strategy was squash or rebase: give `REMOTE_SHA` as this branch's tip on origin at Step 1, or say that Step 1 found no tip for this branch on origin when `REMOTE_SHA` is empty. Give the new tip (`git rev-parse HEAD`). For each stacked PR, give its `parent` and its `parent_sha` as the tip that branch had on origin at Step 1, or "unknown" when `parent_sha` is `-`. Say that a squash or rebase can replace commits that the stacked PRs are built on, so their authors may need to restack them. Do not say which commits were replaced or kept, which commit a PR was built on, or that the stacked PRs need no change.
 
 After a squash or rebase, leave out of the restack advice a PR whose `cross_repo` is `false` and whose branch is `$BASE` or `$DEFAULT`.

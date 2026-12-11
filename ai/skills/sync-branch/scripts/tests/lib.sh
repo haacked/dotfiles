@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Sourced by the sync-branch test suite after it sets TESTTMP. It defines the
 # assertions and git fixtures the suite uses. It also writes a gh stub to
-# ${TESTTMP}/bin and puts that directory first on PATH.
+# ${TESTTMP}/bin and puts that directory first on PATH. An ssh stub in the same
+# directory appends its arguments to SSH_CALLS, which defaults to
+# ${TESTTMP}/ssh-calls, and exits 1. No ssh call reaches a network.
 #
 # The stub answers:
 #   gh repo view                   STUB_ORG (default acme)
@@ -68,6 +70,12 @@ case "$cmd" in
 esac
 STUB
 chmod +x "${TESTTMP}/bin/gh"
+cat > "${TESTTMP}/bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"${SSH_CALLS:-$(dirname "$0")/../ssh-calls}"
+exit 1
+STUB
+chmod +x "${TESTTMP}/bin/ssh"
 export PATH="${TESTTMP}/bin:${PATH}"
 export STUB_CHILDREN_DIR="${TESTTMP}/children"
 export STUB_TEAM_MEMBERS="alice carol"
@@ -75,6 +83,7 @@ export GITHUB_ACCOUNTS_FILE="${TESTTMP}/accounts.tsv"
 # Git prefers GIT_SSH_COMMAND to core.sshCommand and GIT_SSH, so an ssh command
 # that the suite inherits never runs.
 export GIT_SSH_COMMAND=false
+unset SSH_CALLS
 
 # stub_children <base> <json> -> makes `gh pr list --base <base>` print <json>.
 stub_children() {

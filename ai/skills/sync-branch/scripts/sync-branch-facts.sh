@@ -194,51 +194,65 @@ fi
 # Lists open PRs stacked on this branch, breadth first, one row per PR. The
 # columns are documented at the top of this file.
 stacked="" stacked_prs=""
-declare -A visited=(["$branch"]=1)
 # A parent tip read from origin says nothing about a PR that gh lists from
 # another repository, so no row gets one then.
 first_parent_sha="${remote_sha:--}"
 [[ -z "$repo_problem" ]] || first_parent_sha="-"
-queue=("1"$'\t'"$branch"$'\t'"$first_parent_sha")
-while ((${#queue[@]})); do
-    IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
-    queue=("${queue[@]:1}")
-    # Only output that is one JSON array of PRs with a number, a head, and a
-    # fork flag says which PRs exist. jq's .[] prints no rows for no input and
-    # for an empty object, which would read as "no PRs". A command substitution
-    # drops NUL bytes, and jq 1.7 accepts some. tr turns each one into a byte
-    # that every jq rejects.
-    if ! children=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit "$PR_LIST_LIMIT" \
-        --json number,headRefName,author,isCrossRepository 2>/dev/null | tr '\0' '\1' |
-        jq -rs 'if length == 1 and (.[0] | type) == "array" then .[0][] else error("not one list") end
-            | if (.number | type) == "number" and (.headRefName | type) == "string" and .headRefName != "" and (.isCrossRepository | type) == "boolean" then . else error("incomplete PR") end
-            | [.number, .headRefName, (.author.login // "" | if . == "" then "-" else . end), .isCrossRepository] | @tsv'); then
-        note "could not list the PRs stacked on $parent"
-        continue
-    fi
-    [[ -n "$children" ]] || continue
-    if ((level > MAX_STACK_DEPTH)); then
-        note "PRs are stacked more than $MAX_STACK_DEPTH levels above $branch; those above $parent were not checked"
-        continue
-    fi
-    [[ "$parent_sha" != - || "$level" == 1 || -n "$repo_problem" ]] ||
-        note "could not read the tip of $parent on origin, so the PRs stacked on it have no old parent tip"
-    (($(wc -l <<<"$children") < PR_LIST_LIMIT)) || note "$parent has $PR_LIST_LIMIT or more stacked PRs; only the first $PR_LIST_LIMIT were checked"
-    while IFS=$'\t' read -r number head author cross_repo; do
-        [[ "$cross_repo" != false || "$head" != "$branch" ]] || continue
-        stacked+="$level"$'\t'"$number"$'\t'"$head"$'\t'"$parent"$'\t'"$parent_sha"$'\t'"$author"$'\t'"$cross_repo"$'\n'
-        stacked_prs+="${stacked_prs:+, }#$number"
-        # A fork's branch name means nothing on origin. A PR from the default
-        # branch would list every PR in the repo as its child. A head that
-        # was searched once is not searched again, which also stops a cycle.
-        if [[ "$cross_repo" == false && "$head" != "$base" && "$head" != "$default" && -z "${visited[$head]:-}" ]]; then
-            visited[$head]=1
-            head_sha=""
-            [[ -n "$repo_problem" ]] || head_sha=$(origin_tip "$head") || head_sha=""
-            queue+=("$((level + 1))"$'\t'"$head"$'\t'"${head_sha:--}")
+# The walk runs in the C locale, because macOS tr and a bash array key fail on
+# UTF-8 bytes in another multibyte locale, such as ja_JP.eucJP. The locale is
+# local to the function, because printf %q escapes every non-ASCII byte in the
+# C locale. -x exports it to gh, tr, and jq when the caller did not export
+# LC_ALL.
+walk_stack() {
+    local -x LC_ALL=C
+    local -A visited
+    visited[$branch]=1
+    queue=("1"$'\t'"$branch"$'\t'"$first_parent_sha")
+    while ((${#queue[@]})); do
+        IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
+        queue=("${queue[@]:1}")
+        # Only output that is one JSON array of PRs with a number, a head, and a
+        # fork flag says which PRs exist. jq's .[] prints no rows for no input and
+        # for an empty object, which would read as "no PRs". A command substitution
+        # drops NUL bytes, and jq 1.7 accepts some. tr turns each one into a byte
+        # that every jq rejects. jq accepts numbers such as NaN, which @tsv prints
+        # as an empty column, and @tsv rewrites characters that no branch name
+        # or login holds, such as a tab. So each column is checked as the text
+        # that the loop below reads.
+        if ! children=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit "$PR_LIST_LIMIT" \
+            --json number,headRefName,author,isCrossRepository 2>/dev/null | tr '\0' '\1' |
+            jq -rs 'if length == 1 and (.[0] | type) == "array" then .[0][] else error("not one list") end
+                | if (.number | type) == "number" and (.headRefName | type) == "string" and (.isCrossRepository | type) == "boolean" then . else error("incomplete PR") end
+                | [(.number | tostring), .headRefName, (.author.login // "" | if . == "" then "-" else . end), (.isCrossRepository | tostring)]
+                | if (.[0] | test("^[1-9][0-9]*$")) and all(.[]; type == "string" and . != "" and ([.] | @tsv) == .) then @tsv else error("incomplete PR") end'); then
+            note "could not list the PRs stacked on $parent"
+            continue
         fi
-    done <<<"$children"
-done
+        [[ -n "$children" ]] || continue
+        if ((level > MAX_STACK_DEPTH)); then
+            note "PRs are stacked more than $MAX_STACK_DEPTH levels above $branch; those above $parent were not checked"
+            continue
+        fi
+        [[ "$parent_sha" != - || "$level" == 1 || -n "$repo_problem" ]] ||
+            note "could not read the tip of $parent on origin, so the PRs stacked on it have no old parent tip"
+        (($(wc -l <<<"$children") < PR_LIST_LIMIT)) || note "$parent has $PR_LIST_LIMIT or more stacked PRs; only the first $PR_LIST_LIMIT were checked"
+        while IFS=$'\t' read -r number head author cross_repo; do
+            [[ "$cross_repo" != false || "$head" != "$branch" ]] || continue
+            stacked+="$level"$'\t'"$number"$'\t'"$head"$'\t'"$parent"$'\t'"$parent_sha"$'\t'"$author"$'\t'"$cross_repo"$'\n'
+            stacked_prs+="${stacked_prs:+, }#$number"
+            # A fork's branch name means nothing on origin. A PR from the default
+            # branch would list every PR in the repo as its child. A head that
+            # was searched once is not searched again, which also stops a cycle.
+            if [[ "$cross_repo" == false && "$head" != "$base" && "$head" != "$default" && -z "${visited[$head]:-}" ]]; then
+                visited[$head]=1
+                head_sha=""
+                [[ -n "$repo_problem" ]] || head_sha=$(origin_tip "$head") || head_sha=""
+                queue+=("$((level + 1))"$'\t'"$head"$'\t'"${head_sha:--}")
+            fi
+        done <<<"$children"
+    done
+}
+walk_stack
 stacked="${stacked%$'\n'}"
 
 if [[ -n "$reviewers" ]]; then

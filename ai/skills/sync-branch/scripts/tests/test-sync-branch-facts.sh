@@ -63,13 +63,15 @@ stacked_rows_for() {
 }
 
 # facts [args...] -> runs the script and evals its output. It sets rc and err.
-# The arguments default to origin/main main main.
+# The arguments default to origin/main main main. facts_env holds arguments
+# for env, which change the script's environment.
+facts_env=()
 facts() {
     local out args=("$@")
     ((${#args[@]})) || args=(origin/main main main)
     rc=0
     BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR="" STACKED="" STACKED_PRS=""
-    out=$("$FACTS" "${args[@]}" 2>"${TESTTMP}/err") || rc=$?
+    out=$(env "${facts_env[@]}" "$FACTS" "${args[@]}" 2>"${TESTTMP}/err") || rc=$?
     err=$(cat "${TESTTMP}/err")
     eval "$out"
 }
@@ -672,7 +674,8 @@ git+ssh://git@github.invalid/acme/widgets
 ssh+git://git@github.invalid/acme/widgets.git
 ROWS
     repo_check git@work-gh:acme/widgets acme/widgets
-    GIT_SSH_COMMAND="ssh -F /nonexistent" GIT_SSH=/nonexistent STUB_REPO=acme/widgets facts
+    SSH_CALLS="${TESTTMP}/row-ssh-calls" GIT_SSH_COMMAND="${TESTTMP}/bin/ssh -F /nonexistent" STUB_REPO=acme/widgets facts
+    assert_contains "same owner and name under another ssh command: the command ran" "-F /nonexistent" "$(cat "${TESTTMP}/row-ssh-calls" 2>/dev/null)"
     assert_eq "same owner and name under another ssh command: exit 0" 0 "$rc"
     assert_not_contains "same owner and name under another ssh command: no repo note" "$repo_note" "$UNCLEAR"
 
@@ -803,6 +806,28 @@ a list of an empty object|[{}]
 a list of null|[null]
 a PR with no number|[{"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
 a PR whose number is a string|[{"number":"12","headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is NaN|[{"number":NaN,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is 0|[{"number":0,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is -1|[{"number":-1,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is 1.5|[{"number":1.5,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is 1e1000|[{"number":1e1000,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is -1e1000|[{"number":-1e1000,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is null|[{"number":null,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is true|[{"number":true,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is a list|[{"number":[12],"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a whole PR and then a PR whose number is NaN|[{"number":12,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false},{"number":NaN,"headRefName":"other","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose author is NaN|[{"number":12,"headRefName":"child","author":{"login":NaN},"isCrossRepository":false}]
+a PR whose author is a number|[{"number":12,"headRefName":"child","author":{"login":5},"isCrossRepository":false}]
+a PR whose author holds a tab|[{"number":12,"headRefName":"child","author":{"login":"a\tb"},"isCrossRepository":false}]
+a PR whose author is a string|[{"number":12,"headRefName":"child","author":"me","isCrossRepository":false}]
+a PR whose head is a NUL character|[{"number":12,"headRefName":"\u0000","author":{"login":"me"},"isCrossRepository":true}]
+a PR whose head holds a NUL character|[{"number":12,"headRefName":"ch\u0000ild","author":{"login":"me"},"isCrossRepository":true}]
+a PR whose head holds a carriage return|[{"number":12,"headRefName":"a\rb","author":{"login":"me"},"isCrossRepository":true}]
+a PR whose head holds a tab|[{"number":12,"headRefName":"a\tb","author":{"login":"me"},"isCrossRepository":true}]
+a PR whose head is a tab|[{"number":12,"headRefName":"\t","author":{"login":"me"},"isCrossRepository":true}]
+a PR whose head holds a newline|[{"number":12,"headRefName":"a\nb","author":{"login":"me"},"isCrossRepository":true}]
+a PR whose head holds a backslash|[{"number":12,"headRefName":"a\\b","author":{"login":"me"},"isCrossRepository":true}]
+a PR whose head is a number|[{"number":12,"headRefName":7,"author":{"login":"me"},"isCrossRepository":false}]
 a PR with no head|[{"number":12,"author":{"login":"me"},"isCrossRepository":false}]
 a PR with an empty head|[{"number":12,"headRefName":"","author":{"login":"me"},"isCrossRepository":false}]
 a PR with no fork flag|[{"number":12,"headRefName":"child","author":{"login":"me"}}]
@@ -828,6 +853,31 @@ an empty list, a NUL byte, and a list of one|[]\0[{"number":12,"headRefName":"ch
 a list of one, a NUL byte, and text|[{"number":12,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]\0garbage
 a list of one, a newline, and a NUL byte|[{"number":12,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]\n\0
 ROWS
+    local number
+    while read -r number; do
+        stacked_repo
+        stub_children feature "[{\"number\":$number,\"headRefName\":\"child\",\"author\":{\"login\":\"me\"},\"isCrossRepository\":false}]"
+        facts
+        assert_eq "lookup prints a PR whose number is $number: exit 0" 0 "$rc"
+        assert_eq "lookup prints a PR whose number is $number: listed" "#$number" "$STACKED_PRS"
+        assert_eq "lookup prints a PR whose number is $number: its row" "1 $number child feature $REMOTE_SHA me false" "$(tr '\t' ' ' <<<"$STACKED")"
+        assert_eq "lookup prints a PR whose number is $number: clear" "" "$UNCLEAR"
+    done <<'ROWS'
+1
+12
+2147483648
+ROWS
+    # jq 1.6 prints this number in another form, and the lookup then fails.
+    number=12345678901234567890
+    stacked_repo
+    stub_children feature "[{\"number\":$number,\"headRefName\":\"child\",\"author\":{\"login\":\"me\"},\"isCrossRepository\":false}]"
+    facts
+    if [[ -n "$STACKED_PRS" ]]; then
+        assert_eq "lookup prints a PR whose number has 20 digits: listed with the same digits" "#$number" "$STACKED_PRS"
+    else
+        assert_contains "lookup prints a PR whose number has 20 digits: unclear" "could not list the PRs stacked on feature" "$UNCLEAR"
+    fi
+
     stacked_repo
     stub_children feature "[]"
     facts
@@ -838,6 +888,69 @@ ROWS
     assert_eq "lookup prints a list of one: listed" "#12" "$STACKED_PRS"
     assert_eq "lookup prints a list of one: exit 0" 0 "$rc"
     assert_eq "lookup prints a list of one: clear" "" "$UNCLEAR"
+}
+
+# macOS tr and awk fail on UTF-8 bytes in another multibyte locale.
+test_stacked_lookup_reads_the_same_rows_in_every_locale() {
+    stacked_repo
+    commit_as me@example.com "Me Myself" 4
+    child_branch child/日本 feature
+    child_branch 孫 child/日本
+    stub_children feature "[$(pr_row 12 child/日本)]"
+    stub_children child/日本 "[$(pr_row 15 孫)]"
+    local label env_args
+    while IFS='|' read -r label env_args; do
+        read -ra facts_env <<<"$env_args"
+        facts
+        assert_eq "locale $label: exit 0" 0 "$rc"
+        assert_eq "locale $label: both PRs listed" "#12, #15" "$STACKED_PRS"
+        assert_eq "locale $label: strategy" merge "$STRATEGY"
+        assert_eq "locale $label: clear" "" "$UNCLEAR"
+        assert_eq "locale $label: child row" "1 12 child/日本 feature $REMOTE_SHA me false" "$(sed -n 1p <<<"$STACKED" | tr '\t' ' ')"
+        assert_eq "locale $label: grandchild row" "2 15 孫 child/日本 $(origin_sha child/日本) me false" "$(sed -n 2p <<<"$STACKED" | tr '\t' ' ')"
+    done <<'ROWS'
+UTF-8 in LC_ALL|LC_ALL=en_US.UTF-8
+C in LC_ALL|LC_ALL=C
+eucJP in LC_ALL|LC_ALL=ja_JP.eucJP
+eucJP in LANG alone|-u LC_ALL -u LC_CTYPE LANG=ja_JP.eucJP
+eucJP in LC_CTYPE alone|-u LC_ALL LC_CTYPE=ja_JP.eucJP
+SJIS in LC_ALL|LC_ALL=ja_JP.SJIS
+GBK in LC_ALL|LC_ALL=zh_CN.GBK
+Big5 in LC_ALL|LC_ALL=zh_TW.Big5
+ROWS
+    facts_env=()
+}
+
+# The walk's C locale ends with the walk, so printf %q prints the branch as the
+# caller's locale does.
+test_utf8_branch_is_read_and_quoted_in_the_callers_locale() {
+    new_repo
+    git checkout -q -b feat/日本
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin feat/日本
+    stub_children feat/日本 "[$(pr_row 12 child)]"
+    local label env_args
+    while IFS='|' read -r label env_args; do
+        read -ra facts_env <<<"$env_args"
+        facts
+        assert_eq "UTF-8 branch, locale $label: exit 0" 0 "$rc"
+        assert_eq "UTF-8 branch, locale $label: branch" feat/日本 "$BRANCH"
+        assert_eq "UTF-8 branch, locale $label: clear" "" "$UNCLEAR"
+        assert_eq "UTF-8 branch, locale $label: row" "1 12 child feat/日本 $(origin_sha feat/日本) me false" "$(tr '\t' ' ' <<<"$STACKED")"
+        assert_eq "UTF-8 branch, locale $label: branch quoting" \
+            "$(env "${facts_env[@]}" bash -c 'printf "BRANCH=%q\n" "$1"' _ feat/日本)" \
+            "$(env "${facts_env[@]}" "$FACTS" origin/main main main 2>/dev/null | grep '^BRANCH=')"
+    done <<'ROWS'
+UTF-8 in LC_ALL|LC_ALL=en_US.UTF-8
+C in LC_ALL|LC_ALL=C
+eucJP in LC_ALL|LC_ALL=ja_JP.eucJP
+eucJP in LANG alone|-u LC_ALL -u LC_CTYPE LANG=ja_JP.eucJP
+eucJP in LC_CTYPE alone|-u LC_ALL LC_CTYPE=ja_JP.eucJP
+SJIS in LC_ALL|LC_ALL=ja_JP.SJIS
+GBK in LC_ALL|LC_ALL=zh_CN.GBK
+Big5 in LC_ALL|LC_ALL=zh_TW.Big5
+ROWS
+    facts_env=()
 }
 
 # git ls-remote also lists a ref whose name ends with the pattern.
@@ -890,6 +1003,22 @@ test_repo_mismatch_with_children_still_picks_merge() {
     STUB_REPO=acme/widgets facts
     assert_eq "mismatch with children: merge" merge "$STRATEGY"
     assert_contains "mismatch with children: unclear" "$repo_note" "$UNCLEAR"
+}
+
+# lib.sh is sourced again under an environment that names an ssh command in
+# every way git reads one, as a caller of the suite could.
+test_inherited_ssh_command_never_runs() {
+    repo_check git@work-gh:acme/widgets acme/widgets
+    assert_eq "inherited ssh command: the lookup of origin failed" "could not read origin/feature from the remote" "$UNCLEAR"
+    assert_eq "inherited ssh command: no earlier test ran ssh" "" "$(cat "${TESTTMP}/ssh-calls" 2>/dev/null)"
+    git config core.sshCommand "${TESTTMP}/bin/ssh"
+    (
+        export GIT_SSH_COMMAND="${TESTTMP}/bin/ssh" GIT_SSH="${TESTTMP}/bin/ssh"
+        # shellcheck source=ai/skills/sync-branch/scripts/tests/lib.sh
+        source "${SCRIPT_DIR}/lib.sh"
+        STUB_REPO=acme/widgets "$FACTS" origin/main main main >/dev/null 2>&1
+    ) || true
+    assert_eq "inherited ssh command: it never ran" "" "$(cat "${TESTTMP}/ssh-calls" 2>/dev/null)"
 }
 
 # The exit trap deletes TESTTMP, so a failed mktemp must stop the suite before
@@ -965,10 +1094,13 @@ test_unreadable_parent_tip_is_unclear
 test_tips_come_from_the_exact_ref
 test_failed_parent_tip_lookup_keeps_its_children
 test_stacked_lookup_that_is_not_a_list_is_unclear
+test_stacked_lookup_reads_the_same_rows_in_every_locale
+test_utf8_branch_is_read_and_quoted_in_the_callers_locale
 test_rewritten_origin_url_is_compared_after_the_rewrite
 test_unreadable_repo_is_unclear
 test_repo_mismatch_with_children_still_picks_merge
 test_failed_mktemp_keeps_launch_directory
+test_inherited_ssh_command_never_runs
 
 echo ""
 echo "Results: $passes passed, $failures failed"
