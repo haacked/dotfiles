@@ -379,7 +379,7 @@ def loop_status(root, log):
     # That reset leaves HEAD behind the reviewed head with the reviewed commit's tree in the index.
     reviewed_code_present = head == last["input_sha"] or (
         is_ancestor(root, head, last["input_sha"])
-        and not git(root, "diff", "--cached", "--name-only", last["input_sha"])
+        and not git(root, "diff", "--cached", "--name-only", last["input_sha"], "--", ".", ":(exclude).notes")
     )
     rewritten = not moved and not reviewed_code_present
     trend = []

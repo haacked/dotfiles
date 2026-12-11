@@ -1546,6 +1546,8 @@ class CorrectnessReviewTests(unittest.TestCase):
                     self.assertEqual(self.fix_log_path.read_bytes(), log)
                 elif expected == "replaced":
                     third = self.assert_success(result)
+                    self.assertNotEqual(third["run_id"], runs[2]["run_id"])
+                    self.assertEqual(len(self.reviews()), reviews + 1)
                     rounds = json.loads(self.fix_log_path.read_text())["rounds"]
                     self.assertEqual([r["run_id"] for r in rounds], [runs[0]["run_id"], runs[1]["run_id"], third["run_id"]])
                 else:
@@ -1579,13 +1581,16 @@ class CorrectnessReviewTests(unittest.TestCase):
             "a soft reset that keeps the reviewed changes staged": (("reset", "-q", "--soft", "HEAD^"), "fix"),
             "a soft reset and an unstaged edit": (("reset", "-q", "--soft", "HEAD^"), "fix", "unstaged"),
             "a soft reset and another staged edit": (("reset", "-q", "--soft", "HEAD^"), "stop", "staged"),
+            "a soft reset and a staged edit to a tracked note": (("reset", "-q", "--soft", "HEAD^"), "fix", "note"),
             "a rebase that drops the reviewed commit": (("reset", "-q", "--hard", "HEAD^"), "stop"),
             "a dropped commit and an unstaged edit to another file": (("reset", "-q", "--hard", "HEAD^"), "stop", "unstaged"),
             "a dropped commit and a staged edit to another file": (("reset", "-q", "--hard", "HEAD^"), "stop", "staged"),
             "an amended reviewed commit": (("commit", "-q", "--amend", "-m", "Reword"), "stop"),
         }
         (self.repo / "other.txt").write_text("other\n")
-        self.git("add", "other.txt")
+        (self.repo / ".notes").mkdir(exist_ok=True)
+        (self.repo / ".notes/local.md").write_text("note\n")
+        self.git("add", "-f", "other.txt", ".notes/local.md")
         self.git("commit", "-qm", "Add another file")
         for name, (command, action, *edit) in cases.items():
             with self.subTest(name):
@@ -1594,7 +1599,10 @@ class CorrectnessReviewTests(unittest.TestCase):
                 self.verdict(first["run_id"])
                 if command:
                     self.git(*command)
-                if edit:
+                if edit == ["note"]:
+                    (self.repo / ".notes/local.md").write_text(f"{name}\n")
+                    self.git("add", "-f", ".notes/local.md")
+                elif edit:
                     (self.repo / "other.txt").write_text(f"{name}\n")
                 if edit == ["staged"]:
                     self.git("add", "other.txt")
