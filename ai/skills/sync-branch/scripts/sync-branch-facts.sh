@@ -12,9 +12,9 @@
 #   REMOTE_BRANCH   branch on origin that BRANCH pushes to: its upstream's name
 #                   when the upstream is on origin and is not the base or default
 #                   branch, and BRANCH otherwise
-#   PR              number of an open PR whose head branch is REMOTE_BRANCH, from the
-#                   PR's base repo or from a fork that the owner in origin's push URL
-#                   owns, empty when there is none
+#   PR              number of an open PR whose head is REMOTE_BRANCH in the repo that
+#                   origin's push URL names, empty when there is none or gh could not
+#                   resolve that URL
 #   PR_AUTHOR       login of the PR author
 #   ORG             owner of the GitHub repo, empty when gh could not find it
 #   REVIEWERS       comma-separated reviewers other than the PR author who are not bots
@@ -92,21 +92,17 @@ if [[ "$remote_branch" != "$branch" ]]; then
 fi
 
 pr="" pr_author="" reviewers=""
-# An origin URL without an owner leaves origin_owner empty, so no fork PR counts.
-origin_url=$(git remote get-url --push origin 2>/dev/null) || origin_url=""
-origin_url=${origin_url%/}
-origin_url=${origin_url%.git}
-origin_owner=""
-[[ "$origin_url" =~ [:/]([^:/]+)/[^/]+$ ]] && origin_owner="${BASH_REMATCH[1]}"
-if pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state open --limit 100 --json number,author,baseRefName,headRepositoryOwner,isCrossRepository 2>/dev/null); then
-    # `gh pr list --head` also lists a contributor's fork PR whose branch has the same name.
-    # A PR from origin's repo is not cross-repository.
-    # A PR from a fork counts only when origin's push URL names its owner, as when origin is the user's fork.
-    # A PR that is not cross-repository comes first, because after a transfer the URL can name the former owner.
-    pr_json=$(jq --arg owner "$origin_owner" '[.[] | select(
-            (.isCrossRepository | not)
-            or ($owner != "" and (.headRepositoryOwner.login // "" | ascii_downcase) == ($owner | ascii_downcase)))]
-        | sort_by(.isCrossRepository)' <<<"$pr_json")
+# gh resolves the URL to the repo's current owner and name, so a rename or transfer still matches.
+origin_repo=""
+if origin_url=$(git remote get-url --push origin 2>/dev/null) && [[ -n "$origin_url" ]]; then
+    origin_repo=$(GH_PROMPT_DISABLED=1 gh repo view "$origin_url" --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || origin_repo=""
+fi
+if [[ -z "$origin_repo" ]]; then
+    note "could not find origin's repo on GitHub from its push URL, so the branch's PR is unknown"
+elif pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state open --limit 100 --json number,author,baseRefName,headRepository 2>/dev/null); then
+    # `gh pr list --head` also lists PRs from other repos whose branch has the same name.
+    pr_json=$(jq --arg repo "$origin_repo" '[.[]
+        | select((.headRepository.nameWithOwner // "" | ascii_downcase) == ($repo | ascii_downcase))]' <<<"$pr_json")
     pr=$(jq -r '.[0].number // empty' <<<"$pr_json")
     pr_author=$(jq -r '.[0].author.login // empty' <<<"$pr_json")
     pr_base=$(jq -r '.[0].baseRefName // empty' <<<"$pr_json")
