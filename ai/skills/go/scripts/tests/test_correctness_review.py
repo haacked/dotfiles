@@ -1,4 +1,5 @@
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import unittest
 
 RUNNER = Path(__file__).resolve().parents[1] / "correctness-review.py"
 PR_URL = "https://github.com/org/repo/pull/123"
+FIXED_BY = ("--fixed-by", "claude-opus-5-5")
 FINDING = {
     "file": "app.txt",
     "line": 1,
@@ -117,6 +119,70 @@ result = json.loads(os.environ["REVIEW_TEST_RESULT"])
 result_path = Path(args[args.index("--output-last-message") + 1])
 result_path.write_text("{invalid JSON" if mode == "malformed" else json.dumps(result))
 """
+
+
+def load_runner():
+    spec = importlib.util.spec_from_file_location("correctness_review", RUNNER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def review(*confirmed):
+    """A fix-log review whose findings are confirmed with (severity, mechanism, origin)."""
+    return {
+        "findings": [
+            {"n": n, "severity": severity, "title": "t", "verdict": "confirmed", "mechanism": mechanism, "origin": origin}
+            for n, (severity, mechanism, origin) in enumerate(confirmed, 1)
+        ]
+    }
+
+
+class ConvergingTests(unittest.TestCase):
+    runner = load_runner()
+
+    def converging(self, *reviews):
+        return self.runner.converging(list(reviews))
+
+    def test_a_count_that_falls_every_review_converges(self):
+        result = self.converging(
+            review(("medium", "a", "new"), ("medium", "b", "new")),
+            review(("medium", "a", "incomplete")),
+        )
+        self.assertTrue(result["converging"], result)
+
+    def test_a_milder_top_severity_at_the_same_count_converges(self):
+        result = self.converging(review(("high", "a", "new")), review(("low", "b", "new")))
+        self.assertTrue(result["converging"], result)
+
+    def test_a_count_that_holds_at_the_same_severity_does_not_converge(self):
+        result = self.converging(review(("medium", "a", "new")), review(("medium", "b", "new")))
+        self.assertFalse(result["converging"])
+        self.assertIn("review 2 confirms 1 findings at medium after 1 at medium", result["reasons"][0])
+
+    def test_a_milder_severity_with_a_rising_count_does_not_converge(self):
+        result = self.converging(
+            review(("high", "a", "new")),
+            review(("low", "b", "new"), ("low", "c", "new")),
+        )
+        self.assertFalse(result["converging"])
+
+    def test_a_mechanism_that_our_fixes_break_in_two_reviews_does_not_converge(self):
+        result = self.converging(
+            review(("high", "a", "new"), ("high", "a", "new"), ("high", "b", "new")),
+            review(("medium", "a", "regression"), ("medium", "b", "pre-existing")),
+            review(("low", "a", "bad-test")),
+        )
+        self.assertFalse(result["converging"])
+        self.assertEqual(result["reasons"], ["mechanism 'a' has findings that this pass's fixes caused in reviews 2, 3"])
+
+    def test_a_high_finding_still_confirmed_does_not_converge(self):
+        result = self.converging(
+            review(("critical", "a", "new"), ("high", "b", "new")),
+            review(("high", "b", "pre-existing")),
+        )
+        self.assertFalse(result["converging"])
+        self.assertIn("still confirms critical or high findings: 1", result["reasons"][0])
 
 
 class CorrectnessReviewTests(unittest.TestCase):
@@ -899,9 +965,22 @@ class CorrectnessReviewTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
+    def verdict(self, run_id, finding=1, verdict="confirmed", **fields):
+        fields = {"reason": "The input breaks it.", **fields}
+        if verdict == "confirmed":
+            fields = {"mechanism": "value", "origin": "new", **fields}
+        args = ["verdict", "--run", run_id, "--finding", str(finding), "--verdict", verdict]
+        for name, value in fields.items():
+            option = "--" + name.replace("_", "-")
+            args += [option] if value is True else [option, value]
+        result = self.invoke(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.output(result)
+
     def fixed_review(self, **kwargs):
-        """Reviews the branch, then commits a fix for its finding."""
+        """Reviews the branch, confirms its finding, then commits a fix for it."""
         first = self.assert_success(self.run_review(**kwargs))
+        self.verdict(first["run_id"])
         self.commit("fixed\n", "Fix the value")
         return first
 
@@ -922,6 +1001,7 @@ class CorrectnessReviewTests(unittest.TestCase):
             with self.subTest(reviewer=reviewer):
                 state = self.assert_success(
                     self.run_review(
+                        *FIXED_BY,
                         "--reviewer",
                         reviewer,
                         "--fixes-run",
@@ -950,7 +1030,7 @@ class CorrectnessReviewTests(unittest.TestCase):
         first = self.fixed_review()
 
         self.assert_success(
-            self.run_review("--fixes-run", first["run_id"], base=first["input_sha"])
+            self.run_review(*FIXED_BY, "--fixes-run", first["run_id"], base=first["input_sha"])
         )
 
         self.assertIn(
@@ -969,14 +1049,16 @@ class CorrectnessReviewTests(unittest.TestCase):
         Path(first["findings_file"]).write_text('{"findings": []}\n')
 
         for run_id, message in (
-            ("00000000-0000-4000-8000-000000000000", "No review attempt"),
-            ("../escape", "not a review run id"),
-            (failed["run_id"], "phase is failed"),
+            ("00000000-0000-4000-8000-000000000000", "does not hold"),
+            ("../escape", "does not hold"),
+            (failed["run_id"], "does not hold"),
             (first["run_id"], "findings changed"),
         ):
             with self.subTest(run_id):
                 self.assert_refused_in_place(
-                    self.run_review("--fixes-run", run_id, base=first["input_sha"]),
+                    self.run_review(
+                        *FIXED_BY, "--fixes-run", run_id, base=first["input_sha"]
+                    ),
                     message,
                     saved,
                     reviews,
@@ -995,6 +1077,7 @@ class CorrectnessReviewTests(unittest.TestCase):
                 first["input_sha"],
                 "--fixes-run",
                 first["run_id"],
+                *FIXED_BY,
             ),
             "another pull request",
             saved,
@@ -1013,6 +1096,7 @@ class CorrectnessReviewTests(unittest.TestCase):
                 first["input_sha"],
                 "--fixes-run",
                 first["run_id"],
+                *FIXED_BY,
             )
         )
 
@@ -1024,14 +1108,14 @@ class CorrectnessReviewTests(unittest.TestCase):
         first = self.fixed_review()
 
         self.assert_success(
-            self.run_review("--fixes-run", first["run_id"], base=first["input_sha"])
+            self.run_review(*FIXED_BY, "--fixes-run", first["run_id"], base=first["input_sha"])
         )
 
         self.assertIn("\\udcff", self.fixed_findings(self.reviews()[-1]["prompt"]))
 
     def test_a_finished_fix_review_is_refused_once_the_fixed_findings_change(self):
         first = self.fixed_review()
-        command = ("--fixes-run", first["run_id"])
+        command = (*FIXED_BY, "--fixes-run", first["run_id"])
         self.assert_success(self.run_review(*command, base=first["input_sha"]))
         Path(first["findings_file"]).write_text('{"findings": []}\n')
         saved = self.state_path.read_bytes()
@@ -1047,29 +1131,31 @@ class CorrectnessReviewTests(unittest.TestCase):
         first = self.fixed_review()
         base = first["input_sha"]
 
-        plain = self.assert_success(self.run_review(base=base))
         fix = self.assert_success(
-            self.run_review("--fixes-run", first["run_id"], base=base)
+            self.run_review(*FIXED_BY, "--fixes-run", first["run_id"], base=base)
         )
-        again = self.assert_success(
-            self.run_review("--fixes-run", first["run_id"], base=base)
-        )
-        other = self.assert_success(
-            self.run_review("--fixes-run", plain["run_id"], base=base)
-        )
+        again = self.assert_success(self.continue_review())
+        plain = self.assert_success(self.run_review(base=base))
+        saved = self.state_path.read_bytes()
 
-        self.assertNotIn("fixes_run", plain)
-        self.assertNotEqual(fix["run_id"], plain["run_id"])
+        self.assertEqual(fix["fixes_run"], first["run_id"])
         self.assertEqual(again["run_id"], fix["run_id"])
-        self.assertNotEqual(other["run_id"], fix["run_id"])
-        self.assertEqual(len(self.reviews()), 4)
+        self.assertNotIn("fixes_run", plain)
+        self.assertNotEqual(plain["run_id"], fix["run_id"])
+        self.assertEqual(len(self.reviews()), 3)
+        self.assert_refused_in_place(
+            self.run_review(*FIXED_BY, "--fixes-run", first["run_id"], base=base),
+            "does not hold",
+            saved,
+            3,
+        )
 
     def test_a_review_under_the_legacy_names_works_as_fixes_run(self):
         first = self.fixed_review()
         self.make_legacy(first)
 
         self.assert_success(
-            self.run_review("--fixes-run", first["run_id"], base=first["input_sha"])
+            self.run_review(*FIXED_BY, "--fixes-run", first["run_id"], base=first["input_sha"])
         )
 
         self.assertIn(
@@ -1082,6 +1168,7 @@ class CorrectnessReviewTests(unittest.TestCase):
         saved = self.state_path.read_bytes()
         self.assert_refused_in_place(
             self.run_review(
+                *FIXED_BY,
                 "--reviewer",
                 "claude",
                 "--fixes-run",
@@ -1092,6 +1179,290 @@ class CorrectnessReviewTests(unittest.TestCase):
             saved,
             2,
         )
+
+    def findings(self, *findings):
+        self.env["REVIEW_TEST_RESULT"] = json.dumps(
+            {"status": "completed", "summary": "Reviewed.", "findings": list(findings)}
+        )
+
+    def continue_review(self, *extra, **kwargs):
+        return self.invoke("run", "--pr-url", PR_URL, *FIXED_BY, *extra, **kwargs)
+
+    def checkpoint(self, decision="continue", reason="Converging.", *mechanisms, decided_by="runner"):
+        args = ["checkpoint", "--decision", decision, "--reason", reason, "--decided-by", decided_by]
+        for mechanism in mechanisms:
+            args += ["--mechanism", mechanism]
+        return self.invoke(*args)
+
+    def loop(self):
+        result = self.invoke("status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.output(result)["loop"]
+
+    def chain(self, *reviews):
+        """Runs one review per entry of reviews, each a list of (severity, mechanism, origin) confirmed findings, with a fix commit between them."""
+        runs = []
+        for number, confirmed in enumerate(reviews):
+            self.findings(
+                *(dict(FINDING, severity=severity, title=f"Finding {number}.{n}") for n, (severity, _, _) in enumerate(confirmed))
+            )
+            state = self.assert_success(
+                self.run_review() if number == 0 else self.continue_review()
+            )
+            for n, (_, mechanism, origin) in enumerate(confirmed, 1):
+                self.verdict(state["run_id"], n, mechanism=mechanism, origin=origin)
+            runs.append(state)
+            if number < len(reviews) - 1:
+                self.commit(f"fix {number}\n", f"Fix round {number}")
+        return runs
+
+    def test_a_review_without_base_continues_the_pass_from_the_fix_log(self):
+        first = self.fixed_review()
+
+        state = self.assert_success(self.continue_review())
+
+        self.assertEqual(state["base_sha"], first["input_sha"])
+        self.assertEqual(state["fixes_run"], first["run_id"])
+        self.assertEqual(state["fixed_by"], FIXED_BY[1])
+        loop = self.loop()
+        self.assertEqual(loop["review"], 2)
+        self.assertEqual(loop["start_sha"], self.base)
+        self.assertEqual(loop["cap"], 5)
+        self.assertEqual(loop["next_action"], "verify-findings")
+
+    def test_status_names_the_next_base_once_a_fix_commit_lands(self):
+        first = self.assert_success(self.run_review())
+        self.assertEqual(self.loop()["next_action"], "verify-findings")
+        self.verdict(first["run_id"])
+        loop = self.loop()
+        self.assertEqual((loop["next_action"], loop["fix_commits"]), ("fix", 0))
+
+        self.commit("fixed\n", "Fix the value")
+
+        loop = self.loop()
+        self.assertEqual(loop["next_action"], "review")
+        self.assertEqual(loop["next_base"], first["input_sha"])
+        self.assertEqual(loop["fixes_run"], first["run_id"])
+        self.assertEqual(loop["fix_commits"], 1)
+
+    def test_a_review_that_confirms_nothing_ends_the_pass(self):
+        first = self.assert_success(self.run_review())
+        self.verdict(first["run_id"], verdict="dismissed", reason="A guard catches it.")
+        self.commit("other\n", "Unrelated")
+        saved = self.state_path.read_bytes()
+
+        self.assertEqual(self.loop()["next_action"], "stop")
+        self.assert_refused_in_place(self.continue_review(), "confirms no finding", saved, 1)
+
+    def test_continuing_refuses_findings_without_a_verdict(self):
+        first = self.assert_success(self.run_review())
+        self.commit("fixed\n", "Fix the value")
+        saved = self.state_path.read_bytes()
+
+        self.assert_refused_in_place(
+            self.continue_review(), "without a verdict: 1", saved, 1
+        )
+        self.verdict(first["run_id"])
+        self.assert_success(self.continue_review())
+
+    def test_continuing_refuses_a_base_other_than_the_head_the_last_review_read(self):
+        first = self.fixed_review()
+        saved = self.state_path.read_bytes()
+
+        self.assert_refused_in_place(
+            self.continue_review("--fixes-run", first["run_id"], "--base", self.base),
+            "the head that review",
+            saved,
+            1,
+        )
+        self.assert_refused_in_place(
+            self.continue_review("--base", self.base), "starts a new one", saved, 1
+        )
+
+    def test_continuing_needs_fixed_by_and_a_fix_log(self):
+        self.assert_refused(self.continue_review(), "needs --base")
+        self.fixed_review()
+        saved = self.state_path.read_bytes()
+
+        self.assert_refused_in_place(
+            self.invoke("run", "--pr-url", PR_URL), "needs --fixed-by", saved, 1
+        )
+
+    def test_the_next_review_reads_every_earlier_review_with_its_verdicts_and_rules(self):
+        self.findings(FINDING, dict(FINDING, title="Not a bug", input="An empty read."))
+        first = self.assert_success(self.run_review())
+        self.verdict(first["run_id"], 1, rule="Every read returns the stored value.")
+        self.verdict(first["run_id"], 2, verdict="dismissed", reason="The caller never reads empty.")
+        self.commit("fixed\n", "Fix the value")
+        self.findings(dict(FINDING, title="Second round"))
+        second = self.assert_success(self.continue_review())
+        self.verdict(second["run_id"], verdict="deferred", reason="Older than this pass.")
+        self.findings()
+
+        self.commit("fixed again\n", "Fix again")
+        self.verdict(second["run_id"], mechanism="value", origin="incomplete", reason="Still wrong.")
+        self.assert_success(self.continue_review())
+
+        prompt = self.reviews()[-1]["prompt"]
+        earlier = json.loads(self.fixed_findings(prompt).removeprefix("<fixed-findings>"))
+        self.assertEqual([review["review"] for review in earlier], [1, 2])
+        self.assertEqual(earlier[0]["findings"][1]["verdict"], "dismissed")
+        self.assertEqual(earlier[0]["findings"][1]["reason"], "The caller never reads empty.")
+        self.assertEqual(earlier[1]["findings"][0]["origin"], "incomplete")
+        self.assertIn("Do not report it again unless you can show that the reason is wrong", prompt)
+        self.assertIn("<decisions>\n- Every read returns the stored value.\n</decisions>", prompt)
+
+    def test_a_confirmed_verdict_needs_a_mechanism_and_an_origin(self):
+        first = self.assert_success(self.run_review())
+
+        for missing in ("--mechanism", "--origin"):
+            with self.subTest(missing):
+                args = ["verdict", "--run", first["run_id"], "--finding", "1", "--verdict", "confirmed",
+                        "--reason", "Breaks.", "--mechanism", "value", "--origin", "new"]
+                index = args.index(missing)
+                del args[index : index + 2]
+                result = self.invoke(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("needs --mechanism and --origin", result.stderr)
+        for finding, message in (("0", "is not a finding"), ("2", "is not a finding")):
+            result = self.invoke("verdict", "--run", first["run_id"], "--finding", finding,
+                                 "--verdict", "dismissed", "--reason", "No.")
+            self.assertIn(message, result.stderr)
+
+    def test_the_third_review_that_confirms_a_finding_needs_the_checkpoint(self):
+        runs = self.chain(
+            [("high", "parser", "new"), ("high", "cache", "new")],
+            [("medium", "parser", "incomplete")],
+            [("low", "parser", "pre-existing")],
+        )
+        self.commit("fix 2\n", "Fix round 2")
+        saved = self.state_path.read_bytes()
+
+        loop = self.loop()
+        self.assertEqual(loop["next_action"], "checkpoint")
+        self.assertIn("review 3 confirms a finding after 2 fix commits", loop["reason"])
+        self.assertTrue(loop["converging"]["converging"], loop["converging"])
+        self.assert_refused_in_place(self.continue_review(), "checkpoint has not run", saved, 3)
+
+        result = self.checkpoint("continue", "Converging.")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output(result)["checkpoint"]["review"], 3)
+        self.assertEqual(self.loop()["next_action"], "review")
+        self.assert_success(self.continue_review())
+        again = self.checkpoint("continue", "Again.")
+        self.assertIn("already ran", again.stderr)
+        self.assertEqual(runs[2]["fixes_run"], runs[1]["run_id"])
+
+    def test_a_second_regression_in_one_mechanism_needs_the_checkpoint_at_review_two(self):
+        self.chain(
+            [("medium", "wildcard", "regression")],
+            [("medium", "wildcard", "regression")],
+        )
+
+        loop = self.loop()
+        self.assertEqual(loop["next_action"], "checkpoint")
+        self.assertIn("mechanism 'wildcard' has a regression in review 2", loop["reason"])
+        self.assertFalse(loop["converging"]["converging"])
+
+    def test_a_regression_in_another_mechanism_needs_no_checkpoint(self):
+        self.chain(
+            [("medium", "wildcard", "regression")],
+            [("low", "ordering", "regression")],
+        )
+
+        self.assertEqual(self.loop()["next_action"], "fix")
+
+    def test_a_fix_that_reverses_an_earlier_fix_needs_the_checkpoint(self):
+        first = self.assert_success(self.run_review())
+        self.verdict(first["run_id"], mechanism="policy", origin="new", reverses_fix=True)
+
+        loop = self.loop()
+        self.assertEqual(loop["next_action"], "checkpoint")
+        self.assertIn("reverses an earlier fix", loop["reason"])
+
+    def test_no_checkpoint_is_due_before_the_third_review_without_a_trigger(self):
+        self.chain([("high", "parser", "new")])
+
+        result = self.checkpoint("continue", "Early.")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No checkpoint is due", result.stderr)
+
+    def test_a_confirmed_finding_after_the_cap_stops_the_pass(self):
+        first = self.assert_success(self.run_review("--max-fix-rounds", "1"))
+        self.verdict(first["run_id"])
+        self.commit("fixed\n", "Fix the value")
+        second = self.assert_success(self.continue_review())
+        self.verdict(second["run_id"], origin="incomplete")
+        self.commit("user fix\n", "User fix")
+        saved = self.state_path.read_bytes()
+
+        loop = self.loop()
+        self.assertEqual(loop["next_action"], "stop")
+        self.assertIn("the cap is 1", loop["reason"])
+        self.assert_refused_in_place(self.continue_review(), "pass has stopped", saved, 2)
+
+    def test_a_review_of_a_user_fix_at_the_cap_replaces_the_capped_review(self):
+        first = self.assert_success(self.run_review("--max-fix-rounds", "1"))
+        self.verdict(first["run_id"])
+        self.commit("fixed\n", "Fix the value")
+        second = self.assert_success(self.continue_review())
+        self.verdict(second["run_id"], origin="incomplete")
+        self.commit("user fix\n", "User fix")
+
+        third = self.assert_success(
+            self.continue_review("--fixes-run", first["run_id"], "--base", first["input_sha"])
+        )
+
+        log = json.loads((self.repo / ".notes/go-correctness-review-fix-log.json").read_text())
+        self.assertEqual([r["run_id"] for r in log["rounds"]], [first["run_id"], third["run_id"]])
+
+    def test_a_finding_in_a_redesigned_mechanism_after_the_checkpoint_stops_the_pass(self):
+        self.chain(
+            [("high", "wildcard", "new")],
+            [("high", "wildcard", "regression")],
+            [("high", "wildcard", "regression")],
+        )
+        result = self.checkpoint("redesign", "Compare in Unicode space.", "wildcard", decided_by="fable")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.commit("redesign\n", "Redesign")
+        self.findings(FINDING, dict(FINDING, title="Elsewhere"))
+        fourth = self.assert_success(self.continue_review())
+        self.verdict(fourth["run_id"], 1, mechanism="ordering", origin="new")
+        self.verdict(fourth["run_id"], 2, verdict="dismissed", reason="No.")
+        self.assertEqual(self.loop()["next_action"], "fix")
+
+        self.verdict(fourth["run_id"], 1, mechanism="wildcard", origin="regression")
+
+        loop = self.loop()
+        self.assertEqual(loop["next_action"], "stop")
+        self.assertIn("after the checkpoint's redesign", loop["reason"])
+
+    def test_the_fixer_warning_names_a_session_that_wrote_its_own_fixes(self):
+        first = self.fixed_review()
+
+        state = self.assert_success(
+            self.continue_review("--session-model", "claude-opus-5-5")
+        )
+
+        self.assertIn("WARNING: claude-opus-5-5 verified the findings and wrote the fixes", state["fixer_warning"])
+        self.assertEqual(self.loop()["warnings"], [state["fixer_warning"]])
+        self.assertNotIn("fixer_warning", first)
+        for session in ("claude-fable-5-2", "gpt-6.2-astra"):
+            with self.subTest(session):
+                result = self.invoke("run", "--pr-url", PR_URL, "--fixed-by", session, "--session-model", session)
+                self.assertNotIn("fixer_warning", self.output(result))
+
+    def test_a_verdict_waits_for_a_running_review(self):
+        first = self.assert_success(self.run_review())
+        with open(self.repo / ".notes/go-correctness-review.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.invoke("verdict", "--run", first["run_id"], "--finding", "1",
+                                 "--verdict", "dismissed", "--reason", "No.")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("A review is running", result.stderr)
+
 
     def test_notes_symlink_is_refused(self):
         target = self.root / "elsewhere"

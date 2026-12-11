@@ -53,7 +53,8 @@ address-pr-reviews:ai/skills/plain-writing/references/voice-match.md:references/
 address-pr-reviews:ai/skills/plain-writing/scripts/plain-writing-lint.py:references/plain-writing/scripts/plain-writing-lint.py
 address-pr-reviews:ai/skills/go/scripts/correctness-review.py:scripts/correctness-review.py
 address-pr-reviews:ai/skills/go/scripts/review_runner.py:scripts/review_runner.py
-address-pr-reviews:ai/skills/go/scripts/correctness-review-prompt.md:scripts/correctness-review-prompt.md'
+address-pr-reviews:ai/skills/go/scripts/correctness-review-prompt.md:scripts/correctness-review-prompt.md
+address-pr-reviews:ai/skills/go/scripts/correctness-fixes.md:scripts/correctness-fixes.md'
 
 # skill:path, each path relative to the skill's own directory. Every file in a portable
 # skill that the table above does not write, SKILL.md included. Copies and hand-maintained

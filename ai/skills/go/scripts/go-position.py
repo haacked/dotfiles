@@ -39,7 +39,7 @@ The rules apply in this order. The first one that matches decides.
     commits no fix there; a failed or interrupted run needs inspection; anything else
     starts the step over. A missing correctness-fix-rounds counts as 1, and a value
     that is not a count counts as the cap, so an unreadable count never allows a fix.
-    The cap is the header's max-fix-rounds: 3 when it is missing, and 1 when it is not
+    The cap is the header's max-fix-rounds: 5 when it is missing, and 1 when it is not
     a whole number of 1 or more.
  5. active-stage is wait-for-ci, next-action is watch-ci, the tree is clean, and
     ci-started is a strict ancestor of HEAD: run Wait for CI's Repairs move HEAD
@@ -106,7 +106,7 @@ import sys
 SCRIPTS_DIR = Path(__file__).resolve().parent
 # python3 -I leaves the script's own directory off sys.path.
 sys.path.insert(0, str(SCRIPTS_DIR))
-from review_runner import PATHSPEC, current_branch, git  # noqa: E402
+from review_runner import DEFAULT_MAX_FIX_ROUNDS, PATHSPEC, current_branch, git  # noqa: E402
 
 SKILLS_DIR = SCRIPTS_DIR.parents[1]
 CHECK_PENDING_REVIEWS = SKILLS_DIR / "wait-for-pr-reviews" / "scripts" / "check-pending-reviews.sh"
@@ -142,7 +142,6 @@ CORRECTNESS_COMMITS = {
     "correctness-review": "Address correctness review findings",
     "correctness-fix-review": "Address findings in correctness fixes",
 }
-DEFAULT_MAX_FIX_ROUNDS = 3
 SIMPLIFY_COMMIT = "Simplify review fixes"
 REVIEW_COMMIT = "Address review findings"
 QUEUED_STATES = {"landed", "testing"}
