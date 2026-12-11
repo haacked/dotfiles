@@ -631,7 +631,7 @@ repo_note="so the PRs it found for this branch may be wrong"
 
 test_gh_repo_matches_origin_url_forms() {
     local url
-    for url in https://github.invalid/Acme/Widgets.git git@github.invalid:acme/widgets ssh://git@github.invalid/acme/widgets.git/ ssh://git@github.invalid:22/acme/widgets; do
+    for url in https://github.invalid/Acme/Widgets.git git@github.invalid:acme/widgets git@github.invalid:/acme/widgets.git ssh://git@github.invalid/acme/widgets.git/ ssh://git@github.invalid:22/acme/widgets https://github.invalid:443/acme/widgets; do
         new_repo
         commit_as me@example.com "Me Myself"
         origin_url "$url"
@@ -651,6 +651,75 @@ test_gh_repo_other_than_origin_is_unclear() {
         assert_eq "gh repo differs from $url: exit 0" 0 "$rc"
         assert_contains "gh repo differs from $url: unclear" "gh lists the PRs of github.invalid/acme/widgets, but origin is " "$UNCLEAR"
     done
+}
+
+test_other_port_or_scheme_is_unclear() {
+    local url
+    for url in https://github.invalid:8443/acme/widgets ssh://git@github.invalid:2222/acme/widgets file://github.invalid/acme/widgets http://github.invalid/acme/widgets; do
+        new_repo
+        commit_as me@example.com "Me Myself"
+        origin_url "$url"
+        STUB_REPO_URL=https://github.invalid/acme/widgets facts
+        assert_contains "gh repo is not $url: unclear" "$repo_note" "$UNCLEAR"
+    done
+}
+
+test_second_push_url_other_than_gh_repo_is_unclear() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    origin_url https://github.invalid/acme/widgets.git https://github.invalid/acme/widgets.git
+    git remote set-url --add --push origin git@github.invalid:me/widgets.git
+    STUB_REPO_URL=https://github.invalid/acme/widgets facts
+    assert_contains "second push url differs: unclear" "gh lists the PRs of github.invalid/acme/widgets, but origin is github.invalid/me/widgets" "$UNCLEAR"
+}
+
+test_unused_fetch_url_is_not_compared() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    origin_url https://github.invalid/acme/widgets.git https://github.invalid/acme/widgets.git
+    git remote set-url --add origin https://github.invalid/me/unused.git
+    STUB_REPO_URL=https://github.invalid/acme/widgets facts
+    assert_not_contains "unused fetch url: no repo note" "$repo_note" "$UNCLEAR"
+}
+
+test_repo_mismatch_gives_no_parent_tips() {
+    stacked_repo
+    child_branch child feature
+    child_branch grandchild child
+    stub_children feature "[$(pr_row 12 child)]"
+    stub_children child "[$(pr_row 15 grandchild)]"
+    STUB_REPO_URL=https://github.invalid/acme/widgets facts
+    assert_eq "mismatch: both listed" "#12, #15" "$STACKED_PRS"
+    assert_eq "mismatch: no parent tip for the child" - "$(stacked_field child parent_sha)"
+    assert_eq "mismatch: no parent tip for the grandchild" - "$(stacked_field grandchild parent_sha)"
+    assert_not_contains "mismatch: no second note about the tip" "could not read the tip" "$UNCLEAR"
+}
+
+test_unreadable_parent_tip_is_unclear() {
+    stacked_repo
+    child_branch ghostkid feature
+    stub_children feature "[$(pr_row 12 ghost)]"
+    stub_children ghost "[$(pr_row 15 ghostkid)]"
+    facts
+    assert_contains "unreadable parent tip: unclear" "could not read the tip of ghost on origin" "$UNCLEAR"
+    stub_children ghost "[]"
+    facts
+    assert_eq "unreadable tip of a head with no PRs on it: clear" "" "$UNCLEAR"
+}
+
+# git ls-remote also lists a ref whose name ends with the pattern.
+test_tips_come_from_the_exact_ref() {
+    stacked_repo
+    child_branch child feature
+    child_branch grandchild child
+    child_branch a/refs/heads/child feature
+    child_branch a/refs/heads/feature feature
+    stub_children feature "[$(pr_row 12 child)]"
+    stub_children child "[$(pr_row 15 grandchild)]"
+    facts
+    assert_eq "exact ref: exit 0" 0 "$rc"
+    assert_eq "exact ref: REMOTE_SHA" "$(git rev-parse feature)" "$REMOTE_SHA"
+    assert_eq "exact ref: grandchild parent_sha" "$(git rev-parse child)" "$(stacked_field grandchild parent_sha)"
 }
 
 test_push_url_other_than_gh_repo_is_unclear() {
@@ -757,6 +826,12 @@ test_stacked_round_trips
 test_gh_repo_matches_origin_url_forms
 test_gh_repo_other_than_origin_is_unclear
 test_push_url_other_than_gh_repo_is_unclear
+test_other_port_or_scheme_is_unclear
+test_second_push_url_other_than_gh_repo_is_unclear
+test_unused_fetch_url_is_not_compared
+test_repo_mismatch_gives_no_parent_tips
+test_unreadable_parent_tip_is_unclear
+test_tips_come_from_the_exact_ref
 test_rewritten_origin_url_is_compared_after_the_rewrite
 test_unreadable_repo_is_unclear
 test_repo_mismatch_with_children_still_picks_merge

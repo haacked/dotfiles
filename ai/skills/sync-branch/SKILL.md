@@ -33,8 +33,10 @@ Example invocations:
 ```bash
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
 git fetch origin "$BASE"
-FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS"
+FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS" && printf '%s\n' "$FACTS"
 ```
+
+The command prints the facts. A later step can run in a new shell that no longer has these variables, so take their values from this output, and never run the script again after Step 4 to get them.
 
 If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, or remote commits that HEAD lacks): report its message and **stop**.
 
@@ -44,7 +46,7 @@ The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets t
 - `ORG` and `UNKNOWN`: `~/.dotfiles/bin/lib/github-accounts.sh` decides whether each reviewer and author in `ORG` is a bot. It counts a member of one of the org's teams as human, and it reads every other account from `~/.dotfiles/ai/config/github-accounts.tsv`. `UNKNOWN` lists the accounts it could not classify, and the script counts them as humans.
 - `BEHIND`: base commits the branch lacks.
 - `REMOTE_SHA`: the remote branch's sha at the time of this read, empty when the branch was never pushed. The force push uses it as its lease.
-- `STACKED_PRS` and `STACKED`: the open PRs stacked on the branch at any level, such as `#12, #15`, and one tab-separated row per PR with the columns `level`, `pr`, `head`, `parent`, `parent_sha`, `author`, and `cross_repo`. `level` is 1 for a PR whose base is this branch and 2 for a PR on top of that. `parent_sha` is the tip on origin of the branch the PR targets at the time of this read, or `-` when it is unknown. The automatic strategy is merge when any stacked PR exists, because a merge does not rewrite the commits the stacked PRs are built on. This skill never rebases or pushes a stacked PR's branch.
+- `STACKED_PRS` and `STACKED`: the open PRs stacked on the branch at any level, such as `#12, #15`, and one tab-separated row per PR with the columns `level`, `pr`, `head`, `parent`, `parent_sha`, `author`, and `cross_repo`. `level` is 1 for a PR whose base is this branch and 2 for a PR on top of that. `parent_sha` is the tip on origin of the branch the PR targets at the time of this read, or `-` when it is unknown or when `gh` reads PRs from a repository other than origin. The script does not check that the PR's branch contains that commit. The automatic strategy is merge when any stacked PR exists, because a merge does not rewrite the commits the stacked PRs are built on. This skill never rebases or pushes a stacked PR's branch.
 - `UNCLEAR`: facts the script could not settle, such as a failed GitHub lookup or an author who shares the user's name under another email. A failed lookup of stacked PRs lands here, so a squash or rebase asks first. So does a `gh` that reads PRs from a repository other than origin, or one the script could not compare with origin, because the PRs it found may then belong to another repository.
 
 ### 2. Classify Unknown Accounts
@@ -68,7 +70,7 @@ Ask the user before running squash or rebase when any of these hold, and stop un
 - `UNCLEAR` is non-empty.
 - `NOTES` from the helper is non-empty.
 - `BASE` differs from `DEFAULT`, so the branch is stacked on another branch. Name the base and how the helper found it (`SOURCE`, `PR`).
-- `STACKED_PRS` is non-empty. List each PR with its author. Say that a squash or rebase leaves those branches built on commits this branch no longer has, so each author has to restack their PR afterward. Ask this together with any other question in this list, as one message, and offer:
+- `STACKED_PRS` is non-empty. List each PR with its author. Say that a squash or rebase can replace the commits those branches are built on, and each author then has to restack their PR. Ask this together with any other question in this list, as one message, and offer:
   1. Switch to merge (recommended), because a merge does not rewrite the commits the stacked PRs are built on.
   2. Rewrite anyway.
 
@@ -120,4 +122,4 @@ If the push is rejected, report git's message and **stop**. Do not retry with a 
 git log --oneline "$REF"..HEAD
 ```
 
-Summarize the strategy and its reason, what `squash` and `resolve-conflicts` changed, and the push result. When `STACKED_PRS` is non-empty, list each stacked PR with its author and the branch it targets. After a squash or rebase, say in prose that each level-1 PR is still built on this branch's old tip (`REMOTE_SHA`) and has to be restacked onto the new tip (`git rev-parse HEAD`), and that each deeper PR has to be restacked after the PR it targets, whose old tip is its `parent_sha`. Give the shas, not commands. After a merge, say that the stacked PRs need no change, because the merge did not rewrite the commits they are built on.
+Summarize the strategy and its reason, what `squash` and `resolve-conflicts` changed, and the push result. When `STACKED_PRS` is non-empty, list each stacked PR with its author and the branch it targets. Then check whether the branch's old tip is still in its history: it is when `REMOTE_SHA` is empty or `git merge-base --is-ancestor "$REMOTE_SHA" HEAD` succeeds, which holds after every merge and after a rebase that only fast-forwarded. If it is, say that the stacked PRs need no change. Otherwise say that this branch's tip on origin moved from `REMOTE_SHA` to the new tip (`git rev-parse HEAD`), that the commits between the base and the old tip were rewritten, and that the author of each PR stacked on this branch may need to restack it onto the new tip, followed by the PRs stacked on that one. Leave out of that advice a PR whose branch is `$BASE` or `$DEFAULT`. Give the two shas, and for a deeper PR its `parent_sha` when it is not `-`, as the tip its parent had on origin at Step 1. Do not say which commit a PR was built on, and give no commands.

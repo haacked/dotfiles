@@ -88,29 +88,33 @@ org=$(GH_PROMPT_DISABLED=1 gh repo view --json owner --jq .owner.login 2>/dev/nu
 [[ -n "$org" ]] || note "could not find the repo's owner on GitHub, so no reviewer or author can be classified"
 
 # repo_id <url> -> prints host/owner/name in lower case for an https, ssh, or
-# scp-like URL, with or without .git, and /owner/name for a local path. It
-# fails for any other URL.
+# scp-like URL, with or without .git, and /owner/name for a local path. A port
+# other than the scheme's default stays in the host. It fails for any other URL.
 repo_id() {
-    local url="${1%/}" id
+    local url="${1%/}" host path
     url="${url%.git}"
-    if [[ "$url" =~ ^[a-zA-Z+]+://([^/@]+@)?([^/:@]+)(:[0-9]+)?/([^/]+/[^/]+)$ ]]; then
-        id="${BASH_REMATCH[2]}/${BASH_REMATCH[4]}"
-    elif [[ "$url" =~ ^([^/@]+@)?([^/:@]+):([^/]+/[^/]+)$ ]]; then
-        id="${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+    if [[ "$url" =~ ^https://([^/@]+@)?([^/@]+)/([^/]+/[^/]+)$ ]]; then
+        host="${BASH_REMATCH[2]%:443}" path="${BASH_REMATCH[3]}"
+    elif [[ "$url" =~ ^ssh://([^/@]+@)?([^/@]+)/([^/]+/[^/]+)$ ]]; then
+        host="${BASH_REMATCH[2]%:22}" path="${BASH_REMATCH[3]}"
+    elif [[ "$url" =~ ^([^/@]+@)?([^/:@]+):/?([^/]+/[^/]+)$ ]]; then
+        host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[3]}"
     elif [[ "$url" =~ ^/(.*/)?([^/]+/[^/]+)$ ]]; then
-        id="/${BASH_REMATCH[2]}"
+        host="" path="${BASH_REMATCH[2]}"
     else
         return 1
     fi
-    echo "${id,,}"
+    host="$host/$path"
+    echo "${host,,}"
 }
 
 # gh lists the PRs of the repository it resolves, which is not always the one
-# that origin fetches from and pushes to.
+# that origin fetches from and pushes to. Git fetches from origin's first URL
+# and pushes to every push URL.
 repo_problem=""
 if ! gh_url=$(GH_PROMPT_DISABLED=1 gh repo view --json url --jq .url 2>/dev/null) ||
     ! gh_repo=$(repo_id "$gh_url") ||
-    ! origin_urls=$(git remote get-url --all origin 2>/dev/null && git remote get-url --push --all origin 2>/dev/null); then
+    ! origin_urls=$(git remote get-url origin 2>/dev/null && git remote get-url --push --all origin 2>/dev/null); then
     repo_problem="could not confirm that gh and origin name the same repository"
 else
     while IFS= read -r origin_url; do
@@ -173,12 +177,16 @@ fetch_if_missing() {
     git cat-file -e "$1^{commit}" 2>/dev/null
 }
 
-remote_sha=""
-if remote_line=$(git ls-remote origin "refs/heads/$branch" 2>/dev/null); then
-    remote_sha="${remote_line%%[[:space:]]*}"
-else
-    note "could not read origin/$branch from the remote"
-fi
+# origin_tip <branch> -> prints the sha of origin's <branch>, and nothing when
+# origin has no such branch. It fails when origin can't be read. The ref name
+# is compared because ls-remote also lists refs that end with the same path.
+origin_tip() {
+    local lines
+    lines=$(git ls-remote origin "refs/heads/$1" 2>/dev/null) || return 1
+    awk -v ref="refs/heads/$1" '$2 == ref { print $1 }' <<<"$lines"
+}
+
+remote_sha=$(origin_tip "$branch") || note "could not read origin/$branch from the remote"
 if [[ -n "$remote_sha" ]]; then
     # The push leases on remote_sha. A remote commit that HEAD lacks would pass
     # that lease, and the push would delete it.
@@ -194,7 +202,11 @@ fi
 # columns are documented at the top of this file.
 stacked="" stacked_prs=""
 declare -A visited=(["$branch"]=1)
-queue=("1"$'\t'"$branch"$'\t'"${remote_sha:--}")
+# A parent tip read from origin says nothing about a PR that gh lists from
+# another repository, so no row gets one then.
+first_parent_sha="${remote_sha:--}"
+[[ -z "$repo_problem" ]] || first_parent_sha="-"
+queue=("1"$'\t'"$branch"$'\t'"$first_parent_sha")
 while ((${#queue[@]})); do
     IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
     queue=("${queue[@]:1}")
@@ -209,6 +221,8 @@ while ((${#queue[@]})); do
         note "PRs are stacked more than $MAX_STACK_DEPTH levels above $branch; those above $parent were not checked"
         continue
     fi
+    [[ "$parent_sha" != - || "$level" == 1 || -n "$repo_problem" ]] ||
+        note "could not read the tip of $parent on origin, so the PRs stacked on it have no old parent tip"
     (($(wc -l <<<"$children") < PR_LIST_LIMIT)) || note "$parent has $PR_LIST_LIMIT or more stacked PRs; only the first $PR_LIST_LIMIT were checked"
     while IFS=$'\t' read -r number head author cross_repo; do
         [[ "$cross_repo" != false || "$head" != "$branch" ]] || continue
@@ -219,11 +233,9 @@ while ((${#queue[@]})); do
         # was searched once is not searched again, which also stops a cycle.
         if [[ "$cross_repo" == false && "$head" != "$base" && "$head" != "$default" && -z "${visited[$head]:-}" ]]; then
             visited[$head]=1
-            head_sha="-"
-            if head_line=$(git ls-remote origin "refs/heads/$head" 2>/dev/null) && [[ -n "$head_line" ]]; then
-                head_sha="${head_line%%[[:space:]]*}"
-            fi
-            queue+=("$((level + 1))"$'\t'"$head"$'\t'"$head_sha")
+            head_sha=""
+            [[ -n "$repo_problem" ]] || head_sha=$(origin_tip "$head") || head_sha=""
+            queue+=("$((level + 1))"$'\t'"$head"$'\t'"${head_sha:--}")
         fi
     done <<<"$children"
 done
