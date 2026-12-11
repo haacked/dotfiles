@@ -707,6 +707,54 @@ test_unreadable_parent_tip_is_unclear() {
     assert_eq "unreadable tip of a head with no PRs on it: clear" "" "$UNCLEAR"
 }
 
+test_failed_parent_tip_lookup_keeps_its_children() {
+    stacked_repo
+    child_branch child feature
+    child_branch grandchild child
+    stub_children feature "[$(pr_row 12 child)]"
+    stub_children child "[$(pr_row 15 grandchild)]"
+    printf '#!/usr/bin/env bash\n[[ "$*" == "ls-remote origin refs/heads/child" ]] && exit 128\nexec %q "$@"\n' "$(command -v git)" >"${TESTTMP}/bin/git"
+    chmod +x "${TESTTMP}/bin/git"
+    hash -r
+    facts
+    rm -f "${TESTTMP}/bin/git"
+    hash -r
+    assert_eq "failed tip lookup: exit 0" 0 "$rc"
+    assert_eq "failed tip lookup: its children are listed" "#12, #15" "$STACKED_PRS"
+    assert_eq "failed tip lookup: no parent tip" - "$(stacked_field grandchild parent_sha)"
+    assert_contains "failed tip lookup: unclear" "could not read the tip of child on origin" "$UNCLEAR"
+}
+
+# ssh_config <text> -> makes ssh read <text> as its only config file. ssh
+# takes its config from the account's home directory, not from HOME.
+ssh_config() {
+    printf '%s\n' "$1" >"${TESTTMP}/ssh_config"
+    printf '#!/usr/bin/env bash\nexec %q -F %q "$@"\n' "$(command -v ssh)" "${TESTTMP}/ssh_config" >"${TESTTMP}/bin/ssh"
+    chmod +x "${TESTTMP}/bin/ssh"
+    hash -r
+}
+
+test_ssh_host_alias_is_resolved() {
+    ssh_config $'Host work-gh\n  HostName github.invalid\nHost alt-gh\n  HostName github.invalid\n  Port 2222'
+    local url
+    for url in git@work-gh:acme/widgets.git ssh://git@work-gh/acme/widgets ssh://git@alt-gh:22/acme/widgets; do
+        new_repo
+        commit_as me@example.com "Me Myself"
+        origin_url "$url"
+        STUB_REPO_URL=https://github.invalid/acme/widgets facts
+        assert_not_contains "ssh alias $url: no repo note" "$repo_note" "$UNCLEAR"
+    done
+    for url in git@alt-gh:acme/widgets.git ssh://git@work-gh:2222/acme/widgets; do
+        new_repo
+        commit_as me@example.com "Me Myself"
+        origin_url "$url"
+        STUB_REPO_URL=https://github.invalid/acme/widgets facts
+        assert_contains "ssh alias with another port $url: unclear" "but origin is github.invalid:2222/acme/widgets" "$UNCLEAR"
+    done
+    rm -f "${TESTTMP}/bin/ssh"
+    hash -r
+}
+
 # git ls-remote also lists a ref whose name ends with the pattern.
 test_tips_come_from_the_exact_ref() {
     stacked_repo
@@ -832,6 +880,8 @@ test_unused_fetch_url_is_not_compared
 test_repo_mismatch_gives_no_parent_tips
 test_unreadable_parent_tip_is_unclear
 test_tips_come_from_the_exact_ref
+test_failed_parent_tip_lookup_keeps_its_children
+test_ssh_host_alias_is_resolved
 test_rewritten_origin_url_is_compared_after_the_rewrite
 test_unreadable_repo_is_unclear
 test_repo_mismatch_with_children_still_picks_merge

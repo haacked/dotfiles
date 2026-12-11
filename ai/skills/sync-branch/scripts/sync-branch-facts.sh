@@ -87,6 +87,21 @@ not_a_bot() {
 org=$(GH_PROMPT_DISABLED=1 gh repo view --json owner --jq .owner.login 2>/dev/null) || org=""
 [[ -n "$org" ]] || note "could not find the repo's owner on GitHub, so no reviewer or author can be classified"
 
+# ssh_host <host> [port] -> prints the host that ssh connects to for <host>
+# under the user's ssh config, followed by :port when the port is not 22. A
+# given [port] replaces the configured one. It prints <host> as given when
+# ssh can't resolve it.
+ssh_host() {
+    local host="$1" port="${2:-}" resolved
+    if resolved=$(ssh -G "$host" 2>/dev/null |
+        awk '$1 == "hostname" { h = $2 } $1 == "port" { p = $2 } END { if (h == "") exit 1; print h, p }'); then
+        host="${resolved% *}"
+        [[ -n "$port" ]] || port="${resolved#* }"
+    fi
+    [[ -z "$port" || "$port" == 22 ]] || host+=":$port"
+    echo "$host"
+}
+
 # repo_id <url> -> prints host/owner/name in lower case for an https, ssh, or
 # scp-like URL, with or without .git, and /owner/name for a local path. A port
 # other than the scheme's default stays in the host. It fails for any other URL.
@@ -95,10 +110,12 @@ repo_id() {
     url="${url%.git}"
     if [[ "$url" =~ ^https://([^/@]+@)?([^/@]+)/([^/]+/[^/]+)$ ]]; then
         host="${BASH_REMATCH[2]%:443}" path="${BASH_REMATCH[3]}"
-    elif [[ "$url" =~ ^ssh://([^/@]+@)?([^/@]+)/([^/]+/[^/]+)$ ]]; then
-        host="${BASH_REMATCH[2]%:22}" path="${BASH_REMATCH[3]}"
+    elif [[ "$url" =~ ^ssh://([^/@]+@)?([^/:@]+)(:([0-9]+))?/([^/]+/[^/]+)$ ]]; then
+        path="${BASH_REMATCH[5]}"
+        host=$(ssh_host "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}")
     elif [[ "$url" =~ ^([^/@]+@)?([^/:@]+):/?([^/]+/[^/]+)$ ]]; then
-        host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[3]}"
+        path="${BASH_REMATCH[3]}"
+        host=$(ssh_host "${BASH_REMATCH[2]}")
     elif [[ "$url" =~ ^/(.*/)?([^/]+/[^/]+)$ ]]; then
         host="" path="${BASH_REMATCH[2]}"
     else

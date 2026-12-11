@@ -31,12 +31,12 @@ Example invocations:
 ### 1. Gather the Facts
 
 ```bash
-eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
+PRBASE=$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh") && eval "$PRBASE"
 git fetch origin "$BASE"
-FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS" && printf '%s\n' "$FACTS"
+FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS" && printf '%s\n' "$PRBASE" "$FACTS"
 ```
 
-The command prints the facts. A later step can run in a new shell that no longer has these variables, so take their values from this output, and never run the script again after Step 4 to get them.
+The command prints the helper's keys (`BASE`, `REF`, `SOURCE`, `PR`, `DEFAULT`, `NOTES`) and then the facts. The helper's `PR` is the first `PR=` line, and the facts' `PR` is the second. A later step can run in a new shell that no longer has these variables, so take every value a later step names, `$REF`, `$BASE`, `$DEFAULT`, and `$BRANCH` included, from this output. Never run the helper or the script again after Step 4 to get them.
 
 If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, or remote commits that HEAD lacks): report its message and **stop**.
 
@@ -122,4 +122,9 @@ If the push is rejected, report git's message and **stop**. Do not retry with a 
 git log --oneline "$REF"..HEAD
 ```
 
-Summarize the strategy and its reason, what `squash` and `resolve-conflicts` changed, and the push result. When `STACKED_PRS` is non-empty, list each stacked PR with its author and the branch it targets. Then check whether the branch's old tip is still in its history: it is when `REMOTE_SHA` is empty or `git merge-base --is-ancestor "$REMOTE_SHA" HEAD` succeeds, which holds after every merge and after a rebase that only fast-forwarded. If it is, say that the stacked PRs need no change. Otherwise say that this branch's tip on origin moved from `REMOTE_SHA` to the new tip (`git rev-parse HEAD`), that the commits between the base and the old tip were rewritten, and that the author of each PR stacked on this branch may need to restack it onto the new tip, followed by the PRs stacked on that one. Leave out of that advice a PR whose branch is `$BASE` or `$DEFAULT`. Give the two shas, and for a deeper PR its `parent_sha` when it is not `-`, as the tip its parent had on origin at Step 1. Do not say which commit a PR was built on, and give no commands.
+Summarize the strategy and its reason, what `squash` and `resolve-conflicts` changed, and the push result. When `STACKED_PRS` is non-empty, list each stacked PR with its author and the branch it targets, then add one of these, and give no commands:
+
+- `UNCLEAR` says that `gh` and origin name different repositories, or that the two could not be compared: say that the stacked PRs may belong to another repository, and give no shas and no restack advice.
+- The strategy was merge: say that the stacked PRs need no change, because the merge did not rewrite the commits they are built on.
+- The strategy was squash or rebase, and `REMOTE_SHA` is empty or `git merge-base --is-ancestor "$REMOTE_SHA" HEAD` succeeds: say only that the commits already on origin were not rewritten. Do not say that the stacked PRs need no change.
+- Otherwise: say that this branch's tip on origin moved from `REMOTE_SHA` to the new tip (`git rev-parse HEAD`), that the commits between the base and the old tip were rewritten, and that the author of each PR stacked on this branch may need to restack it onto the new tip, followed by the PRs stacked on that one. Leave out of that advice a PR whose `cross_repo` is `false` and whose branch is `$BASE` or `$DEFAULT`. Give the two shas, and for a deeper PR its `parent_sha` when it is not `-`, as the tip its parent had on origin at Step 1. Do not say which commit a PR was built on.
