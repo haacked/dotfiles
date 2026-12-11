@@ -1,0 +1,3 @@
+[install]
+# Installs only package versions at least 3 days old, so a freshly published malicious version never installs. A project's own bunfig.toml wins.
+minimumReleaseAge = 259200

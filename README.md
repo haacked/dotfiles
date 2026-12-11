@@ -173,6 +173,8 @@ These scripts run pull request reviews through Claude Code or Codex. The `review
 | [`macos/LaunchAgents/`](macos/LaunchAgents) | macOS LaunchAgents. |
 | [`macos/set-defaults.sh`](macos/set-defaults.sh) | macOS defaults: Finder, Dock, screenshot location, etc. |
 | [`homebrew/install.sh`](homebrew/install.sh) | Homebrew bootstrap. |
+| [`pnpm/install.sh`](pnpm/install.sh) | Makes pnpm install only package versions at least 3 days old. A value already set, or a project's own setting, wins. pnpm 9 has no such setting, so it applies only where pnpm 10 or later runs. |
+| [`bun/bunfig.toml.symlink`](bun/bunfig.toml.symlink) | Global Bun config: installs only package versions at least 3 days old. |
 
 ## Adopting pieces of this
 
