@@ -431,13 +431,24 @@ test_pr_of_the_push_owner_precedes_another_forks_pr() {
     assert_eq "push owner's fork PR: PR" 7 "$PR"
 }
 
-test_only_a_fork_pr_is_used() {
+# A fork PR from another owner is a contributor's PR whose branch has the same name.
+test_only_another_owners_fork_pr_is_no_pr() {
     renamed_session_repo
-    STUB_PR_JSON='[{"number":9,"author":{"login":"contributor"},"baseRefName":"main","headRepositoryOwner":{"login":"contributor"},"isCrossRepository":true}]' \
+    STUB_PR_JSON='[{"number":9,"author":{"login":"contributor"},"baseRefName":"release","headRepositoryOwner":{"login":"contributor"},"isCrossRepository":true}]' \
         STUB_REVIEWS_JSON="$alice_review" facts
-    assert_eq "only a fork PR: exit 0" 0 "$rc"
-    assert_eq "only a fork PR: PR" 9 "$PR"
-    assert_eq "only a fork PR: merge" merge "$STRATEGY"
+    assert_eq "only another owner's fork PR: exit 0" 0 "$rc"
+    assert_eq "only another owner's fork PR: no PR" "" "$PR"
+    assert_eq "only another owner's fork PR: no reviewers" "" "$REVIEWERS"
+}
+
+# After a transfer, origin's URL names the former owner, who can own a fork too.
+test_pr_from_origins_repo_precedes_the_former_owners_fork_pr() {
+    renamed_session_repo
+    STUB_PR_JSON='[
+        {"number":9,"author":{"login":"me"},"baseRefName":"release","headRepositoryOwner":{"login":"acme"},"isCrossRepository":true},
+        {"number":7,"author":{"login":"me"},"baseRefName":"main","headRepositoryOwner":{"login":"newacme"},"isCrossRepository":false}]' facts
+    assert_eq "former owner's fork PR: exit 0" 0 "$rc"
+    assert_eq "former owner's fork PR: PR" 7 "$PR"
 }
 
 # The base check applies to a PR whose head owner is not origin's owner.
@@ -616,7 +627,8 @@ test_upstream_on_stacked_parent_is_unclear
 test_pr_on_another_base_refuses
 test_fork_pr_listed_first_is_not_chosen
 test_pr_of_the_push_owner_precedes_another_forks_pr
-test_only_a_fork_pr_is_used
+test_only_another_owners_fork_pr_is_no_pr
+test_pr_from_origins_repo_precedes_the_former_owners_fork_pr
 test_pr_of_another_owner_on_another_base_refuses
 test_pr_from_a_renamed_repo_is_found
 test_push_url_decides_the_owner

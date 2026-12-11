@@ -12,9 +12,9 @@
 #   REMOTE_BRANCH   branch on origin that BRANCH pushes to: its upstream's name
 #                   when the upstream is on origin and is not the base or default
 #                   branch, and BRANCH otherwise
-#   PR              number of an open PR whose head branch is REMOTE_BRANCH, empty
-#                   when there is none. A PR whose head repo has the owner in
-#                   origin's push URL comes first, then a PR that is not from a fork.
+#   PR              number of an open PR whose head branch is REMOTE_BRANCH, from the
+#                   PR's base repo or from a fork that the owner in origin's push URL
+#                   owns, empty when there is none
 #   PR_AUTHOR       login of the PR author
 #   ORG             owner of the GitHub repo, empty when gh could not find it
 #   REVIEWERS       comma-separated reviewers other than the PR author who are not bots
@@ -92,19 +92,21 @@ if [[ "$remote_branch" != "$branch" ]]; then
 fi
 
 pr="" pr_author="" reviewers=""
-# An origin URL without an owner leaves origin_owner empty, so no PR is preferred by owner.
+# An origin URL without an owner leaves origin_owner empty, so no fork PR counts.
 origin_url=$(git remote get-url --push origin 2>/dev/null) || origin_url=""
 origin_url=${origin_url%/}
 origin_url=${origin_url%.git}
 origin_owner=""
 [[ "$origin_url" =~ [:/]([^:/]+)/[^/]+$ ]] && origin_owner="${BASH_REMATCH[1]}"
 if pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state open --limit 100 --json number,author,baseRefName,headRepositoryOwner,isCrossRepository 2>/dev/null); then
-    # `gh pr list --head` also lists a fork's PR whose branch has the same name.
-    # The branch pushes to origin, so its PR's head belongs to the owner in origin's push URL.
-    # The sort only reorders the PRs, because that URL can name a repo by an old name or an alias.
-    pr_json=$(jq --arg owner "$origin_owner" 'sort_by([
-        ((.headRepositoryOwner.login // "" | ascii_downcase) != ($owner | ascii_downcase)),
-        .isCrossRepository])' <<<"$pr_json")
+    # `gh pr list --head` also lists a contributor's fork PR whose branch has the same name.
+    # A PR from origin's repo is not cross-repository.
+    # A PR from a fork counts only when origin's push URL names its owner, as when origin is the user's fork.
+    # A PR that is not cross-repository comes first, because after a transfer the URL can name the former owner.
+    pr_json=$(jq --arg owner "$origin_owner" '[.[] | select(
+            (.isCrossRepository | not)
+            or ($owner != "" and (.headRepositoryOwner.login // "" | ascii_downcase) == ($owner | ascii_downcase)))]
+        | sort_by(.isCrossRepository)' <<<"$pr_json")
     pr=$(jq -r '.[0].number // empty' <<<"$pr_json")
     pr_author=$(jq -r '.[0].author.login // empty' <<<"$pr_json")
     pr_base=$(jq -r '.[0].baseRefName // empty' <<<"$pr_json")
