@@ -84,6 +84,7 @@ test_no_pr_one_commit_rebases() {
     assert_eq "no PR, one commit: rebase" rebase "$STRATEGY"
     assert_eq "no PR, one commit: empty PR" "" "$PR"
     assert_eq "no PR, one commit: count" 1 "$COMMITS"
+    assert_eq "no PR, one commit: exit 0" 0 "$rc"
     assert_eq "no PR, one commit: clear" "" "$UNCLEAR"
 }
 
@@ -263,6 +264,7 @@ test_remote_sha_reported() {
     git_quiet push origin feature
     facts
     assert_eq "remote sha" "$(git rev-parse HEAD)" "$REMOTE_SHA"
+    assert_eq "pushed branch: exit 0" 0 "$rc"
     assert_eq "pushed branch: clear" "" "$UNCLEAR"
 }
 
@@ -428,6 +430,7 @@ test_chain_at_depth_cap_is_clear() {
     stacked_repo
     chain 5
     facts
+    assert_eq "chain of five: exit 0" 0 "$rc"
     assert_eq "chain of five: clear" "" "$UNCLEAR"
     assert_eq "chain of five: deepest level" 5 "$(stacked_field b5 level)"
 }
@@ -629,39 +632,78 @@ origin_url() {
 
 repo_note="so the PRs it found for this branch may be wrong"
 
-test_gh_repo_matches_origin_url_forms() {
-    local url
-    for url in https://github.invalid/Acme/Widgets.git git@github.invalid:acme/widgets git@github.invalid:/acme/widgets.git ssh://git@github.invalid/acme/widgets.git/ ssh://git@github.invalid:22/acme/widgets https://github.invalid:443/acme/widgets; do
-        new_repo
-        commit_as me@example.com "Me Myself"
-        origin_url "$url"
-        STUB_REPO_URL=https://github.invalid/acme/Widgets facts
-        assert_eq "gh repo matches $url: exit 0" 0 "$rc"
-        assert_not_contains "gh repo matches $url: no repo note" "$repo_note" "$UNCLEAR"
-    done
+# repo_check <origin url> <gh repo> -> runs the facts in a new repo whose
+# origin is <origin url>. The ssh command is one that fails, so no row
+# connects to a host.
+repo_check() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    origin_url "$1"
+    git config core.sshCommand false
+    STUB_REPO="$2" facts
 }
 
-test_gh_repo_other_than_origin_is_unclear() {
+# The check compares owner and name only. The host, the port, the user, and
+# the ssh command do not change the result.
+test_repo_check_compares_owner_and_name() {
     local url
-    for url in https://github.invalid/me/widgets.git git@github.invalid:me/widgets.git ssh://git@github.invalid/me/widgets https://other.invalid/acme/widgets.git git@other.invalid:acme/widgets; do
-        new_repo
-        commit_as me@example.com "Me Myself"
-        origin_url "$url"
-        STUB_REPO_URL=https://github.invalid/acme/widgets facts
-        assert_eq "gh repo differs from $url: exit 0" 0 "$rc"
-        assert_contains "gh repo differs from $url: unclear" "gh lists the PRs of github.invalid/acme/widgets, but origin is " "$UNCLEAR"
-    done
-}
+    while read -r url; do
+        repo_check "$url" acme/Widgets
+        assert_eq "same owner and name $url: exit 0" 0 "$rc"
+        assert_not_contains "same owner and name $url: no repo note" "$repo_note" "$UNCLEAR"
+    done <<'ROWS'
+https://github.invalid/Acme/Widgets.git
+https://token@github.invalid/acme/widgets
+https://github.invalid:443/acme/widgets
+https://github.invalid:8443/acme/widgets
+https://other.invalid/acme/widgets.git
+git@github.invalid:acme/widgets
+git@github.invalid:/acme/widgets.git
+github.invalid:acme/widgets
+git@work-gh:acme/widgets.git
+ssh://git@github.invalid/acme/widgets.git/
+ssh://git@github.invalid:22/acme/widgets
+ssh://git@github.invalid:0022/acme/widgets
+ssh://git@github.invalid:2222/acme/widgets
+ssh://deploy@work-gh/acme/widgets
+ssh://work-gh/acme/widgets
+ssh://git@ssh.github.com:443/acme/widgets.git
+ssh://git@SSH.GitHub.com:443/acme/widgets
+git+ssh://git@github.invalid/acme/widgets
+ssh+git://git@github.invalid/acme/widgets.git
+ROWS
+    repo_check git@work-gh:acme/widgets acme/widgets
+    GIT_SSH_COMMAND="ssh -F /nonexistent" GIT_SSH=/nonexistent STUB_REPO=acme/widgets facts
+    assert_eq "same owner and name under another ssh command: exit 0" 0 "$rc"
+    assert_not_contains "same owner and name under another ssh command: no repo note" "$repo_note" "$UNCLEAR"
 
-test_other_port_or_scheme_is_unclear() {
-    local url
-    for url in https://github.invalid:8443/acme/widgets ssh://git@github.invalid:2222/acme/widgets file://github.invalid/acme/widgets http://github.invalid/acme/widgets; do
-        new_repo
-        commit_as me@example.com "Me Myself"
-        origin_url "$url"
-        STUB_REPO_URL=https://github.invalid/acme/widgets facts
-        assert_contains "gh repo is not $url: unclear" "$repo_note" "$UNCLEAR"
-    done
+    local id
+    while read -r url id; do
+        repo_check "$url" acme/widgets
+        assert_eq "another owner or name $url: exit 0" 0 "$rc"
+        assert_contains "another owner or name $url: unclear" "gh lists the PRs of acme/widgets, but origin is $id, $repo_note" "$UNCLEAR"
+    done <<'ROWS'
+https://github.invalid/me/widgets.git me/widgets
+git@github.invalid:me/widgets.git me/widgets
+ssh://git@github.invalid/me/widgets me/widgets
+ssh://git@ssh.github.com:443/me/widgets me/widgets
+git@work-gh:acme/gadgets acme/gadgets
+https://github.invalid/acme/gadgets.git acme/gadgets
+https://github.invalid/widgets/acme widgets/acme
+ROWS
+
+    while read -r url; do
+        repo_check "$url" acme/widgets
+        assert_eq "unparsed origin url $url: exit 0" 0 "$rc"
+        assert_contains "unparsed origin url $url: unclear" "could not confirm that gh and origin name the same repository, $repo_note" "$UNCLEAR"
+    done <<'ROWS'
+file://github.invalid/acme/widgets
+http://github.invalid/acme/widgets
+git://github.invalid/acme/widgets
+https://github.invalid/group/acme/widgets
+https://github.invalid/widgets
+widgets
+ROWS
 }
 
 test_second_push_url_other_than_gh_repo_is_unclear() {
@@ -669,8 +711,8 @@ test_second_push_url_other_than_gh_repo_is_unclear() {
     commit_as me@example.com "Me Myself"
     origin_url https://github.invalid/acme/widgets.git https://github.invalid/acme/widgets.git
     git remote set-url --add --push origin git@github.invalid:me/widgets.git
-    STUB_REPO_URL=https://github.invalid/acme/widgets facts
-    assert_contains "second push url differs: unclear" "gh lists the PRs of github.invalid/acme/widgets, but origin is github.invalid/me/widgets" "$UNCLEAR"
+    STUB_REPO=acme/widgets facts
+    assert_contains "second push url differs: unclear" "gh lists the PRs of acme/widgets, but origin is me/widgets" "$UNCLEAR"
 }
 
 test_unused_fetch_url_is_not_compared() {
@@ -678,7 +720,8 @@ test_unused_fetch_url_is_not_compared() {
     commit_as me@example.com "Me Myself"
     origin_url https://github.invalid/acme/widgets.git https://github.invalid/acme/widgets.git
     git remote set-url --add origin https://github.invalid/me/unused.git
-    STUB_REPO_URL=https://github.invalid/acme/widgets facts
+    STUB_REPO=acme/widgets facts
+    assert_eq "unused fetch url: exit 0" 0 "$rc"
     assert_not_contains "unused fetch url: no repo note" "$repo_note" "$UNCLEAR"
 }
 
@@ -688,10 +731,11 @@ test_repo_mismatch_gives_no_parent_tips() {
     child_branch grandchild child
     stub_children feature "[$(pr_row 12 child)]"
     stub_children child "[$(pr_row 15 grandchild)]"
-    STUB_REPO_URL=https://github.invalid/acme/widgets facts
+    STUB_REPO=acme/widgets facts
     assert_eq "mismatch: both listed" "#12, #15" "$STACKED_PRS"
     assert_eq "mismatch: no parent tip for the child" - "$(stacked_field child parent_sha)"
     assert_eq "mismatch: no parent tip for the grandchild" - "$(stacked_field grandchild parent_sha)"
+    assert_eq "mismatch: exit 0" 0 "$rc"
     assert_not_contains "mismatch: no second note about the tip" "could not read the tip" "$UNCLEAR"
 }
 
@@ -704,6 +748,7 @@ test_unreadable_parent_tip_is_unclear() {
     assert_contains "unreadable parent tip: unclear" "could not read the tip of ghost on origin" "$UNCLEAR"
     stub_children ghost "[]"
     facts
+    assert_eq "unreadable tip of a head with no PRs on it: exit 0" 0 "$rc"
     assert_eq "unreadable tip of a head with no PRs on it: clear" "" "$UNCLEAR"
 }
 
@@ -725,34 +770,37 @@ test_failed_parent_tip_lookup_keeps_its_children() {
     assert_contains "failed tip lookup: unclear" "could not read the tip of child on origin" "$UNCLEAR"
 }
 
-# ssh_config <text> -> makes ssh read <text> as its only config file. ssh
-# takes its config from the account's home directory, not from HOME.
-ssh_config() {
-    printf '%s\n' "$1" >"${TESTTMP}/ssh_config"
-    printf '#!/usr/bin/env bash\nexec %q -F %q "$@"\n' "$(command -v ssh)" "${TESTTMP}/ssh_config" >"${TESTTMP}/bin/ssh"
-    chmod +x "${TESTTMP}/bin/ssh"
-    hash -r
-}
-
-test_ssh_host_alias_is_resolved() {
-    ssh_config $'Host work-gh\n  HostName github.invalid\nHost alt-gh\n  HostName github.invalid\n  Port 2222'
-    local url
-    for url in git@work-gh:acme/widgets.git ssh://git@work-gh/acme/widgets ssh://git@alt-gh:22/acme/widgets; do
-        new_repo
-        commit_as me@example.com "Me Myself"
-        origin_url "$url"
-        STUB_REPO_URL=https://github.invalid/acme/widgets facts
-        assert_not_contains "ssh alias $url: no repo note" "$repo_note" "$UNCLEAR"
-    done
-    for url in git@alt-gh:acme/widgets.git ssh://git@work-gh:2222/acme/widgets; do
-        new_repo
-        commit_as me@example.com "Me Myself"
-        origin_url "$url"
-        STUB_REPO_URL=https://github.invalid/acme/widgets facts
-        assert_contains "ssh alias with another port $url: unclear" "but origin is github.invalid:2222/acme/widgets" "$UNCLEAR"
-    done
-    rm -f "${TESTTMP}/bin/ssh"
-    hash -r
+test_stacked_lookup_that_is_not_a_list_is_unclear() {
+    local label answer
+    while IFS='|' read -r label answer; do
+        stacked_repo
+        commit_as me@example.com "Me Myself" 4
+        stub_children feature "$answer"
+        facts
+        assert_eq "lookup prints $label: exit 0" 0 "$rc"
+        assert_contains "lookup prints $label: unclear" "could not list the PRs stacked on feature" "$UNCLEAR"
+        assert_eq "lookup prints $label: nothing listed" "" "$STACKED_PRS"
+    done <<'ROWS'
+nothing|
+an object|{}
+null|null
+a string|"none"
+an object with a field|{"message":"Not Found"}
+an empty list and then a list of one|[] [{"number":12,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+an empty list and then null|[] null
+an empty list and then text|[]x
+two empty lists|[] []
+ROWS
+    stacked_repo
+    stub_children feature "[]"
+    facts
+    assert_eq "lookup prints an empty list: exit 0" 0 "$rc"
+    assert_eq "lookup prints an empty list: clear" "" "$UNCLEAR"
+    stub_children feature "[$(pr_row 12 child)]"
+    facts
+    assert_eq "lookup prints a list of one: listed" "#12" "$STACKED_PRS"
+    assert_eq "lookup prints a list of one: exit 0" 0 "$rc"
+    assert_eq "lookup prints a list of one: clear" "" "$UNCLEAR"
 }
 
 # git ls-remote also lists a ref whose name ends with the pattern.
@@ -774,8 +822,8 @@ test_push_url_other_than_gh_repo_is_unclear() {
     new_repo
     commit_as me@example.com "Me Myself"
     origin_url https://github.invalid/acme/widgets.git git@github.invalid:me/widgets.git
-    STUB_REPO_URL=https://github.invalid/acme/widgets facts
-    assert_contains "push url differs: unclear" "gh lists the PRs of github.invalid/acme/widgets, but origin is github.invalid/me/widgets" "$UNCLEAR"
+    STUB_REPO=acme/widgets facts
+    assert_contains "push url differs: unclear" "gh lists the PRs of acme/widgets, but origin is me/widgets" "$UNCLEAR"
 }
 
 test_rewritten_origin_url_is_compared_after_the_rewrite() {
@@ -783,26 +831,26 @@ test_rewritten_origin_url_is_compared_after_the_rewrite() {
     commit_as me@example.com "Me Myself"
     git config "url.$(git remote get-url origin).insteadOf" https://github.invalid/acme/widgets.git
     git remote set-url origin https://github.invalid/acme/widgets.git
-    STUB_REPO_URL=https://github.invalid/acme/widgets facts
-    assert_contains "insteadOf: unclear" "gh lists the PRs of github.invalid/acme/widgets, but origin is /" "$UNCLEAR"
+    STUB_REPO=acme/widgets facts
+    assert_contains "insteadOf: unclear" "gh lists the PRs of acme/widgets, but origin is " "$UNCLEAR"
 }
 
 test_unreadable_repo_is_unclear() {
     new_repo
     commit_as me@example.com "Me Myself"
-    STUB_FAIL=repo-url facts
+    STUB_FAIL=repo-name facts
     assert_eq "unreadable gh repo: exit 0" 0 "$rc"
     assert_contains "unreadable gh repo: unclear" "could not confirm that gh and origin name the same repository, $repo_note" "$UNCLEAR"
-    STUB_REPO_URL=widgets facts
+    STUB_REPO=widgets facts
     assert_contains "unparsed gh repo: unclear" "could not confirm that gh and origin name the same repository" "$UNCLEAR"
     origin_url widgets
-    STUB_REPO_URL=https://github.invalid/acme/widgets facts
+    STUB_REPO=acme/widgets facts
     assert_contains "unparsed origin url: unclear" "could not confirm that gh and origin name the same repository" "$UNCLEAR"
 }
 
 test_repo_mismatch_with_children_still_picks_merge() {
     one_child_repo
-    STUB_REPO_URL=https://github.invalid/acme/widgets facts
+    STUB_REPO=acme/widgets facts
     assert_eq "mismatch with children: merge" merge "$STRATEGY"
     assert_contains "mismatch with children: unclear" "$repo_note" "$UNCLEAR"
 }
@@ -871,17 +919,15 @@ test_parent_missing_on_origin_gives_unknown_parent_tip
 test_unpushed_branch_gives_unknown_parent_tip
 test_head_with_two_prs_is_listed_twice_and_searched_once
 test_stacked_round_trips
-test_gh_repo_matches_origin_url_forms
-test_gh_repo_other_than_origin_is_unclear
+test_repo_check_compares_owner_and_name
 test_push_url_other_than_gh_repo_is_unclear
-test_other_port_or_scheme_is_unclear
 test_second_push_url_other_than_gh_repo_is_unclear
 test_unused_fetch_url_is_not_compared
 test_repo_mismatch_gives_no_parent_tips
 test_unreadable_parent_tip_is_unclear
 test_tips_come_from_the_exact_ref
 test_failed_parent_tip_lookup_keeps_its_children
-test_ssh_host_alias_is_resolved
+test_stacked_lookup_that_is_not_a_list_is_unclear
 test_rewritten_origin_url_is_compared_after_the_rewrite
 test_unreadable_repo_is_unclear
 test_repo_mismatch_with_children_still_picks_merge

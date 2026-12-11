@@ -87,53 +87,29 @@ not_a_bot() {
 org=$(GH_PROMPT_DISABLED=1 gh repo view --json owner --jq .owner.login 2>/dev/null) || org=""
 [[ -n "$org" ]] || note "could not find the repo's owner on GitHub, so no reviewer or author can be classified"
 
-# ssh_host <host> [port] -> prints the host that ssh connects to for <host>
-# under the user's ssh config, followed by :port when the port is not 22. A
-# given [port] replaces the configured one. It prints <host> as given when
-# ssh can't resolve it.
-ssh_host() {
-    local host="$1" port="${2:-}" resolved
-    if resolved=$(ssh -G "$host" 2>/dev/null |
-        awk '$1 == "hostname" { h = $2 } $1 == "port" { p = $2 } END { if (h == "") exit 1; print h, p }'); then
-        host="${resolved% *}"
-        [[ -n "$port" ]] || port="${resolved#* }"
-    fi
-    [[ -z "$port" || "$port" == 22 ]] || host+=":$port"
-    echo "$host"
-}
-
-# repo_id <url> -> prints host/owner/name in lower case for an https, ssh, or
-# scp-like URL, with or without .git, and /owner/name for a local path. A port
-# other than the scheme's default stays in the host. It fails for any other URL.
+# repo_id <url> -> prints owner/name in lower case for an https, ssh, or
+# scp-like URL, with or without .git, and for a local path. It fails for any
+# other URL. The host is left out, because an ssh config alias, a port, or
+# GitHub's ssh.github.com endpoint can name the same host in another way.
 repo_id() {
-    local url="${1%/}" host path
+    local url="${1%/}"
     url="${url%.git}"
-    if [[ "$url" =~ ^https://([^/@]+@)?([^/@]+)/([^/]+/[^/]+)$ ]]; then
-        host="${BASH_REMATCH[2]%:443}" path="${BASH_REMATCH[3]}"
-    elif [[ "$url" =~ ^ssh://([^/@]+@)?([^/:@]+)(:([0-9]+))?/([^/]+/[^/]+)$ ]]; then
-        path="${BASH_REMATCH[5]}"
-        host=$(ssh_host "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}")
-    elif [[ "$url" =~ ^([^/@]+@)?([^/:@]+):/?([^/]+/[^/]+)$ ]]; then
-        path="${BASH_REMATCH[3]}"
-        host=$(ssh_host "${BASH_REMATCH[2]}")
-    elif [[ "$url" =~ ^/(.*/)?([^/]+/[^/]+)$ ]]; then
-        host="" path="${BASH_REMATCH[2]}"
-    else
-        return 1
-    fi
-    host="$host/$path"
-    echo "${host,,}"
+    [[ "$url" =~ ^(https|ssh|git\+ssh|ssh\+git)://[^/]+/([^/]+/[^/]+)$ ||
+        "$url" =~ ^([^/:]+):/?([^/]+/[^/]+)$ ||
+        "$url" =~ ^/(.*/)?([^/]+/[^/]+)$ ]] || return 1
+    echo "${BASH_REMATCH[2],,}"
 }
 
 # gh lists the PRs of the repository it resolves, which is not always the one
 # that origin fetches from and pushes to. Git fetches from origin's first URL
 # and pushes to every push URL.
 repo_problem=""
-if ! gh_url=$(GH_PROMPT_DISABLED=1 gh repo view --json url --jq .url 2>/dev/null) ||
-    ! gh_repo=$(repo_id "$gh_url") ||
+if ! gh_repo=$(GH_PROMPT_DISABLED=1 gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) ||
+    [[ ! "$gh_repo" =~ ^[^/]+/[^/]+$ ]] ||
     ! origin_urls=$(git remote get-url origin 2>/dev/null && git remote get-url --push --all origin 2>/dev/null); then
     repo_problem="could not confirm that gh and origin name the same repository"
 else
+    gh_repo="${gh_repo,,}"
     while IFS= read -r origin_url; do
         if ! origin_id=$(repo_id "$origin_url"); then
             repo_problem="could not confirm that gh and origin name the same repository"
@@ -227,9 +203,11 @@ queue=("1"$'\t'"$branch"$'\t'"$first_parent_sha")
 while ((${#queue[@]})); do
     IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
     queue=("${queue[@]:1}")
+    # Only output that is one JSON array says which PRs exist. jq's .[] prints
+    # no rows for no input and for an empty object, which would read as "no PRs".
     if ! children_json=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit "$PR_LIST_LIMIT" \
         --json number,headRefName,author,isCrossRepository 2>/dev/null) ||
-        ! children=$(jq -r '.[] | [.number, .headRefName, (.author.login // "" | if . == "" then "-" else . end), .isCrossRepository] | @tsv' <<<"$children_json"); then
+        ! children=$(jq -rs 'if length == 1 and (.[0] | type) == "array" then .[0][] else error("not one list") end | [.number, .headRefName, (.author.login // "" | if . == "" then "-" else . end), .isCrossRepository] | @tsv' <<<"$children_json"); then
         note "could not list the PRs stacked on $parent"
         continue
     fi

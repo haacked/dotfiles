@@ -5,14 +5,14 @@
 #
 # The stub answers:
 #   gh repo view                   STUB_ORG (default acme)
-#   gh repo view --json url        STUB_REPO_URL (default: origin's URL)
+#   gh repo view --json nameWithOwner  STUB_REPO (default: the last two parts of origin's URL)
 #   gh pr list --head <b>          STUB_PR_JSON (default [])
 #   gh pr list --base <b>          ${STUB_CHILDREN_DIR}/<b>.json, or [] when absent
 #   gh api graphql                 a team count of 1 for each login in STUB_TEAM_MEMBERS
 #   any other gh api call          STUB_REVIEWS_JSON (default [])
 #
-# STUB_FAIL names the call that exits non-zero: repo-view, repo-url (the
-# url lookup only), pr-list (the --head
+# STUB_FAIL names the call that exits non-zero: repo-view, repo-name (the
+# nameWithOwner lookup only), pr-list (the --head
 # lookup only), pr-base (every --base lookup), graphql, or api (the
 # reviews call only). STUB_FAIL_BASE=<b> fails only the --base lookup for <b>.
 
@@ -21,7 +21,7 @@ cat > "${TESTTMP}/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 cmd="$1"
 [[ "$cmd" == "repo" ]] && cmd="repo-$2"
-[[ "$cmd" == "repo-view" && " $* " == *" url "* ]] && cmd="repo-url"
+[[ "$cmd" == "repo-view" && " $* " == *" nameWithOwner "* ]] && cmd="repo-name"
 base=""
 if [[ "$1" == "pr" && "$2" == "list" ]]; then
     cmd="pr-list"
@@ -44,7 +44,7 @@ if [[ "$cmd" == "${STUB_FAIL:-}" || ("$cmd" == "pr-base" && -n "${STUB_FAIL_BASE
 fi
 case "$cmd" in
     repo-view) echo "${STUB_ORG-acme}" ;;
-    repo-url) echo "${STUB_REPO_URL-$(git remote get-url origin)}" ;;
+    repo-name) echo "${STUB_REPO-$(git remote get-url origin | sed -E 's|\.git$||; s|.*/([^/]+/[^/]+)$|\1|')}" ;;
     pr-list) echo "${STUB_PR_JSON:-[]}" ;;
     pr-base)
         if [[ -f "${STUB_CHILDREN_DIR}/${base}.json" ]]; then
