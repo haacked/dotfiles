@@ -1,21 +1,19 @@
 #!/usr/bin/env bash
-# Sourced by the sync-branch test suites after they set TESTTMP. It defines the
-# assertions and git fixtures both suites use. It also writes a gh stub to
+# Sourced by the sync-branch test suite after it sets TESTTMP. It defines the
+# assertions and git fixtures the suite uses. It also writes a gh stub to
 # ${TESTTMP}/bin and puts that directory first on PATH.
 #
 # The stub answers:
 #   gh repo view                   STUB_ORG (default acme)
-#   gh repo view --json nameWithOwner
-#                                  STUB_REPO (default: the owner/name that origin's URL ends with)
+#   gh repo view --json url        STUB_REPO_URL (default: origin's URL)
 #   gh pr list --head <b>          STUB_PR_JSON (default [])
 #   gh pr list --base <b>          ${STUB_CHILDREN_DIR}/<b>.json, or [] when absent
-#   gh api user                    STUB_USER (default me)
 #   gh api graphql                 a team count of 1 for each login in STUB_TEAM_MEMBERS
 #   any other gh api call          STUB_REVIEWS_JSON (default [])
 #
-# STUB_FAIL names the call that exits non-zero: repo-view, repo-name (the
-# nameWithOwner lookup only), pr-list (the --head
-# lookup only), pr-base (every --base lookup), api-user, graphql, or api (the
+# STUB_FAIL names the call that exits non-zero: repo-view, repo-url (the
+# url lookup only), pr-list (the --head
+# lookup only), pr-base (every --base lookup), graphql, or api (the
 # reviews call only). STUB_FAIL_BASE=<b> fails only the --base lookup for <b>.
 
 mkdir -p "${TESTTMP}/bin"
@@ -23,7 +21,7 @@ cat > "${TESTTMP}/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 cmd="$1"
 [[ "$cmd" == "repo" ]] && cmd="repo-$2"
-[[ "$cmd" == "repo-view" && " $* " == *" nameWithOwner "* ]] && cmd="repo-name"
+[[ "$cmd" == "repo-view" && " $* " == *" url "* ]] && cmd="repo-url"
 base=""
 if [[ "$1" == "pr" && "$2" == "list" ]]; then
     cmd="pr-list"
@@ -38,7 +36,6 @@ fi
 if [[ "$1" == "api" ]]; then
     case "${2:-}" in
         graphql) cmd="graphql" ;;
-        user | /user) cmd="api-user" ;;
     esac
 fi
 if [[ "$cmd" == "${STUB_FAIL:-}" || ("$cmd" == "pr-base" && -n "${STUB_FAIL_BASE:-}" && "$base" == "$STUB_FAIL_BASE") ]]; then
@@ -47,7 +44,7 @@ if [[ "$cmd" == "${STUB_FAIL:-}" || ("$cmd" == "pr-base" && -n "${STUB_FAIL_BASE
 fi
 case "$cmd" in
     repo-view) echo "${STUB_ORG-acme}" ;;
-    repo-name) echo "${STUB_REPO-$(git config --get remote.origin.url | sed -E 's|\.git$||; s|.*[:/]([^/:]+/[^/]+)$|\1|')}" ;;
+    repo-url) echo "${STUB_REPO_URL-$(git remote get-url origin)}" ;;
     pr-list) echo "${STUB_PR_JSON:-[]}" ;;
     pr-base)
         if [[ -f "${STUB_CHILDREN_DIR}/${base}.json" ]]; then
@@ -56,7 +53,6 @@ case "$cmd" in
             echo "[]"
         fi
         ;;
-    api-user) echo "${STUB_USER-me}" ;;
     graphql)
         login="" count=0
         for arg in "$@"; do
@@ -153,25 +149,4 @@ child_branch() {
 
 origin_sha() {
     git ls-remote origin "refs/heads/$1" | cut -f1
-}
-
-# shim_git <bash> -> runs <bash> before every git call, with the call's
-# arguments in "$@" and the real git's path in $real. restore_git removes the shim.
-shim_git() {
-    local real
-    restore_git
-    real=$(command -v git)
-    printf '#!/usr/bin/env bash\nreal=%q\n%s\nexec "$real" "$@"\n' "$real" "$1" >"${TESTTMP}/bin/git"
-    chmod +x "${TESTTMP}/bin/git"
-    hash -r
-}
-
-# fail_worktree_list -> makes `git worktree list` exit 1.
-fail_worktree_list() {
-    shim_git '[[ "${1:-} ${2:-}" == "worktree list" ]] && exit 1'
-}
-
-restore_git() {
-    rm -f "${TESTTMP}/bin/git"
-    hash -r
 }
