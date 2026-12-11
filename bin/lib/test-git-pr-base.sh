@@ -453,6 +453,12 @@ assert "push URL names another repository: the fetch repository's PR is not take
 git config --unset remote.origin.pushurl
 queried_heads >/dev/null
 
+git remote set-url --push origin "git@github.com:$ORIGIN_OWNER/upstream.git"
+rc=0; resolve GH_JSON="[$(pr_json security/foo "$ORIGIN_OWNER" parent 50)]" bash "$BIN" || rc=$?
+assert "scp push URL: PR is origin's upstream PR" test "$PR" = 50
+git config --unset remote.origin.pushurl
+queried_heads >/dev/null
+
 git remote set-url origin 'https://example.com/no owner/repo.git'
 rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
 check_eq "origin's URL shows no owner: only the local name is queried" "$(queried_heads)" child

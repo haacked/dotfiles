@@ -34,9 +34,10 @@
 # from a stacked parent has the parent as its upstream. A PR found through the
 # upstream name therefore adds a note. The local name's lookup prefers a PR
 # from that repository. When only another repository has a PR under the local
-# name, the upstream lookup still runs. That PR is the answer only when the
-# upstream has none. /ran and sync-branch-facts.sh look up the upstream name
-# first, so they can pick another PR when both names have one.
+# name, the upstream lookup still runs. The other repository's PR is the
+# answer only when the upstream name has no PR from origin's push repository.
+# /ran and sync-branch-facts.sh look up the upstream name first, so they can
+# pick another PR when both names have one.
 # An open PR's base is what GitHub actually diffs and merges against, so it
 # only has to resolve to a local ref. A config candidate must also strictly
 # narrow `git merge-base HEAD <ref>` beyond the default branch, which rejects
@@ -64,20 +65,23 @@ source "$_pr_base_lib_dir/git-origin-branch.sh"
 #       $3 = lowercased "<owner>/<name>" of the head repository, or empty when
 #            it is unknown
 _pr_base_open_pr() {
-  local owned='false'
-  if [ -n "$3" ]; then
-    owned="((.headRepositoryOwner.login // \"\") + \"/\" + (.headRepository.name // \"\") | ascii_downcase) == \"$3\""
-  fi
-  run_bounded "$2" env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
+  # shellcheck disable=SC2016 # $ENV is jq's, not the shell's.
+  run_bounded "$2" env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 PR_BASE_PUSH_REPO="$3" \
     gh pr list --head "$1" --state open --json number,baseRefName,headRepositoryOwner,headRepository \
-    --jq "[map(select($owned))[0], .[0]]"' | (.[0] // .[1] // {}) + {other: (.[0] == null)}
+    --jq '[map(select($ENV.PR_BASE_PUSH_REPO != "" and (((.headRepositoryOwner.login // "") + "/" + (.headRepository.name // "") | ascii_downcase) == $ENV.PR_BASE_PUSH_REPO)))[0], .[0]]
+      | (.[0] // .[1] // {}) + {other: (.[0] == null)}
       | [(.baseRefName // ""), (.number // "" | tostring), (if .other then "other" else "" end)] | @tsv'
+}
+
+# True when an _pr_base_open_pr line names a PR from origin's push repository.
+_pr_base_has_owned_pr() {
+  [ -n "${1%%$'\t'*}" ] && [ "${1##*$'\t'}" != other ]
 }
 
 # Prints the lowercased "<owner>/<name>" of the repository that a push to
 # origin reaches, read from origin's push URL. A PR's head branch is in that
-# repository. Prints nothing when the URL shows no owner and name that are safe
-# to put in a jq filter.
+# repository. Prints nothing when the URL does not end in an owner and a name
+# made of letters, digits, '.', '_', and '-'.
 _pr_base_push_repo() {
   local url="" name="" owner=""
   url=$(git remote get-url --push origin 2>/dev/null) || return 0
@@ -218,15 +222,14 @@ get_pr_base() {
     pr_line=$(_pr_base_open_pr "$branch" "$deadline" "$push_repo") || pr_rc=$?
     # The upstream lookup runs when the local name has no PR, and when only
     # another repository has a PR from a branch with the local name.
-    if [ "$pr_rc" -eq 0 ] && [ -n "$push_repo" ] &&
-      { [ -z "${pr_line%%$'\t'*}" ] || [ "${pr_line##*$'\t'}" = other ]; }; then
+    if [ "$pr_rc" -eq 0 ] && [ -n "$push_repo" ] && ! _pr_base_has_owned_pr "$pr_line"; then
       # The recorded parent is a bare branch name, or a name spelled with an
       # origin/ prefix. A bare name can itself start with origin/, so both
       # readings are excluded.
       lookup_head=$(origin_branch_name "$branch" "$default" "$cfg_parent" "${cfg_parent#origin/}")
       if [ "$lookup_head" != "$branch" ]; then
         upstream_line=$(_pr_base_open_pr "$lookup_head" "$deadline" "$push_repo") || pr_rc=$?
-        if [ -n "${upstream_line%%$'\t'*}" ] && [ "${upstream_line##*$'\t'}" != other ]; then
+        if _pr_base_has_owned_pr "$upstream_line"; then
           pr_line="$upstream_line"
         else
           lookup_head="$branch"
