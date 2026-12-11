@@ -11,7 +11,8 @@ Record every finding's verdict through the runner before you edit code, one call
 ```bash
 python3 scripts/correctness-review.py verdict --namespace <namespace> --run <run_id> --finding <n> \
   --verdict confirmed|dismissed|deferred --reason "<why>" \
-  [--rule "<rule>"] [--mechanism "<mechanism>"] [--origin <origin>] [--test "<path::name>"] [--reverses-fix | --no-reverses-fix]
+  [--rule "<rule>"] [--mechanism "<mechanism>"] [--origin <origin>] [--dimensions "<dimensions>"] \
+  [--test "<path::name>"] [--changed-rows "<rows>"] [--reverses-fix | --no-reverses-fix]
 ```
 
 - `<n>` counts the findings in `findings_file` from 1.
@@ -19,10 +20,10 @@ python3 scripts/correctness-review.py verdict --namespace <namespace> --run <run
 - A confirmed finding needs `--mechanism` and `--origin`.
   - `--mechanism` names the code mechanism that the finding's input goes through, in a few words that stay the same across reviews, such as `wildcard host matching` or `schedule author predicate`. Two findings that the same function or rule produces share a mechanism.
   - `--origin` is `regression` (the input worked before an earlier fix of this pass and breaks after it), `incomplete` (an earlier finding had the same root cause, and its fix handled only the reported input), `bad-test` (the test an earlier fix added does not test the fix, or the fix has no test), `pre-existing` (no fix of this pass introduced it), `again` (an earlier review raised it and the author dismissed or deferred it), or `new`. In the first review of a pass, use `new` or `pre-existing`, or the origin relative to the fix for a review comment when the pass reviews those fixes.
-  - `--rule` is the rule from **State the rule** below.
+  - `--rule` and `--dimensions` are the rule and the input dimensions from **State the rule** below.
   - `--reverses-fix` marks a finding whose fix would undo an earlier fix of this pass, such as switching a decision back.
-- Add `--test` once the fix's table test exists.
-- Recording the same verdict again for a finding keeps each field the call leaves out, so `--test` can be added alone with `--reason`. `--no-reverses-fix` clears that mark. A different verdict replaces the whole record.
+- Add `--test` once the fix's table test exists, and `--changed-rows` with the list from **Compare behavior before and after** below.
+- Recording the same verdict again for a finding keeps each field the call leaves out, so `--test` and `--changed-rows` can be added alone with `--reason`. `--no-reverses-fix` clears that mark. A different verdict replaces the whole record.
 
 The runner keeps these records in its fix log, which survives a context compaction. It puts every earlier review's findings, verdicts, reasons, and rules in the next review's prompt, so the reviewer does not raise a dismissed finding again without saying why the reason is wrong. It refuses the next review while a finding of the last one has no verdict.
 
@@ -31,7 +32,7 @@ Then run `python3 scripts/correctness-review.py status --namespace <namespace>` 
 - `fix`: fix the confirmed findings with the rules below.
 - `checkpoint`: run **The checkpoint** below, and fix nothing until it says to.
 - `review`: a fix commit exists, so run the next review.
-- `stop`: the pass is over. `.loop.reason` says whether the fixes converged or the pass stopped at the cap or after the checkpoint. The calling skill says how to report each confirmed finding that is left.
+- `stop`: the pass is over. `.loop.reason` says whether the fixes converged, the pass stopped at the cap or after the checkpoint, or a rebase or an amend replaced the commit the last review read, so that no review can continue the pass. The calling skill says how to report each confirmed finding that is left.
 
 ## State the rule
 
@@ -40,7 +41,7 @@ Before you edit code for a confirmed finding, write in the verdict's `--rule`:
 - The rule the code must satisfy for every input, in one sentence. Not "handle a paused schedule" but "a save that changes when the schedule next fires requires the saver to pass the access check".
 - For a guard that lists cases, the property that the guarded transformation needs, such as "every name in the copied filter resolves on the new table". The guard checks the property and refuses when it cannot show that the property holds.
 
-Then list the dimensions of input that reach the code, and the values of each. For a schedule predicate, those are the schedule's state, whether it recurs, and which fields the save changes.
+Then list in the verdict's `--dimensions` the dimensions of input that reach the code, and the values of each. For a schedule predicate, those are the schedule's state, whether it recurs, and which fields the save changes.
 
 ## Test a table, not the reported input
 
@@ -52,11 +53,11 @@ Run the table before the fix and see the rows for the finding fail. When a row p
 
 ## Compare behavior before and after
 
-When the fix changes a function with a clear input and output, run the table against the function as it is at HEAD, from `git show HEAD:<file>` in a scratch file or a detached worktree at HEAD, and against the fixed function. List each row whose result changed. Each changed row must be one that the rule says should change. When the code cannot run that way, list by reading which callers and which inputs now take a different path. Keep the list for the diff reader below and the summary.
+When the fix changes a function with a clear input and output, run the table against the function as the last review read it and against the fixed function. The commit the last review read is `input_sha` in the runner's output. Read the function from `git show <input_sha>:<file>` in a scratch file or from a detached worktree at that commit. That commit is HEAD unless the calling skill moved HEAD after the review, as `address-pr-reviews --no-commit` does, and HEAD there lacks the code the review read. Before the first review of a pass, compare against HEAD. List each row whose result changed. Each changed row must be one that the rule says should change. When the code cannot run that way, list by reading which callers and which inputs now take a different path. Record the list in the verdict's `--changed-rows`, so the diff reader below and the summary can read it from the fix log after a context compaction.
 
 ## A second model reads the fix diff
 
-After the fix and before the commit, dispatch one fresh agent that cannot edit, on a model other than the one that wrote the fix: Opus when Fable fixed, and Fable when another model fixed. In Codex, ask the reviewer CLI the same question. Give it the findings, their rules, the fix diff (`git diff --cached` or `git diff`), and the list of changed rows. Its one job is to name any of these:
+After the fix and before the commit, dispatch one fresh agent that cannot edit, on a model other than the one that wrote the fix: Opus when Fable fixed, and Fable when another model fixed. In Codex, ask the reviewer CLI the same question. Give it the findings, their rules, the fix diff, the path of the fix log (`.notes/<namespace>-correctness-review-fix-log.json`), and the list of changed rows. The fix diff is `git diff <input_sha>`, which shows every tracked change since the commit the last review read, staged or not, plus the contents of each new file that `git status --porcelain --untracked-files=all` lists as untracked. A new test file is often untracked, and no `git diff` shows it. Its one job is to name any of these:
 
 - an input that behaved correctly before this diff and behaves wrongly after it
 - an input that the rule covers and the diff does not
@@ -80,6 +81,8 @@ The runner sets `next_action` to `checkpoint` once per pass, before any fix, at 
 - Each mechanism has findings that this pass's fixes caused in at most one review.
 - Each finding still confirmed is `low` or `medium`.
 
+A pass with one review shows no trend, so it is not converging.
+
 When `.loop.converging.converging` is true, record the decision and go on to fix:
 
 ```bash
@@ -95,7 +98,7 @@ Otherwise the approach is in question. Do not write another special case. Dispat
 
 For each option it names the files, whether any are outside the PR's diff, the size in changed lines, and the earlier findings the option removes by construction. It says what would change its recommendation.
 
-Take the recommendation without asking when it is **Continue**, or when it changes only files the PR already changes, keeps every behavior the PR title and body promise, keeps every fix a human reviewer asked for, and is about 150 changed lines or fewer. Otherwise the user decides. The calling skill says how to ask, and what to do when nobody can answer. Record the decision, with each mechanism that a redesign or a removal covers:
+Take the recommendation without asking when it is **Continue**, or when it changes only files the PR already changes, keeps every behavior the PR title and body promise, and keeps every fix a human reviewer asked for. A redesign must also be about 150 changed lines or fewer, and a removal has no size limit. Otherwise the user decides. The calling skill says how to ask, and what to do when nobody can answer. Record the decision before any commit follows the review, with each mechanism that a redesign or a removal covers. Each `--mechanism` is the name of a group in `.loop.mechanisms`, written the same way, and the runner refuses any other name. The runner also refuses a redesign or a removal once a commit follows the review, because that commit cannot hold a design that was chosen after it:
 
 ```bash
 python3 scripts/correctness-review.py checkpoint --namespace <namespace> --decision continue|redesign|remove|stop \
@@ -104,4 +107,4 @@ python3 scripts/correctness-review.py checkpoint --namespace <namespace> --decis
 
 `stop` ends the pass with the findings unresolved, as when the user chooses to stop or an unattended run cannot ask.
 
-A redesign or a removal is one fix commit, and it follows every rule above. The whole table runs against it. The next review reads it with every earlier review in its prompt. The checkpoint runs once in a pass. When a review after a redesign or a removal still confirms a finding in a mechanism it covered, the runner says `stop`, and the finding is unresolved.
+A redesign or a removal is one fix commit, and it follows every rule above. The whole table runs against it. The next review reads it with every earlier review and the checkpoint's decision in its prompt, and after a removal its prompt leaves out the rules of the removed mechanism's findings. The checkpoint runs once in a pass. When a review after a redesign or a removal still confirms a finding in a mechanism it covered, the runner says `stop`, and the finding is unresolved.
