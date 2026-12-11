@@ -57,6 +57,8 @@ command -v jq > /dev/null 2>&1 || fail "Required command not found: jq"
 . "${SCRIPT_DIR}/../../../helpers/command-steps.sh" || fail "Cannot load command-steps.sh"
 # shellcheck source=../../../helpers/repo-context.sh
 . "${SCRIPT_DIR}/../../../helpers/repo-context.sh" || fail "Cannot load repo-context.sh"
+# shellcheck source=../../../../bin/lib/git-origin-branch.sh
+. "${SCRIPT_DIR}/../../../../bin/lib/git-origin-branch.sh" || fail "Cannot load git-origin-branch.sh"
 
 derive_org_repo || fail "No GitHub origin remote"
 repo_context_is_path_safe || fail "Unsafe org or repo name in the origin URL"

@@ -71,34 +71,6 @@ resolve_branch_name() {
     printf '%s\n' "$branch"
 }
 
-# Name the branch on origin that a local branch pushes to, and print it.
-#
-# A local branch can have another name from its branch on origin, as after
-# `gh pr checkout` or `git switch -c session --track origin/feature`. The name comes
-# from branch.<branch>.merge when branch.<branch>.remote is origin. A branch
-# created from its base tracks the base. That upstream is the PR's base and not
-# its head, so an upstream named in <excluded> prints <branch>. An upstream on
-# another remote, a pull ref, or no upstream also prints <branch>.
-#
-# Usage: origin_branch_name <branch> [excluded...]
-origin_branch_name() {
-    local branch="$1" remote merge name excluded
-    shift
-    remote=$(git config --get "branch.${branch}.remote" 2> /dev/null) || remote=""
-    # Git reads the first of several merge entries as the upstream.
-    merge=$(git config --get-all "branch.${branch}.merge" 2> /dev/null | sed -n 1p) || merge=""
-    name="${merge#refs/heads/}"
-    if [ "$remote" != origin ] || [[ "$merge" != refs/heads/?* ]]; then
-        name="$branch"
-    fi
-    for excluded in "$@"; do
-        if [ "$name" = "$excluded" ]; then
-            name="$branch"
-        fi
-    done
-    printf '%s\n' "$name"
-}
-
 # The captures come from a remote URL, which whoever set the remote controls:
 # git@github.com:../evil.git parses as an org of "..". Any caller that builds a
 # filesystem path out of REPO_ORG/REPO_REPO must pass this first, or the path
