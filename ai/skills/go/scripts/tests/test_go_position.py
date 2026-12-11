@@ -629,9 +629,9 @@ class PositionTest(unittest.TestCase):
         result, _ = self.assert_next(facts(done_entries(review_code=O), dirty=True), "Quality passes")
         self.assertIn("dirty", result["reason"])
 
-    def test_open_pr_found_records_it(self):
-        result, _ = self.assert_next(facts(entries_before("reviewhog-requested", pr=None)), "Request ReviewHog")
-        self.assertIn("record - pr: 7", result["actions"])
+    def test_unrecorded_pr_goes_to_open_the_pr(self):
+        result, _ = self.assert_next(facts(entries_before("reviewhog-requested", pr=None)), "Open the PR")
+        self.assertEqual(result["actions"], [])
 
     def test_open_pr_missing(self):
         self.assert_next(facts(entries_before("pr")), "Open the PR", github=FakeGitHub(number=None))
@@ -745,14 +745,14 @@ class PositionTest(unittest.TestCase):
                 self.assert_next(facts(entries_before("review-code", reviewhog_requested=O)), step, github=github)
                 self.assertEqual(github.commands[0][-2:], ["o/r", "7"])
 
-    def test_unrecorded_pr_is_found_on_the_branch(self):
-        github = real_github([OPEN_PR], {"pending": []}, pr=None)
-        result, _ = self.assert_next(facts(entries_before("pr")), "Request ReviewHog", github=github)
-        self.assertIn("record - pr: 7", result["actions"])
-        self.assertIn("✓ Open the PR: 7", result["steps"])
+    def test_unrecorded_pr_is_not_looked_up_by_branch(self):
+        github = real_github(pr=None)
+        result, _ = self.assert_next(facts(entries_before("pr")), "Open the PR", github=github)
+        self.assertEqual(github.commands, [])
+        self.assertEqual(result["actions"], [])
 
     def test_empty_github_output_raises(self):
-        for replies, entries in (([None], entries_before("pr")), ([None], entries_before("review-code", reviewhog_requested=O))):
+        for replies, entries in (([None], entries_before("review-code", reviewhog_requested=O)),):
             with self.subTest(entries=sorted(entries)):
                 github = real_github(*replies, pr=None if "pr" not in entries else OPEN_PR)
                 github.run = lambda command, what: go_position.GitHub.run(github, ["true"], what)

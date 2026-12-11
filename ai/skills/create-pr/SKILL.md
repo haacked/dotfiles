@@ -66,6 +66,7 @@ Determine the base branch and gather context. The base is normally the repo's de
 
 ```bash
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"     # append --parent <branch> if the user passed one
+branch="$(git branch --show-current)"   # the branch the helper resolved the PR for
 base="$BASE"                 # bare branch name: gh pr create --base and git ls-remote need this form
 stacked=$([ "$base" != "$DEFAULT" ] && echo true || echo false)
 ```
@@ -225,13 +226,15 @@ fi
 
 Don't push the parent automatically. Pushing it publishes another branch, so the user decides when.
 
-Then push HEAD to the PR's branch, which has another name from the local branch when the helper found the PR through the upstream:
+Then push. When a PR exists, the push goes to the PR's branch, which has another name from the local branch when the helper found the PR through the upstream. That push names `branch` from Step 2 and not HEAD, so it sends the branch the user confirmed even when another branch is checked out by now:
 
 ```bash
-if [ -n "$PR_HEAD" ] && [ "$PR_HEAD" != "$(git branch --show-current)" ]; then
-  git push origin "HEAD:refs/heads/$PR_HEAD"
-else
+if [ -z "$PR_HEAD" ]; then
   git push --set-upstream origin HEAD
+elif [ "$PR_HEAD" = "$branch" ]; then
+  git push --set-upstream origin "refs/heads/${branch}:refs/heads/${branch}"
+else
+  git push origin "refs/heads/${branch}:refs/heads/${PR_HEAD}"
 fi
 ```
 

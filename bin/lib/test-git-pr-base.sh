@@ -196,6 +196,37 @@ assert "unresolvable PR base: NOTES carries the fetch hint" notes_contain 'fetch
 helper_stderr GH_TSV=$'nosuchbase\t44' bash "$BIN"
 assert "unresolvable PR base: fetch hint on stderr" grep -q 'fetch origin nosuchbase' "$ERR"
 
+# ── Test: a fetch command in NOTES names the branch after a shell parses it ──
+
+# Prints the fourth word of the `git fetch origin <word>` command that NOTES
+# quotes between $2 and $3, as the shell $1 parses the command.
+hint_word() {
+  local cmd="${NOTES#*"$2"}"
+  cmd="${cmd%"$3"*}"
+  "$1" -c "set -- $cmd; printf '%s' \"\${4-}\"" 2>/dev/null || true
+}
+
+# zsh reads a word that starts with "=" as a command path, and bash does not.
+hint_shells=(bash)
+command -v zsh >/dev/null 2>&1 && hint_shells+=(zsh)
+
+# shellcheck disable=SC2016 # The names are literal.
+for name in nosuchbase 'release/$train' 'a$(echo x)b' 'a`echo x`b' 'a;b' "it's" '=foo'; do
+  rc=0; resolve GH_TSV="$name"$'\t44' bash "$BIN" || rc=$?
+  for sh in "${hint_shells[@]}"; do
+    check_eq "fetch hint for PR base [$name] in $sh: the command names the base" \
+      "$(hint_word "$sh" "run '" "' and retry")" "$name:refs/remotes/origin/$name"
+  done
+
+  git config branch.child.parent "$name"
+  rc=0; resolve bash "$BIN" || rc=$?
+  for sh in "${hint_shells[@]}"; do
+    check_eq "fetch hint for recorded parent [$name] in $sh: the command names the parent" \
+      "$(hint_word "$sh" "try '" "')")" "$name"
+  done
+  git config --unset branch.child.parent
+done
+
 # ── Test: gh failing warns; gh absent is silent ──────────────────────────────
 
 rc=0; resolve GH_RC=1 bash "$BIN" || rc=$?
@@ -475,6 +506,14 @@ rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
 check_eq "upstream is the default branch: only the local name is queried" "$(queried_heads)" child
 assert "upstream is the default branch: falls back to default" test "$SOURCE" = default
 assert "upstream is the default branch: NOTES is empty" test -z "$NOTES"
+
+# Git shortens the target of origin/HEAD to remotes/origin/main when a local
+# branch is named origin/main.
+git update-ref refs/heads/origin/main refs/remotes/origin/main
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "upstream is the default branch, local origin/main exists: only the local name is queried" "$(queried_heads)" child
+assert "upstream is the default branch, local origin/main exists: its PR is not taken" test -z "$PR"
+git update-ref -d refs/heads/origin/main
 
 # A child created with --track from a stacked parent: the parent's PR answers.
 set_upstream origin refs/heads/parent
