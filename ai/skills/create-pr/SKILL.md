@@ -65,22 +65,27 @@ Extract from user input:
 Determine the base branch and gather context. The base is normally the repo's default branch, but for stacked PRs it's the parent branch in the stack.
 
 ```bash
+branch="$(git branch --show-current)"
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"     # append --parent <branch> if the user passed one
-branch="$(git branch --show-current)"   # the branch the helper resolved the PR for
+[ "$(git branch --show-current)" = "$branch" ] || echo "branch changed during the lookup"
 base="$BASE"                 # bare branch name: gh pr create --base and git ls-remote need this form
 stacked=$([ "$base" != "$DEFAULT" ] && echo true || echo false)
 ```
 
-The helper resolves the stack-aware base, an existing open PR's base foremost (never silently retarget a PR someone already opened); the precedence and full key contract are documented in its header. This skill consumes `BASE` (bare name), `REF` (the diffable, origin-preferred form — use it for every log/diff below), `PR` (the open PR's number, if any), `PR_HEAD` (that PR's branch on origin), `DEFAULT`, and `NOTES` (non-empty when detection degraded). If the helper is not available or `base` is empty, tell the user and **stop**. If `NOTES` reports the PR's base has no local ref, it names the exact `git fetch` command — run it, then re-run the helper. If `NOTES` says the helper found the PR through the upstream branch, that PR may belong to the branch this one was created from: show the user `PR` and `PR_HEAD`, and **stop** until they confirm it is this branch's PR. On a yes, continue, and Step 8 pushes to `PR_HEAD`. On a no, `BASE` and `REF` are that PR's base and not this branch's, so **stop**: tell the user to run `git config branch.<branch>.parent <PR_HEAD>` with the local branch name and the value of `PR_HEAD`, and then to run `/create-pr --parent <base>`, where `<base>` is `PR_HEAD` or another branch that the new PR should target. The helper leaves a recorded parent out of its upstream lookup. It can ignore a recorded parent as rewritten or stale and fall back to the default branch, so `--parent` names the base. This rule holds for every run of the helper in this step.
+The helper reads the checked-out branch itself, between the two reads in the block. If the block prints `branch changed during the lookup`, `PR` and `PR_HEAD` can belong to another branch than `branch`, which Step 8 pushes: run the whole block again. This rule holds for every run of the block.
+
+The helper resolves the stack-aware base, an existing open PR's base foremost (never silently retarget a PR someone already opened); the precedence and full key contract are documented in its header. This skill consumes `BASE` (bare name), `REF` (the diffable, origin-preferred form — use it for every log/diff below), `PR` (the open PR's number, if any), `PR_HEAD` (that PR's branch on origin), `DEFAULT`, and `NOTES` (non-empty when detection degraded). If the helper is not available or `base` is empty, tell the user and **stop**. If `NOTES` reports the PR's base has no local ref, it names the exact `git fetch` command — run it, then run the whole block again. If `NOTES` says the helper found the PR through the upstream branch, that PR may belong to the branch this one was created from: show the user `PR` and `PR_HEAD`, and **stop** until they confirm it is this branch's PR. On a yes, continue, and Step 8 pushes to `PR_HEAD`. On a no, `BASE` and `REF` are that PR's base and not this branch's, so **stop**: tell the user to run `git config branch.<branch>.parent <PR_HEAD>` with the local branch name and the value of `PR_HEAD`, and then to run `/create-pr --parent <base>`, where `<base>` is `PR_HEAD` or another branch that the new PR should target. The helper leaves a recorded parent out of its upstream lookup. It can ignore a recorded parent as rewritten or stale and fall back to the default branch, so `--parent` names the base. This rule holds for every run of the helper in this step.
 
 `PR` can be empty-but-wrong in exactly two cases: `NOTES` says GitHub was unreachable, or you passed `--parent` (the override skips the PR lookup). Settle both before gathering anything else.
 
 If `NOTES` says GitHub was unreachable and you passed no `--parent`, `BASE` and `REF` came from local signals and may not be the PR's base. Run the whole block above again, so `base` and `stacked` follow the new `BASE`, and read `NOTES` as above. If `NOTES` still says GitHub was unreachable, tell the user you cannot tell whether this branch has an open PR, and **stop**.
 
-If you passed `--parent`, run the helper again without it and keep only its PR keys, so `BASE` and `REF` stay as the override set them:
+If you passed `--parent`, run the helper again without it and keep only its PR keys, so `BASE` and `REF` stay as the override set them. If this block prints `branch changed during the lookup`, run Step 2 again from the first block:
 
 ```bash
+[ "$(git branch --show-current)" = "$branch" ] || echo "branch changed during the lookup"
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh" 2>/dev/null | grep -E '^(PR|PR_HEAD|NOTES)=')"
+[ "$(git branch --show-current)" = "$branch" ] || echo "branch changed during the lookup"
 ```
 
 Then read `NOTES` from that run:
