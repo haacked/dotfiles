@@ -14,6 +14,8 @@ trap 'rm -rf "${TESTTMP}"' EXIT
 
 # shellcheck source=ai/skills/sync-branch/scripts/tests/lib.sh
 source "${SCRIPT_DIR}/lib.sh"
+# shellcheck source=ai/skills/sync-branch/scripts/stacked-branch-state.sh
+source "${SCRIPT_DIR}/../stacked-branch-state.sh"
 
 # new_repo -> creates a clone of a fresh bare origin and cd's into it. The
 # clone's feature branch has two commits over main and is pushed. Settings
@@ -48,21 +50,10 @@ local_sha() {
 # row <level> <pr> <head> <parent> <parent_sha> [eligible] [reason] [worktree] [cross_repo]
 # -> one STACKED row in the facts script's column order, with the lease read from origin.
 row() {
-    local head="$3" lease local_state=absent cross_repo="${9:-false}" local_ref
+    local head="$3" lease local_state cross_repo="${9:-false}"
     lease=$(origin_sha "$head")
     [[ "$cross_repo" == true ]] && lease=-
-    local_ref=$(local_sha "$head")
-    if [[ -z "$local_ref" ]]; then
-        local_state=absent
-    elif [[ "$local_ref" == "$lease" ]]; then
-        local_state=same
-    elif git merge-base --is-ancestor "$lease" "$local_ref" 2>/dev/null; then
-        local_state=ahead
-    elif git merge-base --is-ancestor "$local_ref" "$lease" 2>/dev/null; then
-        local_state=behind
-    else
-        local_state=diverged
-    fi
+    local_state=$(local_branch_state "$head" "$lease")
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
         "$1" "$2" "$head" "$4" "$5" me "$cross_repo" "$lease" "$local_state" "${8:--}" "${6:-yes}" "${7:--}"
 }
@@ -98,6 +89,7 @@ restack() {
     rc=0
     rm -rf "$RESTACK_TMP"
     mkdir -p "$RESTACK_TMP"
+    config_before=$(git config --local --list)
     out=$(TMPDIR="$RESTACK_TMP" "$RESTACK" "$@" 2>&1) || rc=$?
 }
 
@@ -128,6 +120,7 @@ assert_intact() {
     assert_eq "$1: worktree count" "$2" "$(worktree_count)"
     assert_eq "$1: no rebase in the current worktree" "" "$(ls -d "$(git rev-parse --absolute-git-dir)/rebase-merge" 2>/dev/null || true)"
     assert_eq "$1: temp directory removed" "" "$(ls -A "$RESTACK_TMP" 2>/dev/null || true)"
+    assert_eq "$1: repo config unchanged" "$config_before" "$(git config --local --list)"
 }
 
 # manual_rebase <new parent tip> <old parent tip>
@@ -230,6 +223,7 @@ test_conflict_aborts_and_skips_descendants() {
     assert_eq "conflict: local branch unchanged" "$c_lease" "$(local_sha conflicted)"
     assert_eq "conflict: descendant unchanged" "$kid_lease" "$(origin_sha conflicted-kid)"
     assert_restacked "conflict: sibling" sibling "$NEW_TIP" "$OLD_TIP" "$s_lease"
+    assert_eq "conflict: exit 0" 0 "$rc"
     assert_contains "conflict: reported" conflict "$(tr '[:upper:]' '[:lower:]' <<<"$out")"
     assert_contains "conflict: rebase command" "$(manual_rebase "$NEW_TIP" "$OLD_TIP")" "$out"
     assert_contains "conflict: push command" "$(manual_push conflicted "$c_lease")" "$out"
@@ -260,6 +254,8 @@ test_lease_rejection_skips_descendants() {
     assert_eq "lease rejection: origin keeps the other push" "$pushed" "$(origin_sha child)"
     assert_eq "lease rejection: local branch unchanged" "$lease" "$(local_sha child)"
     assert_eq "lease rejection: descendant unchanged" "$gc_lease" "$(origin_sha grandchild)"
+    assert_eq "lease rejection: exit 0" 0 "$rc"
+    assert_contains "lease rejection: reason" "the push to origin failed" "$out"
     assert_contains "lease rejection: push command" "$(manual_push child "$lease")" "$out"
     assert_contains "lease rejection: descendant waits for its parent" "after restacking #12" "$out"
     assert_intact "lease rejection" "$before"
@@ -290,6 +286,7 @@ test_in_use_row_command_runs_in_its_worktree() {
     rewrite_feature
     restack "$FACTS_FILE" "$NEW_TIP"
     assert_contains "in use: command runs in its worktree" "git -C $wt $(manual_rebase "$NEW_TIP" "$OLD_TIP")" "$out"
+    assert_not_contains "in use: no abort for a checked-out branch" "is rebasing or bisecting" "$out"
 }
 
 test_cross_repo_row_gets_rebase_only() {
@@ -338,6 +335,26 @@ test_skips_child_bisected_after_facts() {
     restack "$FACTS_FILE" "$NEW_TIP"
     assert_eq "bisected after facts: origin unchanged" "$lease" "$(origin_sha child)"
     assert_eq "bisected after facts: local branch unchanged" "$lease" "$(local_sha child)"
+    assert_contains "bisected after facts: ends the bisect first" "$(printf '%q' "$wt") is rebasing or bisecting child. Run git -C $(printf '%q' "$wt") rebase --abort or git -C $(printf '%q' "$wt") bisect reset first." "$out"
+}
+
+test_skips_child_rebasing_after_facts() {
+    new_repo
+    child_branch child feature
+    local lease wt git_dir
+    lease=$(origin_sha child)
+    write_facts "$(row 1 12 child feature "$OLD_TIP")"
+    wt="$(dirname "$PWD")/child-wt"
+    git worktree add -q --detach "$wt" child
+    git_dir=$(git -C "$wt" rev-parse --absolute-git-dir)
+    mkdir -p "$git_dir/rebase-merge"
+    echo refs/heads/child >"$git_dir/rebase-merge/head-name"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    rm -rf "$git_dir/rebase-merge"
+    assert_eq "rebasing after facts: origin unchanged" "$lease" "$(origin_sha child)"
+    assert_eq "rebasing after facts: local branch unchanged" "$lease" "$(local_sha child)"
+    assert_contains "rebasing after facts: aborts the rebase first" "$(printf '%q' "$wt") is rebasing or bisecting child. Run git -C $(printf '%q' "$wt") rebase --abort" "$out"
 }
 
 test_grandchild_of_skipped_child_untouched() {
@@ -445,6 +462,39 @@ test_update_refs_config_ignored() {
     assert_eq "update refs: branch inside the replayed range does not move" "$marker" "$(local_sha marker)"
 }
 
+test_hooks_disabled_in_temp_worktree() {
+    new_repo
+    child_branch child feature
+    local lease hooks
+    lease=$(origin_sha child)
+    hooks="$(dirname "$PWD")/hooks"
+    mkdir -p "$hooks"
+    printf '#!/bin/sh\nexit 1\n' >"$hooks/pre-rebase"
+    chmod +x "$hooks/pre-rebase"
+    git config core.hooksPath "$hooks"
+    write_facts "$(row 1 12 child feature "$OLD_TIP")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_restacked "hooks off" child "$NEW_TIP" "$OLD_TIP" "$lease"
+}
+
+test_rebase_failure_without_conflict_shows_error() {
+    new_repo
+    child_branch child feature
+    local lease
+    lease=$(origin_sha child)
+    write_facts "$(row 1 12 child feature "$OLD_TIP")"
+    rewrite_feature
+    git config commit.gpgsign true
+    git config gpg.format openpgp
+    git config gpg.program false
+    restack "$FACTS_FILE" "$NEW_TIP"
+    git config commit.gpgsign false
+    assert_eq "rebase failure: origin unchanged" "$lease" "$(origin_sha child)"
+    assert_contains "rebase failure: reason" "the rebase onto ${NEW_TIP:0:7} failed:" "$out"
+    assert_not_contains "rebase failure: not called a conflict" conflicts "$out"
+}
+
 test_cleanup_after_failure() {
     new_repo
     child_branch child feature
@@ -544,7 +594,7 @@ test_worktree_list_failure_skips_row() {
 test_unknown_worktree_prints_runnable_commands() {
     new_repo
     child_branch child feature
-    local unknown="(unknown: git worktree list failed)"
+    local unknown="$WORKTREE_LIST_FAILED"
     write_facts "$(row 1 12 child feature "$OLD_TIP" no "it is in use in $unknown" "$unknown")"
     rewrite_feature
     restack "$FACTS_FILE" "$NEW_TIP"
@@ -584,12 +634,15 @@ test_in_use_row_command_runs_in_its_worktree
 test_cross_repo_row_gets_rebase_only
 test_skips_child_checked_out_after_facts
 test_skips_child_bisected_after_facts
+test_skips_child_rebasing_after_facts
 test_grandchild_of_skipped_child_untouched
 test_print_only_pushes_nothing
 test_refuses_when_branch_not_pushed
 test_refuses_on_other_branch
 test_refuses_missing_facts_file
 test_update_refs_config_ignored
+test_hooks_disabled_in_temp_worktree
+test_rebase_failure_without_conflict_shows_error
 test_cleanup_after_failure
 test_facts_file_handoff
 test_behind_local_branch_keeps_origin_commits

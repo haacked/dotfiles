@@ -508,7 +508,7 @@ test_full_page_is_unclear() {
     stub_children feature "[$rows]"
     facts
     assert_eq "full page: exit 0" 0 "$rc"
-    assert_eq "full page: unclear" set "${UNCLEAR:+set}"
+    assert_contains "full page: unclear" "100 or more stacked PRs" "$UNCLEAR"
     assert_eq "full page: missing heads are ineligible" no "$(stacked_field ghost-1 eligible)"
 }
 
@@ -805,6 +805,16 @@ test_child_missing_on_origin_is_ineligible() {
     assert_eq "missing on origin: no lease" - "$(stacked_field ghost lease)"
 }
 
+test_unknown_parent_tip_is_ineligible() {
+    stacked_repo
+    child_branch ghostkid feature
+    stub_children feature "[$(pr_row 12 ghost)]"
+    stub_children ghost "[$(pr_row 15 ghostkid)]"
+    facts
+    assert_eq "unknown parent tip: exit 0" 0 "$rc"
+    assert_refused "unknown parent tip" ghostkid "parent's tip is unknown"
+}
+
 test_stacked_round_trips_with_sentinels() {
     local_state_repo
     git_quiet branch -D child
@@ -870,6 +880,7 @@ test_no_login_call_without_children
 test_other_author_child_is_ineligible
 test_author_login_compared_case_insensitively
 test_cross_repo_child_is_ineligible
+test_unknown_parent_tip_is_ineligible
 test_fork_head_with_shell_syntax_round_trips
 test_null_author_keeps_columns
 test_remote_only_child_lease_is_fetched

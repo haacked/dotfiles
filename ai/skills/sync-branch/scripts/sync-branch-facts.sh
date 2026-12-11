@@ -46,6 +46,7 @@ set -euo pipefail
 
 SQUASH_THRESHOLD=3
 MAX_STACK_DEPTH=5
+PR_LIST_LIMIT=100
 
 # shellcheck source=bin/lib/github-accounts.sh
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../../bin/lib/github-accounts.sh"
@@ -208,7 +209,7 @@ queue=("1"$'\t'"$branch"$'\t'"${remote_sha:--}")
 while ((${#queue[@]})); do
     IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
     queue=("${queue[@]:1}")
-    if ! children_json=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit 100 \
+    if ! children_json=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit "$PR_LIST_LIMIT" \
         --json number,headRefName,author,isCrossRepository 2>/dev/null) ||
         ! children=$(jq -r '.[] | [.number, .headRefName, (.author.login // "" | if . == "" then "-" else . end), .isCrossRepository] | @tsv' <<<"$children_json"); then
         note "could not list the PRs stacked on $parent"
@@ -219,7 +220,7 @@ while ((${#queue[@]})); do
         note "PRs are stacked more than $MAX_STACK_DEPTH levels above $branch; those above $parent were not checked"
         continue
     fi
-    (($(wc -l <<<"$children") < 100)) || note "$parent has 100 or more stacked PRs; only the first 100 were checked"
+    (($(wc -l <<<"$children") < PR_LIST_LIMIT)) || note "$parent has $PR_LIST_LIMIT or more stacked PRs; only the first $PR_LIST_LIMIT were checked"
     while IFS=$'\t' read -r number head author cross_repo; do
         # Only same-repo heads are searched below, so only they can form a
         # cycle. Two forks may open PRs from branches with the same name.
@@ -234,7 +235,7 @@ while ((${#queue[@]})); do
             fetch_if_missing "$lease" "$head" || lease="-"
         fi
         local_state=$(local_branch_state "$head" "$lease")
-        worktree=$(branch_in_use_at "$head") || worktree="(unknown: git worktree list failed)"
+        worktree=$(branch_in_use_at "$head") || worktree="$WORKTREE_LIST_FAILED"
         worktree="${worktree:--}"
         read_login
         refusals=$(restack_refusals "$head" "$author" "$cross_repo" "$parent_sha" "$lease" "$local_state" "$worktree")

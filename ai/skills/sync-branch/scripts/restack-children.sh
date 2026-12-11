@@ -88,11 +88,16 @@ print_commands() {
         echo "    git rebase --onto $new_parent $parent_sha"
         return
     fi
-    if [[ "$worktree" == "(unknown"* ]]; then
+    if [[ "$worktree" == "$WORKTREE_LIST_FAILED" ]]; then
         echo "    git worktree list failed, so check whether a worktree uses $q_head first."
         switch="git switch $q_head && "
     elif [[ "$worktree" != - ]]; then
         printf -v git 'git -C %q' "$worktree"
+        # A worktree that is rebasing or bisecting the branch has a detached
+        # HEAD. The rebase below would then move that HEAD and not the branch.
+        if [[ "$(git -C "$worktree" symbolic-ref --quiet --short HEAD 2>/dev/null || true)" != "$head" ]]; then
+            printf '    %q is rebasing or bisecting %s. Run %s rebase --abort or %s bisect reset first.\n' "$worktree" "$q_head" "$git" "$git"
+        fi
     else
         switch="git switch $q_head && "
     fi
@@ -170,9 +175,11 @@ while IFS=$'\t' read -r -u 3 level pr head parent parent_sha _author cross_repo 
         skip "could not check out $lease in a temporary worktree" "$new_parent"
         continue
     fi
-    if ! git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true rebase --quiet --no-update-refs --onto "$new_parent" "$parent_sha" >/dev/null 2>&1; then
+    if ! rebase_error=$(git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true rebase --quiet --no-update-refs --onto "$new_parent" "$parent_sha" 2>&1); then
+        why="the rebase onto ${new_parent:0:7} conflicts"
+        [[ -n "$(git -C "$wt" ls-files --unmerged)" ]] || why="the rebase onto ${new_parent:0:7} failed: ${rebase_error//$'\n'/ }"
         git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true rebase --abort >/dev/null 2>&1 || true
-        skip "the rebase onto ${new_parent:0:7} conflicts" "$new_parent"
+        skip "$why" "$new_parent"
         continue
     fi
     new_sha=$(git -C "$wt" rev-parse HEAD)

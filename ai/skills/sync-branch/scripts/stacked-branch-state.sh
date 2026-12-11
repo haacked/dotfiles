@@ -17,6 +17,11 @@
 #       Prints how the local branch relates to origin for an ahead, behind, or
 #       diverged state, such as "is behind origin".
 
+# The facts script writes this into a row's worktree column when
+# branch_in_use_at fails. The restack script must not print it as a path.
+# shellcheck disable=SC2034
+WORKTREE_LIST_FAILED="(unknown: git worktree list failed)"
+
 branch_in_use_at() {
     local branch="$1" porcelain line path="" git_dir
     porcelain=$(git worktree list --porcelain) || return 1
