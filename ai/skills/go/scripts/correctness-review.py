@@ -359,7 +359,12 @@ def loop_status(root, log):
     reviews = log["rounds"]
     last = reviews[-1]
     head = git(root, "rev-parse", "HEAD").decode().strip()
-    moved = head != last["input_sha"]
+    # A reset under address-pr-reviews --no-commit moves HEAD behind the reviewed head, which adds no fix commit.
+    moved = head != last["input_sha"] and subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", last["input_sha"], head],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
     trend = []
     for number, review in enumerate(reviews, 1):
         found = confirmed(review)
@@ -431,7 +436,10 @@ def chain_parent(args, log, head):
 def continue_pass(args, root, log, head):
     """The base and the earlier reviews for a review that continues the pass, or a refusal."""
     if log is None:
-        raise ValueError("No fix log exists, so the first review of a pass needs --base")
+        raise ValueError(
+            "No fix log exists, so no pass is under way to continue. "
+            "A review that starts a pass needs --base and no --fixes-run or --fixed-by"
+        )
     if (log.get("pr_url") or "").lower() != args.pr_url.lower():
         raise ValueError("The fix log belongs to a review of another pull request")
     if not args.fixed_by:
@@ -548,14 +556,16 @@ def record_verdict(args, paths):
                 f"--finding {args.finding} is not a finding of review {args.run}, which has {len(review['findings'])}"
             )
         finding = review["findings"][args.finding - 1]
+        # A second call with the same verdict, such as one that adds --test, keeps each field it leaves out.
+        same = finding.get("verdict") == args.verdict
+        for name in ("rule", "mechanism", "origin", "test"):
+            value = getattr(args, name)
+            if value is not None or not same:
+                finding[name] = value
         finding.update(
             verdict=args.verdict,
             reason=args.reason,
-            rule=args.rule,
-            mechanism=args.mechanism,
-            origin=args.origin,
-            test=args.test,
-            reverses_fix=args.reverses_fix,
+            reverses_fix=args.reverses_fix or (same and finding.get("reverses_fix", False)),
         )
     return finding
 
@@ -972,6 +982,9 @@ def run(args, root, paths, legacy):
             and previous.get("base_sha") == base_sha
             and previous.get("fixes_run") == fixes_run
             and not mark_stale(previous, root, before, recorded)["stale"]
+            # A review that finished before the runner kept a fix log cannot take verdicts, so it runs again.
+            and log is not None
+            and log["rounds"][-1]["run_id"] == previous["run_id"]
         ):
             return previous
         if before["dirty"]:

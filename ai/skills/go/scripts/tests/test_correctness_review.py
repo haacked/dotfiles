@@ -1453,7 +1453,108 @@ class CorrectnessReviewTests(unittest.TestCase):
                 result = self.invoke("run", "--pr-url", PR_URL, "--fixed-by", session, "--session-model", session)
                 self.assertNotIn("fixer_warning", self.output(result))
 
-    def test_a_verdict_waits_for_a_running_review(self):
+    def test_a_checkpoint_that_stops_the_pass_refuses_the_next_review(self):
+        self.chain(
+            [("high", "parser", "new")],
+            [("medium", "parser", "incomplete")],
+            [("low", "parser", "pre-existing")],
+        )
+        result = self.checkpoint("stop", "Not converging.", decided_by="user")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.commit("fix 2\n", "Fix round 2")
+        saved = self.state_path.read_bytes()
+
+        loop = self.loop()
+        self.assertEqual(loop["next_action"], "stop")
+        self.assertIn("stopped the pass", loop["reason"])
+        self.assert_refused_in_place(self.continue_review(), "pass has stopped", saved, 3)
+
+    def test_a_redesign_without_a_mechanism_stops_on_a_finding_in_any_mechanism(self):
+        self.chain(
+            [("high", "wildcard", "new")],
+            [("high", "wildcard", "regression")],
+            [("high", "wildcard", "regression")],
+        )
+        result = self.checkpoint("redesign", "Compare in Unicode space.", decided_by="fable")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.commit("redesign\n", "Redesign")
+        fourth = self.assert_success(self.continue_review())
+
+        self.verdict(fourth["run_id"], mechanism="ordering", origin="new")
+
+        self.assertEqual(self.loop()["next_action"], "stop")
+
+    def test_a_replacement_review_drops_the_checkpoint_of_the_review_it_replaces(self):
+        runs = self.chain(
+            [("high", "parser", "new")],
+            [("high", "parser", "incomplete")],
+            [("medium", "parser", "incomplete")],
+        )
+        self.assertEqual(self.checkpoint("continue", "Converging.").returncode, 0)
+        self.commit("user fix\n", "User fix")
+
+        self.assert_success(
+            self.continue_review("--fixes-run", runs[1]["run_id"], "--base", runs[1]["input_sha"])
+        )
+
+        log = json.loads((self.repo / ".notes/go-correctness-review-fix-log.json").read_text())
+        self.assertIsNone(log["checkpoint"])
+        self.assertEqual(len(log["rounds"]), 3)
+
+    def test_a_reset_behind_the_reviewed_head_leaves_the_findings_to_fix(self):
+        first = self.assert_success(self.run_review())
+        self.git("reset", "-q", "--soft", "HEAD^")
+        self.verdict(first["run_id"])
+
+        loop = self.loop()
+
+        self.assertEqual((loop["next_action"], loop["fix_commits"]), ("fix", 0))
+
+    def test_a_second_verdict_that_adds_a_test_keeps_the_rule(self):
+        first = self.assert_success(self.run_review())
+        self.verdict(first["run_id"], rule="Every read returns the stored value.", reverses_fix=True)
+
+        finding = self.verdict(first["run_id"], test="tests/test_value.py::test_reads_the_stored_value")
+
+        self.assertEqual(finding["rule"], "Every read returns the stored value.")
+        self.assertTrue(finding["reverses_fix"])
+        self.assertEqual(finding["test"], "tests/test_value.py::test_reads_the_stored_value")
+        changed = self.verdict(first["run_id"], verdict="dismissed", reason="A guard catches it.")
+        self.assertIsNone(changed["rule"])
+        self.assertFalse(changed["reverses_fix"])
+
+    def test_a_review_without_a_fix_log_runs_again_instead_of_being_reused(self):
+        first = self.assert_success(self.run_review())
+        (self.repo / ".notes/go-correctness-review-fix-log.json").unlink()
+
+        saved = self.state_path.read_bytes()
+
+        self.assert_refused_in_place(
+            self.continue_review("--fixes-run", first["run_id"], "--base", first["input_sha"]),
+            "no pass is under way",
+            saved,
+            1,
+        )
+        again = self.assert_success(self.run_review())
+
+        self.assertNotEqual(again["run_id"], first["run_id"])
+        self.verdict(again["run_id"])
+
+    def test_a_continuing_review_avoids_the_model_that_wrote_the_fixes(self):
+        self.fixed_review()
+
+        state = self.assert_success(self.invoke(
+            "run", "--pr-url", PR_URL, "--reviewer", "claude",
+            "--session-model", "claude-opus-5-5", "--fixed-by", "claude-fable-5-2"))
+        again = self.assert_success(self.invoke(
+            "run", "--pr-url", PR_URL, "--reviewer", "claude",
+            "--session-model", "claude-opus-5-5", "--fixed-by", "claude-opus-5-5"))
+
+        self.assertEqual(state["model"], "opus")
+        self.assertNotEqual(again["run_id"], state["run_id"])
+        self.assertEqual(again["model"], "fable")
+
+    def test_a_verdict_is_refused_while_a_review_runs(self):
         first = self.assert_success(self.run_review())
         with open(self.repo / ".notes/go-correctness-review.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
