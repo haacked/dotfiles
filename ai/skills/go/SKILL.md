@@ -306,11 +306,14 @@ If the test-gap dispatch from Determine position is still outstanding, collect a
 Check for an existing PR on the current branch. The helper looks up the local branch name and then the name of the branch's upstream on origin, and it takes origin's PR over a fork's PR from a branch of the same name:
 
 ```bash
+unset PR PR_HEAD NOTES
 eval "$(GIT_PR_BASE_TIMEOUT=30 bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh" 2>/dev/null | grep -E '^(PR|PR_HEAD|NOTES)=')"
+[ -n "${NOTES+set}" ] || echo "lookup failed"
 ```
 
-Read `NOTES` before `PR`, because `create-pr --force` updates a PR that it finds:
+The helper prints `NOTES` last, so the block prints `lookup failed` when the helper stopped before its end or printed nothing. An empty `PR` then says nothing about whether the branch has a PR. Read that line and `NOTES` before `PR`, because `create-pr --force` updates a PR that it finds:
 
+- The block printed `lookup failed`: repeat this lookup once. If it prints that again, `/go` cannot tell whether the branch has a PR, so it stops with a `## Blocked` entry that says so.
 - It says the PR's base has no local ref: an open PR exists, but `PR` is empty. Run the `git fetch` command it names and repeat this lookup.
 - It says GitHub was unreachable: repeat this lookup once. If it says so again, `/go` cannot tell whether the branch has a PR, so it stops with a `## Blocked` entry that says so.
 - It says the helper found the PR through the upstream branch: `/go` stops. Its later pushes and PR lookups use the local branch name, so they would miss PR `$PR` on `origin/$PR_HEAD`. Write a `## Blocked` entry that names `PR` and `PR_HEAD` and gives both ways on. When that PR is this branch's PR, run `git branch -m "$PR_HEAD"` and change the `branch:` line of `.notes/go-state.md` to `$PR_HEAD`, because `/go` ignores a state file that names another branch. When it is not, `origin/$PR_HEAD` is the branch this one was created from: run `git config branch.<branch>.parent "$PR_HEAD"` with the local branch name, so the helper leaves that branch out of its upstream lookup. Then open the PR with `/create-pr --parent "$PR_HEAD"`, because the helper can ignore a recorded parent as rewritten or stale, and `create-pr --force` would then open the PR against the default branch. Then run `/go` again.

@@ -191,41 +191,68 @@ assert "unresolvable PR base falls through to default" test "$SOURCE" = default
 assert "unresolvable PR base: BASE is the default branch" test "$BASE" = main
 assert "unresolvable PR base: PR stays empty" test -z "$PR"
 assert "unresolvable PR base: PR_HEAD stays empty" test -z "$PR_HEAD"
-assert "unresolvable PR base: NOTES carries the fetch hint" notes_contain 'fetch origin nosuchbase:refs/remotes/origin/nosuchbase'
+assert "unresolvable PR base: NOTES carries the fetch hint" notes_contain 'fetch origin refs/heads/nosuchbase:refs/remotes/origin/nosuchbase'
 
 helper_stderr GH_TSV=$'nosuchbase\t44' bash "$BIN"
-assert "unresolvable PR base: fetch hint on stderr" grep -q 'fetch origin nosuchbase' "$ERR"
+assert "unresolvable PR base: fetch hint on stderr" grep -q 'fetch origin refs/heads/nosuchbase:' "$ERR"
 
-# ── Test: a fetch command in NOTES names the branch after a shell parses it ──
+# ── Test: a fetch command in NOTES fetches the branch the helper read ────────
 
-# Prints the fourth word of the `git fetch origin <word>` command that NOTES
-# quotes between $2 and $3, as the shell $1 parses the command.
+# Prints the `git fetch` command that NOTES quotes between $1 and $2.
+hint_command() {
+  local cmd="${NOTES#*"$1"}"
+  printf '%s' "${cmd%"$2"*}"
+}
+
+# Prints the fourth word of that command, as the shell $1 parses the command.
 hint_word() {
-  local cmd="${NOTES#*"$2"}"
-  cmd="${cmd%"$3"*}"
-  "$1" -c "set -- $cmd; printf '%s' \"\${4-}\"" 2>/dev/null || true
+  "$1" -c "set -- $(hint_command "$2" "$3"); printf '%s' \"\${4-}\"" 2>/dev/null || true
 }
 
 # zsh reads a word that starts with "=" as a command path, and bash does not.
 hint_shells=(bash)
 command -v zsh >/dev/null 2>&1 && hint_shells+=(zsh)
 
-# shellcheck disable=SC2016 # The names are literal.
-for name in nosuchbase 'release/$train' 'a$(echo x)b' 'a`echo x`b' 'a;b' "it's" '=foo'; do
-  rc=0; resolve GH_TSV="$name"$'\t44' bash "$BIN" || rc=$?
+# Git reads a "+" at the start of a refspec as its force flag. origin has the
+# branch that the rest of +plus names, at another commit.
+git -C "$UPSTREAM" update-ref refs/heads/plus "$M1_SHA"
+PARENT_SHA=$(git -C "$UPSTREAM" rev-parse refs/heads/parent)
+
+# Checks the command of the last resolve()'s note in each shell. When origin
+# has the branch $name, it also runs the command and checks the fetched commit.
+check_hint() {  # $1 = note site, $2 $3 = the text around the command in NOTES
+  local sh
   for sh in "${hint_shells[@]}"; do
-    check_eq "fetch hint for PR base [$name] in $sh: the command names the base" \
-      "$(hint_word "$sh" "run '" "' and retry")" "$name:refs/remotes/origin/$name"
+    check_eq "fetch hint for $1 [$name] in $sh: the command names the branch" \
+      "$(hint_word "$sh" "$2" "$3")" "refs/heads/$name:refs/remotes/origin/$name"
+    [ "$on_origin" = true ] || continue
+    "$sh" -c "$(hint_command "$2" "$3")" >/dev/null 2>&1 || true
+    check_eq "fetch hint for $1 [$name] in $sh: the fetch stores the branch's commit" \
+      "$(git rev-parse --verify --quiet "refs/remotes/origin/$name" || true)" "$PARENT_SHA"
+    git update-ref -d "refs/remotes/origin/$name"
   done
+}
+
+# shellcheck disable=SC2016 # The names are literal.
+for name in nosuchbase 'release/$train' 'a$(echo x)b' 'a`echo x`b' 'a;b' "it's" '=foo' '+plus'; do
+  # Git refuses a branch name that holds a space.
+  on_origin=false
+  if git check-ref-format "refs/heads/$name"; then
+    on_origin=true
+    git -C "$UPSTREAM" update-ref "refs/heads/$name" "$PARENT_SHA"
+  fi
+
+  rc=0; resolve GH_TSV="$name"$'\t44' bash "$BIN" || rc=$?
+  check_hint "PR base" "run '" "' and retry"
 
   git config branch.child.parent "$name"
   rc=0; resolve bash "$BIN" || rc=$?
-  for sh in "${hint_shells[@]}"; do
-    check_eq "fetch hint for recorded parent [$name] in $sh: the command names the parent" \
-      "$(hint_word "$sh" "try '" "')")" "$name"
-  done
+  check_hint "recorded parent" "try '" "')"
   git config --unset branch.child.parent
+
+  [ "$on_origin" = false ] || git -C "$UPSTREAM" update-ref -d "refs/heads/$name"
 done
+git -C "$UPSTREAM" update-ref -d refs/heads/plus
 
 # ── Test: gh failing warns; gh absent is silent ──────────────────────────────
 
@@ -514,6 +541,42 @@ rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
 check_eq "upstream is the default branch, local origin/main exists: only the local name is queried" "$(queried_heads)" child
 assert "upstream is the default branch, local origin/main exists: its PR is not taken" test -z "$PR"
 git update-ref -d refs/heads/origin/main
+
+# The default branch is itself named remotes/origin/main, and main is another
+# branch that has a PR.
+git update-ref refs/remotes/origin/remotes/origin/main refs/remotes/origin/main
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/remotes/origin/main
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "default is named remotes/origin/main, upstream is main: the upstream is queried" "$(queried_heads)" child,main
+assert "default is named remotes/origin/main, upstream is main: PR" test "$PR" = 60
+set_upstream origin refs/heads/remotes/origin/main
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "default is named remotes/origin/main, upstream is the default: only the local name is queried" "$(queried_heads)" child
+git update-ref -d refs/remotes/origin/remotes/origin/main
+
+set_upstream origin refs/heads/main
+git symbolic-ref --delete refs/remotes/origin/HEAD
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "upstream is the default branch, origin/HEAD is unset: only the local name is queried" "$(queried_heads)" child
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+
+# A tag has the branch's name. Git then shortens HEAD to heads/child.
+git tag child origin/main
+set_upstream origin refs/heads/child
+rc=0; resolve GH_PRS="$PRS" bash "$BIN" || rc=$?
+check_eq "tag named like the branch: the branch name is queried" "$(queried_heads)" child
+assert "tag named like the branch: PR" test "$PR" = 42
+assert "tag named like the branch: PR_HEAD" test "$PR_HEAD" = child
+set_upstream origin refs/heads/security/foo
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "tag named like the branch: the upstream is read from the branch's config" "$(queried_heads)" child,security/foo
+assert "tag named like the branch: the upstream's PR" test "$PR" = 50
+git config branch.child.parent parent
+rc=0; resolve bash "$BIN" || rc=$?
+assert "tag named like the branch: the recorded parent is read" test "$SOURCE" = config
+git config --unset branch.child.parent
+git tag -d child >/dev/null
+queried_heads >/dev/null
 
 # A child created with --track from a stacked parent: the parent's PR answers.
 set_upstream origin refs/heads/parent

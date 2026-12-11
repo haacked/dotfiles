@@ -88,6 +88,15 @@ _pr_base_shell_word() {
   esac
 }
 
+# Prints the command that fetches origin's branch $1 into its tracking ref.
+# The source is a full ref, because git reads a "+" at the start of a refspec
+# as its force flag and then fetches the branch that the rest names.
+_pr_base_fetch_command() {
+  local quoted=""
+  quoted=$(_pr_base_shell_word "$1")
+  printf 'git fetch origin refs/heads/%s:refs/remotes/origin/%s' "$quoted" "$quoted"
+}
+
 # Prints the lowercased "<owner>/<name>" of the repository that a push to
 # origin reaches, read from origin's push URL. A PR's head branch is in that
 # repository. Prints nothing when the URL does not end in an owner and a name
@@ -158,7 +167,7 @@ _pr_base_vet() {
   fi
   vet_ref=$(_pr_base_resolve_ref "$candidate")
   if [ -z "$vet_ref" ]; then
-    _pr_base_note "ignoring recorded parent '$candidate' (no such ref; try 'git fetch origin $(_pr_base_shell_word "$candidate")')"
+    _pr_base_note "ignoring recorded parent '$candidate' (no such ref; try '$(_pr_base_fetch_command "$candidate")')"
     return 1
   fi
   if ! _pr_base_narrows "$vet_ref" "$default_ref"; then
@@ -196,7 +205,9 @@ get_pr_base() {
   [ -z "$default" ] && default="main"
   default_ref=$(_pr_base_resolve_ref "$default")
   default_ref="${default_ref:-$default}"
-  branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=""
+  # `git symbolic-ref --short HEAD` prints heads/<name> when a tag has the
+  # branch's name.
+  branch=$(git branch --show-current 2>/dev/null) || branch=""
   if [ -n "$branch" ]; then
     cfg_parent=$(git config --get "branch.$branch.parent" 2>/dev/null) || cfg_parent=""
   fi
@@ -227,7 +238,7 @@ get_pr_base() {
   #    hand-created stacked PRs. `gh pr list --head` queries the API by branch
   #    name, so it works in worktrees and after re-clones.
   if [ -z "$base" ] && [ -n "$branch" ] && command -v gh >/dev/null 2>&1; then
-    local pr_line="" pr_rc=0 pr_base="" lookup_head="$branch" push_repo="" upstream_line=""
+    local pr_line="" pr_rc=0 pr_base="" lookup_head="$branch" push_repo="" upstream_line="" default_head=""
     push_repo=$(_pr_base_push_repo)
     pr_line=$(_pr_base_open_pr "$branch" "$deadline" "$push_repo") || pr_rc=$?
     # The upstream lookup runs when the local name has no PR, and when only
@@ -235,9 +246,15 @@ get_pr_base() {
     if [ "$pr_rc" -eq 0 ] && [ -n "$push_repo" ] && ! _pr_base_has_owned_pr "$pr_line"; then
       # The recorded parent is a bare branch name, or a name spelled with an
       # origin/ prefix. A bare name can itself start with origin/, so both
-      # readings are excluded. Git spells the default branch
-      # remotes/origin/<name> when a local branch is named origin/<name>.
-      lookup_head=$(origin_branch_name "$branch" "$default" "${default#remotes/origin/}" "$cfg_parent" "${cfg_parent#origin/}")
+      # readings are excluded. The full target of origin/HEAD names the
+      # default branch. $default is remotes/origin/<name> when a local branch
+      # is named origin/<name>.
+      default_head=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null) || default_head=""
+      case "$default_head" in
+        refs/remotes/origin/?*) default_head="${default_head#refs/remotes/origin/}" ;;
+        *) default_head="$default" ;;
+      esac
+      lookup_head=$(origin_branch_name "$branch" "$default_head" "$cfg_parent" "${cfg_parent#origin/}")
       if [ "$lookup_head" != "$branch" ]; then
         upstream_line=$(_pr_base_open_pr "$lookup_head" "$deadline" "$push_repo") || pr_rc=$?
         if _pr_base_has_owned_pr "$upstream_line"; then
@@ -266,9 +283,7 @@ get_pr_base() {
             _pr_base_note "found open PR #$pr through the upstream branch '$pr_head', not '$branch'; confirm origin/$pr_head is this branch's PR branch and not a branch it was created from"
           fi
         else
-          local quoted=""
-          quoted=$(_pr_base_shell_word "$pr_base")
-          _pr_base_note "open PR targets '$pr_base' but no local ref matches; run 'git fetch origin $quoted:refs/remotes/origin/$quoted' and retry"
+          _pr_base_note "open PR targets '$pr_base' but no local ref matches; run '$(_pr_base_fetch_command "$pr_base")' and retry"
         fi
       fi
     fi
