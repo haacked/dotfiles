@@ -633,13 +633,12 @@ origin_url() {
 repo_note="so the PRs it found for this branch may be wrong"
 
 # repo_check <origin url> <gh repo> -> runs the facts in a new repo whose
-# origin is <origin url>. The ssh command is one that fails, so no row
+# origin is <origin url>. lib.sh sets an ssh command that fails, so no row
 # connects to a host.
 repo_check() {
     new_repo
     commit_as me@example.com "Me Myself"
     origin_url "$1"
-    git config core.sshCommand false
     STUB_REPO="$2" facts
 }
 
@@ -703,6 +702,16 @@ git://github.invalid/acme/widgets
 https://github.invalid/group/acme/widgets
 https://github.invalid/widgets
 widgets
+../mirrors/acme/widgets.git
+ROWS
+
+    while read -r url; do
+        repo_check "$url" acme/widgets
+        assert_eq "origin url in a form the check does not read $url: exit 0" 0 "$rc"
+        assert_contains "origin url in a form the check does not read $url: unclear" "$repo_note" "$UNCLEAR"
+    done <<'ROWS'
+git@[2001:db8::1]:acme/widgets.git
+ssh://git@work-gh/acme/%77idgets.git
 ROWS
 }
 
@@ -790,6 +799,34 @@ an empty list and then a list of one|[] [{"number":12,"headRefName":"child","aut
 an empty list and then null|[] null
 an empty list and then text|[]x
 two empty lists|[] []
+a list of an empty object|[{}]
+a list of null|[null]
+a PR with no number|[{"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR whose number is a string|[{"number":"12","headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a PR with no head|[{"number":12,"author":{"login":"me"},"isCrossRepository":false}]
+a PR with an empty head|[{"number":12,"headRefName":"","author":{"login":"me"},"isCrossRepository":false}]
+a PR with no fork flag|[{"number":12,"headRefName":"child","author":{"login":"me"}}]
+a PR whose fork flag is a string|[{"number":12,"headRefName":"child","author":{"login":"me"},"isCrossRepository":"false"}]
+a whole PR and then a PR with no fork flag|[{"number":12,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false},{"number":15,"headRefName":"other","author":{"login":"me"}}]
+ROWS
+    local bytes
+    while IFS='|' read -r label bytes; do
+        stacked_repo
+        commit_as me@example.com "Me Myself" 4
+        mkdir -p "$STUB_CHILDREN_DIR"
+        # shellcheck disable=SC2059
+        printf "$bytes" >"${STUB_CHILDREN_DIR}/feature.json"
+        facts
+        assert_eq "lookup prints $label: exit 0" 0 "$rc"
+        assert_contains "lookup prints $label: unclear" "could not list the PRs stacked on feature" "$UNCLEAR"
+        assert_eq "lookup prints $label: nothing listed" "" "$STACKED_PRS"
+    done <<'ROWS'
+an empty list and then a NUL byte|[]\0
+an empty list, a NUL byte, and a newline|[]\0\n
+a NUL byte inside an empty list|[\0]
+an empty list, a NUL byte, and a list of one|[]\0[{"number":12,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]
+a list of one, a NUL byte, and text|[{"number":12,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]\0garbage
+a list of one, a newline, and a NUL byte|[{"number":12,"headRefName":"child","author":{"login":"me"},"isCrossRepository":false}]\n\0
 ROWS
     stacked_repo
     stub_children feature "[]"

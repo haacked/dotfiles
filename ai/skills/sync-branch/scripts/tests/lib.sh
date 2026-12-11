@@ -72,6 +72,9 @@ export PATH="${TESTTMP}/bin:${PATH}"
 export STUB_CHILDREN_DIR="${TESTTMP}/children"
 export STUB_TEAM_MEMBERS="alice carol"
 export GITHUB_ACCOUNTS_FILE="${TESTTMP}/accounts.tsv"
+# Git prefers GIT_SSH_COMMAND to core.sshCommand and GIT_SSH, so an ssh command
+# that the suite inherits never runs.
+export GIT_SSH_COMMAND=false
 
 # stub_children <base> <json> -> makes `gh pr list --base <base>` print <json>.
 stub_children() {

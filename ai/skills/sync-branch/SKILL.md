@@ -65,6 +65,8 @@ The strategy is `strategy_arg` when given, otherwise `STRATEGY`. Before acting, 
 
 If `BEHIND` is `0`, report that the branch already contains `$BASE` and **stop**.
 
+Ask the user before running any strategy, merge included, when `UNCLEAR` says that `gh` and origin name different repositories, or that the two could not be compared, while `SOURCE` is `pr`. The base then came from a PR that may belong to another repository. Name the base and that PR, ask whether that base is right, and stop unless the user confirms it. An answer to another question in this step, such as a pick of "Rewrite anyway", does not confirm the base.
+
 Ask the user before running squash or rebase when any of these hold, and stop unless they confirm:
 
 - `UNCLEAR` is non-empty.
@@ -76,7 +78,7 @@ Ask the user before running squash or rebase when any of these hold, and stop un
 
   Only an explicit pick of 1 or 2 counts; a bare "yes" or "continue" is not a pick, so ask again. Option 1 changes the strategy to merge for Steps 4 and 5.
 
-For merge, report a non-empty `UNCLEAR` and continue, because a merge rewrites no history. The exception is an `UNCLEAR` that says that `gh` and origin name different repositories, or that the two could not be compared, while `SOURCE` is `pr`. The base then came from a PR that may belong to another repository, so name the base and that PR, ask before merging, and stop unless the user confirms.
+For merge, report a non-empty `UNCLEAR` and continue, because a merge rewrites no history. The question about a base that came from a PR, above, still comes first.
 
 ### 4. Update the Branch
 
@@ -126,5 +128,7 @@ Summarize the strategy and its reason, what `squash` and `resolve-conflicts` cha
 
 - `UNCLEAR` says that `gh` and origin name different repositories, or that the two could not be compared: say that the stacked PRs may belong to another repository, and give no shas and no restack advice.
 - The strategy was merge: say only that the merge did not rewrite the commits the stacked PRs are built on. Do not say that the stacked PRs need no change, because the merged base can conflict with one.
-- The strategy was squash or rebase, and `REMOTE_SHA` is empty or `git merge-base --is-ancestor "$REMOTE_SHA" HEAD` succeeds: say that the commits already on origin were not rewritten, and that any commits of this branch that were never pushed were. Give the new tip (`git rev-parse HEAD`), and say that the author of a stacked PR that holds one of those unpushed commits may need to restack it onto the new tip. Do not say that the stacked PRs need no change.
-- Otherwise: say that this branch's tip on origin moved from `REMOTE_SHA` to the new tip (`git rev-parse HEAD`), that the commits between the base and the old tip were rewritten, and that the author of each PR stacked on this branch may need to restack it onto the new tip, followed by the PRs stacked on that one. Leave out of that advice a PR whose `cross_repo` is `false` and whose branch is `$BASE` or `$DEFAULT`. Give the two shas, and for a deeper PR its `parent_sha` when it is not `-`, as the tip its parent had on origin at Step 1. Do not say which commit a PR was built on.
+- The strategy was squash or rebase, and `REMOTE_SHA` is empty or `git merge-base --is-ancestor "$REMOTE_SHA" HEAD` succeeds: say that the commits already on origin were not rewritten, and that commits of this branch that were never pushed may have been. Give the new tip (`git rev-parse HEAD`), and say that the author of a level 1 PR that holds a rewritten commit may need to restack it onto the new tip, followed by the PRs stacked on that one. Do not say that the stacked PRs need no change.
+- Otherwise: say that this branch's tip on origin moved from `REMOTE_SHA` to the new tip (`git rev-parse HEAD`), that the commits between the base and the old tip were rewritten, and that the author of each level 1 PR may need to restack it onto the new tip, followed by the PRs stacked on that one. Give the two shas, and for a deeper PR its `parent_sha` when it is not `-`, as the tip its parent had on origin at Step 1. Do not say which commit a PR was built on.
+
+After a squash or rebase, leave out of the restack advice a PR whose `cross_repo` is `false` and whose branch is `$BASE` or `$DEFAULT`.

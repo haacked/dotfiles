@@ -88,9 +88,9 @@ org=$(GH_PROMPT_DISABLED=1 gh repo view --json owner --jq .owner.login 2>/dev/nu
 [[ -n "$org" ]] || note "could not find the repo's owner on GitHub, so no reviewer or author can be classified"
 
 # repo_id <url> -> prints owner/name in lower case for an https, ssh, or
-# scp-like URL, with or without .git, and for a local path. It fails for any
-# other URL. The host is left out, because an ssh config alias, a port, or
-# GitHub's ssh.github.com endpoint can name the same host in another way.
+# scp-like URL, with or without .git, and for an absolute local path. It fails
+# for any other URL. The host is left out, because an ssh config alias, a port,
+# or GitHub's ssh.github.com endpoint can name the same host in another way.
 repo_id() {
     local url="${1%/}"
     url="${url%.git}"
@@ -203,11 +203,16 @@ queue=("1"$'\t'"$branch"$'\t'"$first_parent_sha")
 while ((${#queue[@]})); do
     IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
     queue=("${queue[@]:1}")
-    # Only output that is one JSON array says which PRs exist. jq's .[] prints
-    # no rows for no input and for an empty object, which would read as "no PRs".
-    if ! children_json=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit "$PR_LIST_LIMIT" \
-        --json number,headRefName,author,isCrossRepository 2>/dev/null) ||
-        ! children=$(jq -rs 'if length == 1 and (.[0] | type) == "array" then .[0][] else error("not one list") end | [.number, .headRefName, (.author.login // "" | if . == "" then "-" else . end), .isCrossRepository] | @tsv' <<<"$children_json"); then
+    # Only output that is one JSON array of PRs with a number, a head, and a
+    # fork flag says which PRs exist. jq's .[] prints no rows for no input and
+    # for an empty object, which would read as "no PRs". A command substitution
+    # drops NUL bytes, and jq 1.7 accepts some. tr turns each one into a byte
+    # that every jq rejects.
+    if ! children=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit "$PR_LIST_LIMIT" \
+        --json number,headRefName,author,isCrossRepository 2>/dev/null | tr '\0' '\1' |
+        jq -rs 'if length == 1 and (.[0] | type) == "array" then .[0][] else error("not one list") end
+            | if (.number | type) == "number" and (.headRefName | type) == "string" and .headRefName != "" and (.isCrossRepository | type) == "boolean" then . else error("incomplete PR") end
+            | [.number, .headRefName, (.author.login // "" | if . == "" then "-" else . end), .isCrossRepository] | @tsv'); then
         note "could not list the PRs stacked on $parent"
         continue
     fi
