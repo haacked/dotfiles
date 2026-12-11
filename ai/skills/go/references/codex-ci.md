@@ -2,7 +2,7 @@
 
 Use this workflow for `go`'s CI and Wait for CI steps in Codex. It uses the repository's read-only CI helpers and normal Codex permissions. `ci-monitor` remains excluded from Codex because its Claude tool restrictions do not carry across harnesses.
 
-The CI step follows Start CI, which pushes the branch and marks the PR ready. The Wait for CI step follows Watch CI, which waits for the result and repairs failures.
+The CI step follows Start CI, which marks the PR ready and pushes the branch. The Wait for CI step follows Watch CI, which waits for the result and repairs failures.
 
 Resolve the PR number and `owner/repo` from the saved PR URL.
 
@@ -31,9 +31,11 @@ In Watch CI, `blocked` and any other or missing state end with the outcome `wait
 
 ## Start CI
 
-Read the queue status first. If local commits remain unpushed, push them only after confirming the queue is `not_enqueued` or `no_queue`. A missing upstream or a failed push leaves the step incomplete. After any push, confirm that the PR's head on GitHub matches local HEAD.
+Read the queue status first. Mark the PR ready and push only after confirming the queue is `not_enqueued` or `no_queue`.
 
-When the queue is `not_enqueued` or `no_queue` and nothing remains unpushed, run `gh pr ready "$PR_NUMBER" --repo "$REPO"`, which does nothing when the PR is already ready. The `ready_for_review` event can start more workflows, which Watch CI reads later.
+Run `gh pr ready "$PR_NUMBER" --repo "$REPO"` first, which does nothing when the PR is already ready. Then push any local commits that remain unpushed. Veria AI starts a review when a commit is pushed to a ready PR, but not when a draft is marked ready, so the ready flip comes before the push. The `ready_for_review` event can start more workflows, which Watch CI reads later.
+
+A missing upstream or a failed push leaves the step incomplete. After any push, confirm that the PR's head on GitHub matches local HEAD.
 
 Return to `go`'s CI step without polling the checks.
 
