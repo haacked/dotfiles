@@ -21,8 +21,9 @@
 #   RAN_ATTRIBUTION_WINDOW  seconds a command can claim a commit (default 3600)
 #   RAN_NOW                 epoch seconds that clock times render against
 #
-# The report makes one GitHub call, for the PR, its checks, and its review
-# threads. When that call fails, the rows that read GitHub read the log instead.
+# The report makes one GitHub call, for the PR, its checks, its review threads,
+# its reviews, and its conversation comments. When that call fails, the rows
+# that read GitHub read the log instead.
 # The report names those rows. Base resolution stays local. A wrong base fails safe: extra commits
 # attribute to "manual", which marks steps stale and re-runs them. A base that
 # cannot be resolved at all is an error, not an empty commit list: with nothing
@@ -67,6 +68,8 @@ branch=$(resolve_branch_name network) ||
 # isCrossRepository drops a fork's PR that happens to use the same branch name.
 # An open PR wins over the newest closed or merged one. Each review thread
 # fetches only its latest comment, whose author and time are all the report reads.
+# The newest 100 reviews and conversation comments come with their bodies, so the
+# report can apply address-pr-reviews' skip rule to them.
 # shellcheck disable=SC2016 # The $ names are GraphQL variables.
 PR_QUERY='query($owner: String!, $name: String!, $head: String!) {
   viewer { login }
@@ -74,10 +77,19 @@ PR_QUERY='query($owner: String!, $name: String!, $head: String!) {
     pullRequests(headRefName: $head, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) {
       nodes {
         number state isDraft isCrossRepository isInMergeQueue headRefOid
+        author { login }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
         reviewThreads(first: 100) {
           pageInfo { hasNextPage }
           nodes { isResolved comments(last: 1) { nodes { createdAt author { login } } } }
+        }
+        reviews(last: 100) {
+          pageInfo { hasPreviousPage }
+          nodes { submittedAt lastEditedAt body author { login __typename } }
+        }
+        comments(last: 100) {
+          pageInfo { hasPreviousPage }
+          nodes { createdAt lastEditedAt body author { login __typename } }
         }
       }
     }
@@ -194,9 +206,19 @@ history_json=$(branch_history_json)
 wait "$status_pid" || fail "Could not read the working tree"
 dirty=$(wc -l < "${work_dir}/status" | tr -d ' ')
 
+# keep mirrors the skip rule in address-pr-reviews' fetch-unaddressed-comments.sh.
+# Its trigger pattern matches is_reviewhog_trigger in
+# wait-for-pr-reviews/scripts/helpers/pending-reviews.jq. A test fails when the two
+# patterns differ.
 github=false
 if wait "$pr_lookup_pid" &&
     pr_json=$(jq -c '
+        def keep($author):
+            ((.body // "") | test("\\S"))
+            and ((.author.login // "") != $author)
+            and ((.author.__typename // "") != "Bot")
+            and ((.body // "") | ascii_downcase | test("^\\s*@posthog\\s+review(\\s|$)") | not);
+        def changed_at: [.submittedAt, .createdAt, .lastEditedAt | select(. != null) | fromdateiso8601] | max;
         .data.viewer.login as $viewer
         | .data.repository.pullRequests.nodes
         | map(select(.isCrossRepository | not))
@@ -208,7 +230,15 @@ if wait "$pr_lookup_pid" &&
                 more_threads: (.reviewThreads.pageInfo.hasNextPage // false),
                 unanswered: [.reviewThreads.nodes[] | select(.isResolved | not)
                              | .comments.nodes[0] | select(.author.login != $viewer)
-                             | .createdAt | fromdateiso8601]}
+                             | .createdAt | fromdateiso8601],
+                more_reviews: (.reviews.pageInfo.hasPreviousPage // false),
+                comments_floor: (if .comments.pageInfo.hasPreviousPage // false
+                                 then [(.comments.nodes // [])[] | .createdAt | select(. != null) | fromdateiso8601] | min
+                                 else null end)}
+               + ((.author.login // "") as $author
+                  | {feedback: [((.reviews.nodes // [])[] | select(.submittedAt != null)),
+                                (.comments.nodes // [])[]
+                                | select(keep($author)) | changed_at | select(. != null)]})
           end' "${work_dir}/pr.json" 2> /dev/null) &&
     [ -n "$pr_json" ]; then
     github=true

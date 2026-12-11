@@ -1,6 +1,6 @@
 ---
 name: babysit-prs
-description: One sweep over all of my open PRs — check CI and merge-queue state, handle new review comments, fix and push — tracking state so reruns skip already-handled work. Designed to be driven by /loop.
+description: One sweep over all of my open PRs. Checks CI and merge-queue state, handles new review feedback, fixes and pushes, and tracks state so reruns skip already-handled work. Designed to be driven by /loop.
 argument-hint: "[--owner <org>] [--limit <n>] [--dry-run] [--no-requeue]"
 allowed-tools: Bash, Read, Write, Edit, Glob, Grep, Skill
 model: sonnet
@@ -10,7 +10,7 @@ metadata:
 
 # Babysit PRs
 
-Perform **one sweep** over my open pull requests: for each PR, check CI health, merge-queue state, and unhandled review comments, dispatch fixes through the existing `ci-monitor` and `address-pr-reviews` skills, and record what was handled so the next sweep skips it.
+Perform **one sweep** over my open pull requests: for each PR, check CI health, merge-queue state, and unhandled review feedback (inline comments, review bodies, and conversation comments), dispatch fixes through the existing `ci-monitor` and `address-pr-reviews` skills, and record what was handled so the next sweep skips it.
 
 On a repo behind a [Trunk](https://trunk.io) merge queue, a green PR is not a landing PR: the queue re-tests it on a branch of its own and can drop it without anything on the PR changing. This sweep never cancels and never enqueues a PR for the first time, because first-enqueueing is merging and that is my call. It may **re**-enqueue a PR the queue dropped, through the same gated check ci-monitor's Step 7c uses; `--no-requeue` turns that off.
 
@@ -45,7 +45,7 @@ State lives in `~/.local/state/babysit-prs/state.json`, keyed by PR URL:
 }
 ```
 
-A PR is **quiet** (skip it) when its current head SHA matches `head_sha`, its CI conclusion is unchanged and not failing, its queue state is unchanged and settled, and it has no review comments newer than `last_comment_at`. Anything else makes it **active**.
+A PR is **quiet** (skip it) when its current head SHA matches `head_sha`, its CI conclusion is unchanged and not failing, its queue state is unchanged and settled, and it has no new comments as Step 2's **New comments** rule defines them. Anything else makes it **active**.
 
 `updated_at` is a cheap pre-filter, but only when both stored verdicts are settled: `ci_conclusion` is terminal-good (`success` or `skipped`), and `queue_state` is `no_queue` or `not_enqueued`. Everything else can change without the PR changing. Completing check runs don't bump `updatedAt`, so a pending or failing `ci_conclusion` still needs the per-PR fetch. Neither does the queue, which tests on a branch of its own: an attempt can start, fail, and drop the PR without touching it, so `testing` and `blocked` always fetch until the queue lets go. An absent key is never settled — a state file written before this skill tracked the queue has no `queue_state`, so each of its PRs fetches once and backfills.
 
@@ -76,10 +76,12 @@ For the remaining PRs, fetch the facts needed to compare against state:
 gh pr view <url> --json headRefOid,statusCheckRollup,reviewDecision,isDraft,mergeable \
   --jq '{headRefOid, reviewDecision, isDraft, mergeable, conclusions: ([.statusCheckRollup[].conclusion] | unique), failing: [.statusCheckRollup[] | select(.conclusion == "FAILURE") | {name, detailsUrl}]}'
 gh api 'repos/<owner>/<repo>/pulls/<number>/comments?sort=created&direction=desc&per_page=20' --jq '[.[] | {id, user: .user.login, created_at}]'
+gh api --paginate 'repos/<owner>/<repo>/pulls/<number>/reviews?per_page=100' --jq '.[] | select(.user.type != "Bot" and .submitted_at != null and (.body // "" | test("\\S"))) | {id, user: .user.login, at: .submitted_at}'
+gh api --paginate 'repos/<owner>/<repo>/issues/<number>/comments?per_page=100' --jq '.[] | select(.user.type != "Bot" and (.body // "" | test("\\S"))) | {id, user: .user.login, at: .created_at}'
 ~/.dotfiles/ai/skills/ci-monitor/scripts/ci-queue-status.sh <number> <owner>/<repo> 2>&1
 ```
 
-Save the third as `QUEUE`. It is read-only and answers `no_queue` on a repo without a queue, so it runs unconditionally on the PRs that got this far. `statusCheckRollup` cannot stand in for it: Trunk tests a queued PR on a `trunk-merge/pr-<N>/<uuid>` branch, so a PR the queue is failing — or has already dropped — still reads green there.
+Save the fifth as `QUEUE`. It is read-only and answers `no_queue` on a repo without a queue, so it runs unconditionally on the PRs that got this far. `statusCheckRollup` cannot stand in for it: Trunk tests a queued PR on a `trunk-merge/pr-<N>/<uuid>` branch, so a PR the queue is failing, or has already dropped, still reads green there.
 
 Never infer one PR's queue state from another's. `no_queue` means only that this PR has no Trunk comment and that no merge branch exists anywhere at that instant, and `ci-queue-status.sh` notes an idle queue is indistinguishable from no queue — so reusing that answer for a sibling could hand Step 4 a green light for a PR the queue is holding, and that push cannot be undone. The inference runs one way safely: when any PR in a repo comes back with a queue, treat a stored `no_queue` on that repo's other PRs as stale and fetch them, pre-filter or not.
 
@@ -98,7 +100,7 @@ On a fall-through, classify on the remaining signals. These can co-occur — a P
 
 - **Ready to enqueue**: the PR is not a draft, `reviewDecision` is `APPROVED`, and every check is terminal with no `FAILURE`. Nothing is wrong and nothing will happen until I act, so surface it with the enqueue command and set `ready_to_enqueue` to `true`. This outranks **Quiet**, which a PR waiting on me matches by definition — letting Quiet claim it would retire the row. Gating on approved-and-green keeps PRs still in review out of the summary.
 - **CI failing or pending-after-push**: head SHA differs from state, or `conclusions` contains `"FAILURE"` or does not yet contain a terminal value.
-- **New comments**: review comments newer than `last_comment_at` from anyone other than me.
+- **New comments**: inline review comments newer than `last_comment_at` from anyone other than me, and review bodies and conversation comments from the third and fourth commands whose `at` is newer than `last_comment_at` and whose `user` is not me. A review whose body carries the asks may have no inline comment at all. Those two commands skip bots and blank bodies, because `address-pr-reviews` drops both. Bots post status, summaries, and CI reports in those places.
 - **Quiet**: none of the above, and it matches the state file as defined above. Skip; no per-PR output beyond the summary table.
 
 Step 4 owns the list of states a push is safe on — don't re-derive it here.
@@ -152,7 +154,7 @@ Handle each active PR, working from its checkout:
 
   This allowlist is hand-synced with `ci-monitor`'s in its Step 5, and is deliberately one state shorter: a `landed` PR is reported in Step 2 and never gets here, so admitting it would only ever mean pushing to a closed PR's branch. Widen this list only for a state Step 2 lets through.
 - **CI failing** → invoke the `ci-monitor` skill with the PR URL and `--unattended`. It classifies flaky vs legit failures, re-runs flaky ones, and fixes legit ones. It never reports flakes to #flakey-tests. This sweep runs unattended (typically under `/loop`), so there is no one to answer `ci-monitor`'s fix handler approval prompt: proceed as if "Fix all" was chosen.
-- **New review comments** → invoke the `address-pr-reviews` skill with the PR URL and `--unattended`. It evaluates each comment, fixes legitimate findings, and handles replies per its own rules. This sweep has no one to answer its approval gates, so `--unattended` makes it take their defaults: apply every fix, commit, and push. It still never replies to a human reviewer.
+- **New comments** (inline review comments, review bodies, or conversation comments) → invoke the `address-pr-reviews` skill with the PR URL and `--unattended`. It evaluates each comment, fixes legitimate findings, and handles replies per its own rules. This sweep has no one to answer its approval gates, so `--unattended` makes it take their defaults: apply every fix, commit, and push. It still never replies to a human reviewer.
 - Push resulting commits to the PR branch, unless the checkout's `.notes/correctness-unresolved.md` is non-empty. Then leave them unpushed and flag the PR in the summary with that file's findings, as the push rule in `address-pr-reviews`' **Correctness review** section describes. Never force-push from this sweep — the one force-push in scope lives inside `ci-monitor`'s conflict-fix path, behind its own gates. Never merge, close, or mark ready-for-review.
 
 If a dispatch fails twice for the same PR, record the failure in the summary and move on; don't retry within the sweep.
@@ -163,7 +165,7 @@ After handling (or skipping) each PR, write its current `updated_at`, `head_sha`
 
 Only values you actually fetched this sweep overwrite state. A PR the pre-filter marked quiet had no fetch, so its stored verdicts carry over verbatim — writing a null or a fresh `false` over one you didn't re-derive is how a ready-to-enqueue row goes silent a sweep later. On a PR you did fetch, every verdict is re-derived, `ready_to_enqueue` included: set it to `false` the moment the PR stops qualifying, or a withdrawn approval leaves the summary recommending `/trunk merge` forever. Store `queue_state` as the literal `QUEUE.state`, or `unknown` when there was none to read, so the next sweep re-fetches rather than treating an unread queue as settled.
 
-Advance `last_comment_at` only past comments `address-pr-reviews` actually handled, setting it to the newest such comment's `created_at`. A PR skipped for queue reasons keeps its stored value, and so does one whose dispatch failed — both leave those comments unhandled for the next sweep. Advancing it for a PR that was never dispatched would mark them seen and drop them for good.
+When an `address-pr-reviews` dispatch completes, set `last_comment_at` to the newest time among the comments Step 2 counted as new: an inline comment's `created_at`, or a review body's or conversation comment's `at`. A review body or conversation comment that holds no ask leaves nothing for the skill to handle, so advancing only past handled comments would dispatch the PR again every sweep. A PR skipped for queue reasons keeps its stored value, and so does one whose dispatch failed. A dispatch whose commits stay unpushed because `.notes/correctness-unresolved.md` is non-empty also keeps its stored value. All three leave those comments unhandled for the next sweep. Advancing it for a PR that was never dispatched would mark them seen and drop them for good.
 
 End with a summary table, queue-held PRs first — those are the ones that sit forever if I don't see them. Their **Status** stays the neutral `held by queue`; what the queue actually did belongs in **Action taken**, sourced from the quoted comment:
 

@@ -380,10 +380,12 @@ class CommonRulesTest(MergeGateTest):
         data["reviews"].append(review("alice", "COMMENTED", OLD, "2026-11-04T10:30:00Z", body=" "))
         self.assert_merges(data)
 
-    def test_human_approved_review_with_body_passes(self):
+    def test_human_approved_review_with_body_after_addressing_addresses_again(self):
         data = posthog_ready()
         data["reviews"].append(review("alice", "APPROVED", body="Two asks before merge: rename fetchAll and add a test."))
-        self.assert_merges(data)
+        verdict = self.assert_refused(data, "alice submitted a APPROVED review")
+        self.assertTrue(verdict["address_again"])
+        self.assertFalse(verdict["manual_merge"])
 
     def test_missing_addressed_time_is_refused(self):
         verdict = self.assert_refused(posthog_ready(), "does not record when reviews were addressed", addressed=None)
@@ -886,6 +888,180 @@ class ManualMergeTest(MergeGateTest):
 
     def test_a_mergeable_pr_is_not_a_manual_merge(self):
         self.assertFalse(self.assert_merges(posthog_ready())["manual_merge"])
+
+
+ASKS = "Two asks before merge: rename fetchAll and add a test."
+REVIEW_STATES = ("APPROVED", "COMMENTED", "CHANGES_REQUESTED", "DISMISSED")
+
+
+class FeedbackAfterAddressingTest(MergeGateTest):
+    """A person's review body or conversation comment that changed after --addressed-at needs another address pass."""
+
+    def with_feedback(self, *reviews, comments=(), ready=posthog_ready):
+        data = ready()
+        data["reviews"] += list(reviews)
+        data["issue_comments"] += list(comments)
+        return data
+
+    def assert_addresses_again(self, data, fragment, **kwargs):
+        verdict = self.assert_refused(data, fragment, **kwargs)
+        self.assertTrue(verdict["address_again"], verdict["reasons"])
+        return verdict
+
+
+    def test_human_approved_review_with_body_after_addressing_addresses_again_in_every_policy(self):
+        for policy, ready in READY_DATA.items():
+            with self.subTest(policy=policy):
+                data = self.with_feedback(review("alice", "APPROVED", body=ASKS), ready=ready)
+                verdict = self.assert_addresses_again(data, f"alice submitted a APPROVED review at {LATER}, after reviews were addressed")
+                self.assertFalse(verdict["manual_merge"])
+
+    def test_human_approved_review_with_body_before_addressing_passes(self):
+        self.assert_merges(self.with_feedback(review("alice", "APPROVED", at=COMMENTED_AT, body=ASKS)))
+
+    def test_human_approved_review_with_body_at_the_addressed_second_passes(self):
+        verdict = self.assert_merges(self.with_feedback(review("alice", "APPROVED", at=ADDRESSED, body=ASKS)))
+        self.assertFalse(verdict["address_again"])
+
+    def test_blank_approval_body_after_addressing_passes(self):
+        for body in ("", " ", "\n\t"):
+            with self.subTest(body=body):
+                verdict = self.assert_merges(self.with_feedback(review("alice", "APPROVED", body=body)))
+                self.assertFalse(verdict["address_again"])
+
+    def test_stamphog_approval_after_addressing_passes(self):
+        data = posthog_ready()
+        self.assertEqual([r["submitted_at"] for r in data["reviews"] if r["login"] == "stamphog[bot]"], [LATER])
+        verdict = self.assert_merges(data)
+        self.assertFalse(verdict["address_again"])
+
+    def test_stamphog_approval_body_edited_after_addressing_passes(self):
+        data = posthog_ready()
+        data["reviews"] = [reviewhog_review(), review("stamphog[bot]", "APPROVED", at=COMMENTED_AT, kind="Bot", body="**Approved.** Consider renaming fetchAll.", edited=LATER)]
+        verdict = self.assert_merges(data)
+        self.assertFalse(verdict["address_again"])
+
+    def test_other_bot_approval_with_body_after_addressing_passes(self):
+        verdict = self.assert_merges(self.with_feedback(review("some-app[bot]", "APPROVED", kind="Bot", body="LGTM")))
+        self.assertFalse(verdict["address_again"])
+
+    def test_copilot_approval_with_body_after_addressing_passes(self):
+        verdict = self.assert_merges(self.with_feedback(review("copilot-pull-request-reviewer[bot]", "APPROVED", kind="Bot", body="Looks good, but rename fetchAll.")))
+        self.assertFalse(verdict["address_again"])
+
+    def test_person_review_body_after_addressing_addresses_again_in_every_state(self):
+        for state in REVIEW_STATES:
+            with self.subTest(state=state):
+                data = self.with_feedback(review("alice", state, body=ASKS))
+                self.assert_addresses_again(data, f"alice submitted a {state} review at {LATER}")
+
+    def test_deleted_user_approval_with_body_after_addressing_addresses_again(self):
+        for login in ("", "ghost"):
+            with self.subTest(login=login):
+                data = self.with_feedback(review(login, "APPROVED", kind="", body=ASKS))
+                self.assert_addresses_again(data, f"{login} submitted a APPROVED review at {LATER}")
+
+    def test_approval_body_edited_after_addressing_addresses_again(self):
+        data = self.with_feedback(review("alice", "APPROVED", at=COMMENTED_AT, body=ASKS, edited=LATER))
+        verdict = self.assert_addresses_again(data, f"alice edited the body of a APPROVED review at {LATER}, after reviews were addressed")
+        self.assertFalse(verdict["manual_merge"])
+
+    def test_commented_review_body_edited_after_addressing_addresses_again(self):
+        data = self.with_feedback(review("alice", "COMMENTED", OLD, COMMENTED_AT, body=ASKS, edited=LATER))
+        self.assert_addresses_again(data, f"alice edited the body of a COMMENTED review at {LATER}")
+
+    def test_review_body_edited_after_addressing_addresses_again_in_every_state(self):
+        for state in REVIEW_STATES:
+            with self.subTest(state=state):
+                data = self.with_feedback(review("alice", state, at=COMMENTED_AT, body=ASKS, edited=LATER))
+                self.assert_addresses_again(data, f"alice edited the body of a {state} review at {LATER}")
+
+    def test_review_body_edited_before_addressing_passes(self):
+        data = self.with_feedback(review("alice", "APPROVED", at=COMMENTED_AT, body=ASKS, edited="2026-11-04T10:45:00Z"))
+        self.assertFalse(self.assert_merges(data)["address_again"])
+
+    def test_author_review_body_edited_after_addressing_passes(self):
+        data = self.with_feedback(review("haacked", "COMMENTED", at=COMMENTED_AT, body="Note to self", edited=LATER))
+        self.assertFalse(self.assert_merges(data)["address_again"])
+
+    def test_approval_without_a_known_edit_time_is_refused(self):
+        approval = review("alice", "APPROVED", at=COMMENTED_AT, body=ASKS)
+        approval["body_changed_at"] = None
+        verdict = self.assert_refused(self.with_feedback(approval), "could not read when alice's APPROVED review body last changed")
+        self.assertFalse(verdict["address_again"])
+        self.assertFalse(verdict["manual_merge"])
+
+    def test_approval_without_a_known_edit_time_submitted_after_addressing_addresses_again(self):
+        approval = review("alice", "APPROVED", body=ASKS)
+        approval["body_changed_at"] = None
+        verdict = self.assert_addresses_again(self.with_feedback(approval), f"alice submitted a APPROVED review at {LATER}")
+        self.assert_no_reason(verdict, "could not read when")
+
+    def test_blank_approval_without_a_known_edit_time_passes(self):
+        approval = review("alice", "APPROVED", at=COMMENTED_AT, body=" ")
+        approval["body_changed_at"] = None
+        self.assert_merges(self.with_feedback(approval))
+
+
+    def test_person_conversation_comment_after_addressing_addresses_again(self):
+        data = self.with_feedback(comments=[conversation_comment("bob", LATER)])
+        verdict = self.assert_addresses_again(data, f"bob commented on the PR at {LATER}, after reviews were addressed")
+        self.assertFalse(verdict["manual_merge"])
+
+    def test_conversation_comment_edited_after_addressing_addresses_again(self):
+        data = self.with_feedback(comments=[conversation_comment("bob", COMMENTED_AT, LATER)])
+        self.assert_addresses_again(data, f"bob commented on the PR at {COMMENTED_AT}, after reviews were addressed")
+
+    def test_deleted_user_comment_after_addressing_addresses_again(self):
+        for login, name in (("", "a deleted user"), ("ghost", "ghost")):
+            with self.subTest(login=login):
+                data = self.with_feedback(comments=[conversation_comment(login, LATER, kind="")])
+                self.assert_addresses_again(data, f"{name} commented on the PR at {LATER}, after reviews were addressed")
+
+    def test_conversation_comment_at_the_addressed_second_needs_only_a_manual_merge(self):
+        verdict = self.assert_refused(self.with_feedback(comments=[conversation_comment("bob", ADDRESSED)]), "bob commented on the PR")
+        self.assertFalse(verdict["address_again"])
+        self.assertTrue(verdict["manual_merge"])
+
+    def test_teammate_trigger_after_addressing_does_not_address_again(self):
+        verdict = self.assert_merges(self.with_feedback(comments=[trigger(login="alice", at=LATER)]), reviewhog=False)
+        self.assertFalse(verdict["address_again"])
+
+    def test_comment_that_only_resembles_a_trigger_after_addressing_addresses_again(self):
+        for body in ("@posthog reviewed this already", "please @posthog review"):
+            with self.subTest(body=body):
+                data = self.with_feedback(comments=[trigger(body=body, login="alice", at=LATER)])
+                self.assert_addresses_again(data, f"alice commented on the PR at {LATER}, after reviews were addressed", reviewhog=False)
+
+    def test_bot_and_author_conversation_comments_edited_after_addressing_pass(self):
+        data = self.with_feedback(comments=[
+            conversation_comment("haacked", COMMENTED_AT, LATER),
+            conversation_comment("trunk-io[bot]", COMMENTED_AT, LATER, kind="Bot"),
+        ])
+        self.assertFalse(self.assert_merges(data)["address_again"])
+
+    # Convergence: a pass that started after the item clears the address_again reason.
+
+    def test_approval_body_covered_by_a_later_pass_merges(self):
+        data = self.with_feedback(review("alice", "APPROVED", body=ASKS))
+        self.assertFalse(self.assert_merges(data, addressed=AFTER_APPROVAL)["address_again"])
+
+    def test_edited_approval_body_covered_by_a_later_pass_merges(self):
+        data = self.with_feedback(review("alice", "APPROVED", at=COMMENTED_AT, body=ASKS, edited=LATER))
+        self.assertFalse(self.assert_merges(data, addressed=AFTER_APPROVAL)["address_again"])
+
+    def test_edited_commented_review_body_covered_by_a_later_pass_needs_only_a_manual_merge(self):
+        data = self.with_feedback(review("alice", "COMMENTED", OLD, COMMENTED_AT, body=ASKS, edited=LATER))
+        verdict = self.assert_refused(data, "alice left a review comment that /go never answers", addressed=AFTER_APPROVAL)
+        self.assertFalse(verdict["address_again"])
+        self.assertTrue(verdict["manual_merge"])
+
+    def test_conversation_comment_covered_by_a_later_pass_needs_only_a_manual_merge(self):
+        for name, comment in (("created", conversation_comment("bob", LATER)), ("edited", conversation_comment("bob", COMMENTED_AT, LATER))):
+            with self.subTest(case=name):
+                verdict = self.assert_refused(self.with_feedback(comments=[comment]), "bob commented on the PR", addressed=AFTER_APPROVAL)
+                self.assertFalse(verdict["address_again"])
+                self.assertTrue(verdict["manual_merge"])
 
 
 class VeriaGateTest(MergeGateTest):

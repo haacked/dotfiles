@@ -103,6 +103,10 @@ contains() { # haystack needle
     [[ "$1" == *"$2"* ]]
 }
 
+lacks() { # haystack needle
+    [[ -n "$1" && "$1" != *"$2"* ]]
+}
+
 summary() {
     echo ""
     echo "Passed: ${passes}, Failed: ${failures}"
@@ -129,7 +133,7 @@ pr_json() { # number state head ci [threads] [draft] [in_queue]
         --argjson threads "${5:-[]}" --argjson draft "${6:-false}" --argjson queue "${7:-false}" \
         '{data: {viewer: {login: "haacked"}, repository: {pullRequests: {nodes: [
             {number: $number, state: $state, isDraft: $draft, isCrossRepository: false,
-             isInMergeQueue: $queue,
+             isInMergeQueue: $queue, author: {login: "haacked"},
              headRefOid: $head,
              commits: {nodes: [{commit: {statusCheckRollup:
                  (if $ci == "null" then null else {state: $ci} end)}}]},
@@ -140,6 +144,34 @@ pr_json() { # number state head ci [threads] [draft] [in_queue]
 thread() { # ts author [resolved]
     jq -n -c --arg ts "$1" --arg author "$2" --argjson resolved "${3:-false}" \
         '{isResolved: $resolved, comments: {nodes: [{createdAt: $ts, author: {login: $author}}]}}'
+}
+
+# A review on the PR, submitted at ts and edited at edited. A ts of "null" is a
+# PENDING review, which has no submission time. An author of "null" is a deleted
+# user. A typename of "Bot" is a GitHub App.
+review_node() { # ts author [typename] [body] [edited]
+    jq -n -c --arg ts "$1" --arg author "$2" --arg type "${3:-User}" \
+        --arg body "${4-Please rename fetchAll.}" --arg edited "${5-}" \
+        '{submittedAt: (if $ts == "null" then null else $ts end),
+          lastEditedAt: (if $edited == "" then null else $edited end),
+          body: $body,
+          author: (if $author == "null" then null else {login: $author, __typename: $type} end)}'
+}
+
+# A conversation comment on the PR, created at ts. The arguments read as in review_node.
+comment_node() { # ts author [typename] [body] [edited]
+    review_node "$@" | jq -c '{createdAt: .submittedAt} + del(.submittedAt)'
+}
+
+# Sets the PR author, review bodies, and conversation comments on a pr_json
+# answer read from stdin. The more flags set hasPreviousPage on each connection.
+with_feedback() { # reviews_json comments_json [more_reviews] [more_comments] [pr_author]
+    jq -c --argjson reviews "$1" --argjson comments "$2" \
+        --argjson more_reviews "${3:-false}" --argjson more_comments "${4:-false}" \
+        --arg author "${5:-haacked}" \
+        '.data.repository.pullRequests.nodes[0] += {author: {login: $author},
+            reviews: {pageInfo: {hasPreviousPage: $more_reviews}, nodes: $reviews},
+            comments: {pageInfo: {hasPreviousPage: $more_comments}, nodes: $comments}}'
 }
 
 NO_PR_JSON='{"data":{"viewer":{"login":"haacked"},"repository":{"pullRequests":{"nodes":[]}}}}'
@@ -741,6 +773,174 @@ check_eq "an uncommitted file makes commit stale" "$(marker commit)" "⚠"
 check "the commit row counts the uncommitted files" \
     contains "$(row commit)" "1 file uncommitted"
 rm -f "${WORLD}/scratch.txt"
+
+# ── Review bodies and conversation comments after the pass ───────────────────
+# address-pr-reviews also returns review bodies and conversation comments from
+# people other than the PR author. One that arrived or changed after the pass
+# started is one the pass never saw. The skip rule matches the fetch's: the PR
+# author, a Bot account, a blank body, and an `@posthog review` request never
+# count. The pass below recorded only `done`, at 14:06:30, so a 14:10 item is
+# new and a 14:03 item is not.
+write_log \
+    "$(entry "2026-08-27T14:00:00Z" simplify /simplify typed "$WORLD_FIRST")" \
+    "$(entry "2026-08-27T14:05:00Z" review-code /review-code typed "$WORLD_HEAD")" \
+    "$(entry "2026-08-27T14:05:30Z" review-code null skill "$WORLD_HEAD" done)" \
+    "$(entry "2026-08-27T14:06:30Z" address-pr-reviews null skill "$WORLD_HEAD" done)"
+
+AFTER_PASS="2026-08-27T14:10:00Z"
+BEFORE_PASS="2026-08-27T14:03:00Z"
+NEW_OUTSIDE="1 new comment outside review threads"
+
+feedback_run() { # reviews_json comments_json [more_reviews] [more_comments] [pr_author]
+    GH_GRAPHQL_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS | with_feedback "$@") \
+        run_reader "$WORLD"
+}
+
+# A silent fallback to the log also renders the row fresh, so every fresh case
+# also asserts that GitHub answered.
+check_feedback_fresh() { # description
+    check_eq "$1" "$(marker address-pr-reviews)" "✓"
+    check "$1 (GitHub answered)" out_lacks "GitHub did not answer"
+}
+
+check_feedback_stale() { # description reason
+    check_eq "$1" "$(marker address-pr-reviews)" "⚠"
+    check "$1 (row names: $2)" contains "$(row address-pr-reviews)" "$2"
+}
+
+feedback_run "[$(review_node "$AFTER_PASS" reviewer)]" "[]"
+check_feedback_stale "a person's approval body after the pass makes address-pr-reviews stale" "$NEW_OUTSIDE"
+GH_GRAPHQL_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS |
+    with_feedback "[$(review_node "$AFTER_PASS" reviewer)]" "[]") run_reader "$WORLD" --json
+check_eq "--json reports the stale status for a review body after the pass" \
+    "$(jq -r '.rows[] | select(.step == "address-pr-reviews") | .status' "$OUT_FILE")" "stale"
+
+feedback_run "[]" "[$(comment_node "$AFTER_PASS" reviewer)]"
+check_feedback_stale "a person's conversation comment after the pass makes address-pr-reviews stale" "$NEW_OUTSIDE"
+
+feedback_run "[$(review_node "$BEFORE_PASS" reviewer)]" "[$(comment_node "$BEFORE_PASS" reviewer)]"
+check_feedback_fresh "a review body and a conversation comment before the pass keep the row fresh"
+
+feedback_run "[$(review_node "$AFTER_PASS" reviewer)]" "[$(comment_node "$AFTER_PASS" teammate)]"
+check_feedback_stale "two items after the pass are counted in the plural" "2 new comments outside review threads"
+
+feedback_run "[]" "[$(comment_node "$BEFORE_PASS" reviewer User "Please rename fetchAll." "$AFTER_PASS")]"
+check_feedback_stale "a conversation comment edited after the pass makes the row stale" "$NEW_OUTSIDE"
+
+feedback_run "[$(review_node "$BEFORE_PASS" reviewer User "Please rename fetchAll." "$AFTER_PASS")]" "[]"
+check_feedback_stale "a review body edited after the pass makes the row stale" "$NEW_OUTSIDE"
+
+feedback_run "[]" "[$(comment_node "$BEFORE_PASS" reviewer User "Please rename fetchAll." "2026-08-27T14:05:00Z")]"
+check_feedback_fresh "a conversation comment edited before the pass keeps the row fresh"
+
+feedback_run "[$(review_node "$AFTER_PASS" haacked)]" "[$(comment_node "$AFTER_PASS" haacked)]"
+check_feedback_fresh "the PR author's review body and comment after the pass keep the row fresh"
+
+# The skip rule compares against the PR author, not the viewer running /ran.
+feedback_run "[$(review_node "$AFTER_PASS" haacked)]" "[]" false false contributor
+check_feedback_stale "the viewer's review body on someone else's PR makes the row stale" "$NEW_OUTSIDE"
+feedback_run "[]" "[$(comment_node "$AFTER_PASS" haacked)]" false false contributor
+check_feedback_stale "the viewer's comment on someone else's PR makes the row stale" "$NEW_OUTSIDE"
+feedback_run "[$(review_node "$AFTER_PASS" contributor)]" "[$(comment_node "$AFTER_PASS" contributor)]" \
+    false false contributor
+check_feedback_fresh "the PR author's items keep the row fresh when the viewer is someone else"
+
+# GraphQL logins carry no [bot] suffix, so the rule reads __typename.
+feedback_run "[$(review_node "$AFTER_PASS" stamphog Bot)]" "[$(comment_node "$AFTER_PASS" veria-ai Bot)]"
+check_feedback_fresh "a Bot's review body and comment after the pass keep the row fresh"
+feedback_run "[]" "[$(comment_node "$AFTER_PASS" "lookalike[bot]" User)]"
+check_feedback_stale "a User whose login ends in [bot] still counts" "$NEW_OUTSIDE"
+
+for body in "" $' \n' $'\t'; do
+    feedback_run "[$(review_node "$AFTER_PASS" reviewer User "$body")]" \
+        "[$(comment_node "$AFTER_PASS" reviewer User "$body")]"
+    check_feedback_fresh "a blank body [$(printf '%q' "$body")] after the pass keeps the row fresh"
+done
+
+feedback_run "[$(review_node "$AFTER_PASS" reviewer | jq -c '.body = null')]" \
+    "[$(comment_node "$AFTER_PASS" reviewer | jq -c '.body = null')]"
+check_feedback_fresh "a null body after the pass keeps the row fresh"
+
+for body in "@posthog review --deep" "@posthog review" "  @PostHog Review" $'@posthog review\nthanks'; do
+    feedback_run "[]" "[$(comment_node "$AFTER_PASS" teammate User "$body")]"
+    check_feedback_fresh "a teammate's ReviewHog request [$(printf '%q' "$body")] keeps the row fresh"
+done
+feedback_run "[$(review_node "$AFTER_PASS" teammate User "@posthog review")]" "[]"
+check_feedback_fresh "a review body that only requests ReviewHog keeps the row fresh"
+
+for body in "@posthog reviewed this" "please @posthog review"; do
+    feedback_run "[]" "[$(comment_node "$AFTER_PASS" teammate User "$body")]"
+    check_feedback_stale "a comment that only resembles a ReviewHog request [$body] makes the row stale" "$NEW_OUTSIDE"
+done
+
+feedback_run "[]" "[$(comment_node "$AFTER_PASS" null)]"
+check_feedback_stale "a deleted user's comment after the pass makes the row stale" "$NEW_OUTSIDE"
+feedback_run "[$(review_node "$AFTER_PASS" null)]" "[]"
+check_feedback_stale "a deleted user's review body after the pass makes the row stale" "$NEW_OUTSIDE"
+
+# The viewer's own PENDING review has no submittedAt. It must not break the jq.
+feedback_run "[$(review_node null haacked)]" "[]"
+check_feedback_fresh "the viewer's PENDING review keeps the row fresh"
+feedback_run "[$(review_node null reviewer)]" "[]"
+check_feedback_fresh "a PENDING review from someone else keeps the row fresh"
+
+GH_GRAPHQL_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS |
+    jq -c 'del(.data.repository.pullRequests.nodes[0] | .author, .reviews, .comments)') \
+    run_reader "$WORLD"
+check_feedback_fresh "an answer without author, reviews, or comments still reads GitHub"
+
+GH_GRAPHQL_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS |
+    jq -c '.data.repository.pullRequests.nodes[0] += {author: null, reviews: null, comments: null}') \
+    run_reader "$WORLD"
+check_feedback_fresh "an answer with null author, reviews, and comments still reads GitHub"
+
+GH_GRAPHQL_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS "[$NEW_COMMENT]" |
+    with_feedback "[]" "[$(comment_node "$AFTER_PASS" reviewer)]") run_reader "$WORLD"
+check "a thread comment and a conversation comment both name their reason" \
+    contains "$(row address-pr-reviews)" "1 new review comment"
+check "a thread comment does not hide the conversation comment's reason" \
+    contains "$(row address-pr-reviews)" "$NEW_OUTSIDE"
+
+# Truncation. The nodes here come from Bots, which the skip rule drops, so only
+# the truncation rule can make the row stale.
+feedback_run "[$(review_node "$BEFORE_PASS" stamphog Bot)]" "[]" true false
+check_feedback_stale "over 100 reviews makes the row stale" "over 100 reviews, not all read"
+
+feedback_run "[]" "[$(comment_node "$AFTER_PASS" trunk-io Bot),$(comment_node "2026-08-27T14:12:00Z" trunk-io Bot)]" false true
+check_feedback_stale "over 100 comments whose oldest read is after the pass makes the row stale" \
+    "over 100 conversation comments, not all read"
+check "the truncated comments are not counted as new comments" \
+    lacks "$(row address-pr-reviews)" "outside review threads"
+
+feedback_run "[]" "[$(comment_node "$BEFORE_PASS" trunk-io Bot),$(comment_node "$AFTER_PASS" trunk-io Bot)]" false true
+check_feedback_fresh "over 100 comments whose oldest read is before the pass keeps the row fresh"
+
+feedback_run "[]" "[$(comment_node "2026-08-27T14:06:30Z" trunk-io Bot),$(comment_node "$AFTER_PASS" trunk-io Bot)]" false true
+check_feedback_fresh "over 100 comments whose oldest read is at the pass's second keeps the row fresh"
+
+feedback_run "[]" "[$(comment_node "$AFTER_PASS" trunk-io Bot)]" false false
+check_feedback_fresh "bot comments after the pass without truncation keep the row fresh"
+
+# A started record sets the baseline. A comment posted while the pass ran came
+# after its fetch.
+write_log \
+    "$(entry "2026-08-27T14:00:00Z" simplify /simplify typed "$WORLD_FIRST")" \
+    "$(entry "2026-08-27T14:05:00Z" review-code /review-code typed "$WORLD_HEAD")" \
+    "$(entry "2026-08-27T14:05:30Z" review-code null skill "$WORLD_HEAD" done)" \
+    "$(entry "2026-08-27T14:06:00Z" address-pr-reviews /address-pr-reviews typed "$WORLD_HEAD")" \
+    "$(entry "2026-08-27T14:20:00Z" address-pr-reviews null skill "$WORLD_HEAD" done)"
+feedback_run "[]" "[$(comment_node "$AFTER_PASS" reviewer)]"
+check_feedback_stale "a conversation comment posted while the pass ran makes the row stale" "$NEW_OUTSIDE"
+feedback_run "[$(review_node "$AFTER_PASS" reviewer)]" "[]"
+check_feedback_stale "a review body submitted while the pass ran makes the row stale" "$NEW_OUTSIDE"
+
+# ran-report.sh keeps its own copy of the ReviewHog request pattern.
+trigger_pattern() { grep -o 'test("^\\\\s\*@posthog[^"]*")' "$1"; }
+ran_trigger=$(trigger_pattern "$READER")
+check "ran-report.sh has an @posthog review pattern" test -n "$ran_trigger"
+check_eq "ran-report.sh drops the same @posthog review requests as pending-reviews.jq" \
+    "$ran_trigger" \
+    "$(trigger_pattern "${SCRIPT_DIR}/../../../wait-for-pr-reviews/scripts/helpers/pending-reviews.jq")"
 
 # ── A rebase keeps the runs it carried ───────────────────────────────────────
 # A rebase onto a newer main rewrites every branch commit with a new sha and a
