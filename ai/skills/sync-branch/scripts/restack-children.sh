@@ -51,12 +51,7 @@ remote_line=$(git ls-remote origin "refs/heads/$BRANCH") || refuse "could not re
     refuse "origin/$BRANCH is not at ${new_tip:0:7}; push $BRANCH before restacking the PRs on it"
 
 tmp=$(mktemp -d)
-temp_worktrees=()
 cleanup() {
-    local wt
-    for wt in "${temp_worktrees[@]}"; do
-        git worktree remove --force "$wt" >/dev/null 2>&1 || true
-    done
     rm -rf "$tmp"
     git worktree prune >/dev/null 2>&1 || true
 }
@@ -90,16 +85,16 @@ print_commands() {
     fi
     if [[ "$worktree" == "$WORKTREE_LIST_FAILED" ]]; then
         echo "    git worktree list failed, so check whether a worktree uses $q_head first."
+    fi
+    if [[ "$worktree" == - || "$worktree" == "$WORKTREE_LIST_FAILED" ]]; then
         switch="git switch $q_head && "
-    elif [[ "$worktree" != - ]]; then
+    else
         printf -v git 'git -C %q' "$worktree"
         # A worktree that is rebasing or bisecting the branch has a detached
         # HEAD. The rebase below would then move that HEAD and not the branch.
         if [[ "$(git -C "$worktree" symbolic-ref --quiet --short HEAD 2>/dev/null || true)" != "$head" ]]; then
             printf '    %q is rebasing or bisecting %s. Run %s rebase --abort or %s bisect reset first.\n' "$worktree" "$q_head" "$git" "$git"
         fi
-    else
-        switch="git switch $q_head && "
     fi
     rebase="$git rebase --onto $new_parent $parent_sha"
     # The push leases on origin's sha, so it would also replace commits that
@@ -163,7 +158,7 @@ while IFS=$'\t' read -r -u 3 level pr head parent parent_sha _author cross_repo 
     fi
 
     wt="$tmp/$pr"
-    temp_worktrees+=("$wt")
+    wt_git=(git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true)
     # The worktree checks out only the root .gitignore, so a large repo does not
     # write its whole tree to disk for each PR. `git sparse-checkout set` is not
     # used because in a linked worktree it sets extensions.worktreeConfig in the
@@ -171,14 +166,14 @@ while IFS=$'\t' read -r -u 3 level pr head parent parent_sha _author cross_repo 
     if ! git -c core.hooksPath=/dev/null worktree add --quiet --no-checkout --detach "$wt" "$lease" >/dev/null 2>&1 ||
         ! sparse_file=$(git -C "$wt" rev-parse --path-format=absolute --git-path info/sparse-checkout) ||
         ! mkdir -p "${sparse_file%/*}" || ! echo /.gitignore >"$sparse_file" ||
-        ! git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true read-tree -mu HEAD >/dev/null 2>&1; then
+        ! "${wt_git[@]}" read-tree -mu HEAD >/dev/null 2>&1; then
         skip "could not check out $lease in a temporary worktree" "$new_parent"
         continue
     fi
-    if ! rebase_error=$(git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true rebase --quiet --no-update-refs --onto "$new_parent" "$parent_sha" 2>&1); then
+    if ! rebase_error=$("${wt_git[@]}" rebase --quiet --no-update-refs --onto "$new_parent" "$parent_sha" 2>&1); then
         why="the rebase onto ${new_parent:0:7} conflicts"
         [[ -n "$(git -C "$wt" ls-files --unmerged)" ]] || why="the rebase onto ${new_parent:0:7} failed: ${rebase_error//$'\n'/ }"
-        git -C "$wt" -c core.hooksPath=/dev/null -c core.sparseCheckout=true rebase --abort >/dev/null 2>&1 || true
+        "${wt_git[@]}" rebase --abort >/dev/null 2>&1 || true
         skip "$why" "$new_parent"
         continue
     fi
