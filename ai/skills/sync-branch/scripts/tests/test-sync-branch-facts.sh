@@ -8,7 +8,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FACTS="${SCRIPT_DIR}/../sync-branch-facts.sh"
 
-TESTTMP="$(cd "$(mktemp -d)" && pwd -P)"
+TESTTMP="$(mktemp -d)"
+TESTTMP="$(cd "${TESTTMP}" && pwd -P)"
 trap 'rm -rf "${TESTTMP}"' EXIT
 
 # shellcheck source=ai/skills/sync-branch/scripts/tests/lib.sh
@@ -85,7 +86,7 @@ facts() {
     local out args=("$@")
     ((${#args[@]})) || args=(origin/main main main)
     rc=0
-    BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR="" STACKED="" STACKED_PRS=""
+    BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR="" STACKED="" STACKED_PRS="" PROTECTED="" HEAD_SHA=""
     out=$("$FACTS" "${args[@]}" 2>"${TESTTMP}/err") || rc=$?
     err=$(cat "${TESTTMP}/err")
     eval "$out"
@@ -362,6 +363,8 @@ test_child_pr_picks_merge() {
     assert_eq "child PR: exit 0" 0 "$rc"
     assert_eq "child PR: merge" merge "$STRATEGY"
     assert_contains "child PR: reason names the PR" "#12" "$REASON"
+    assert_contains "child PR: reason" "a merge does not rewrite the commits they are built on" "$REASON"
+    assert_not_contains "child PR: reason makes no claim about diffs" diff "$REASON"
     assert_eq "child PR: STACKED_PRS" "#12" "$STACKED_PRS"
 }
 
@@ -424,7 +427,7 @@ test_cycle_stops() {
     stacked_repo
     child_branch child feature
     stub_children feature "[$(pr_row 12 child)]"
-    stub_children child "[$(pr_row 99 feature), $(pr_row 12 child)]"
+    stub_children child "[$(pr_row 99 feature)]"
     facts
     assert_eq "cycle: exit 0" 0 "$rc"
     assert_eq "cycle: child listed once" 1 "$(stacked_rows_for child)"
@@ -834,6 +837,186 @@ test_stacked_round_trips_with_sentinels() {
     assert_eq "round trip: worktree" - "$worktree"
     assert_eq "round trip: eligible" yes "$eligible"
     assert_eq "round trip: reason" - "$reason"
+    assert_eq "round trip: HEAD_SHA" "$(git rev-parse HEAD)" "$HEAD_SHA"
+}
+
+# origin_git_dir -> prints the path of the bare origin repository.
+origin_git_dir() {
+    git remote get-url origin
+}
+
+test_stale_default_name_is_ineligible() {
+    stacked_repo
+    child_branch trunk feature
+    child_branch under-trunk trunk
+    git --git-dir="$(origin_git_dir)" symbolic-ref HEAD refs/heads/trunk
+    stub_children feature "[$(pr_row 20 trunk)]"
+    stub_children trunk "[$(pr_row 21 under-trunk)]"
+    facts
+    assert_refused "head is origin's default branch" trunk "trunk, the base or default branch"
+    assert_eq "head is origin's default branch: its children are not listed" 0 "$(stacked_rows_for under-trunk)"
+    assert_eq "head is origin's default branch: PROTECTED" $'main\nmain\ntrunk' "$PROTECTED"
+}
+
+test_unreadable_remote_default_makes_all_ineligible() {
+    stacked_repo
+    child_branch child feature
+    git --git-dir="$(origin_git_dir)" symbolic-ref HEAD refs/heads/unborn
+    stub_children feature "[$(pr_row 12 child)]"
+    facts
+    assert_eq "unreadable default: exit 0" 0 "$rc"
+    assert_refused "unreadable default" child "could not read origin's default branch"
+    assert_contains "unreadable default: unclear" "could not read origin's default branch" "$UNCLEAR"
+}
+
+test_child_with_unpushed_parent_commits_is_ineligible() {
+    stacked_repo
+    commit_as me@example.com "Me Myself" 2
+    child_branch child feature
+    stub_children feature "[$(pr_row 12 child)]"
+    facts
+    assert_eq "unpushed parent commits: exit 0" 0 "$rc"
+    assert_refused "unpushed parent commits" child "commits of its parent branch that origin lacks"
+}
+
+test_head_with_two_prs_is_ineligible() {
+    stacked_repo
+    child_branch middle feature
+    child_branch top middle
+    child_branch above-top top
+    stub_children feature "[$(pr_row 12 middle), $(pr_row 13 top)]"
+    stub_children middle "[$(pr_row 14 top)]"
+    stub_children top "[$(pr_row 16 above-top)]"
+    facts
+    assert_eq "two PRs from one head: every PR listed" "#12, #13, #14, #16" "$STACKED_PRS"
+    assert_eq "two PRs from one head: both rows ineligible" $'no\nno' "$(stacked_field top eligible)"
+    assert_contains "two PRs from one head: reason" "more than one open PR in this stack has the branch top" "$(stacked_field top reason)"
+    assert_eq "two PRs from one head: the other branch stays eligible" yes "$(stacked_field middle eligible)"
+    assert_eq "two PRs from one head: its children are listed once" 1 "$(stacked_rows_for above-top)"
+}
+
+test_case_variant_branch_in_other_worktree() {
+    stacked_repo
+    child_branch topic feature
+    git branch -m topic renaming
+    git branch -m renaming Topic
+    local wt
+    wt=$(new_worktree)
+    git worktree add -q "$wt" Topic
+    stub_children feature "[$(pr_row 12 topic)]"
+    facts
+    assert_eq "case variant: worktree" "$wt" "$(stacked_field topic worktree)"
+    assert_eq "case variant: ineligible" no "$(stacked_field topic eligible)"
+    assert_contains "case variant: reason" "it is in use in $wt" "$(stacked_field topic reason)"
+}
+
+test_child_bisect_in_missing_worktree() {
+    local_state_repo
+    local wt gd
+    wt=$(new_worktree)
+    gd=$(detached_worktree_git_dir "$wt")
+    echo child >"$gd/BISECT_START"
+    mv "$wt" "$wt.unmounted"
+    facts
+    assert_eq "bisect in a missing worktree: worktree" "$wt" "$(stacked_field child worktree)"
+    assert_refused "bisect in a missing worktree" child "$wt"
+}
+
+test_child_in_update_refs_of_other_rebase() {
+    local_state_repo
+    local wt gd
+    wt=$(new_worktree)
+    gd=$(detached_worktree_git_dir "$wt")
+    mkdir "$gd/rebase-merge"
+    echo refs/heads/upper >"$gd/rebase-merge/head-name"
+    printf 'refs/heads/child\n%s\n%s\n' "$(git rev-parse child)" "$(git rev-parse child)" >"$gd/rebase-merge/update-refs"
+    facts
+    assert_eq "update-refs: worktree" "$wt" "$(stacked_field child worktree)"
+    assert_refused "update-refs" child "$wt"
+}
+
+test_unreadable_local_branch_is_ineligible() {
+    local_state_repo
+    echo 0123456789abcdef0123456789abcdef01234567 >"$(git rev-parse --absolute-git-dir)/refs/heads/child"
+    facts
+    assert_eq "unreadable local branch: exit 0" 0 "$rc"
+    assert_eq "unreadable local branch: state" diverged "$(stacked_field child local)"
+    assert_refused "unreadable local branch" child diverged
+}
+
+test_tab_in_worktree_path_keeps_columns() {
+    local_state_repo
+    local wt
+    wt="$(new_worktree)"$'\t'"x"
+    git worktree add -q "$wt" child
+    facts
+    assert_eq "tab in path: twelve columns" 12 "$(awk -F'\t' '{ print NF }' <<<"$STACKED")"
+    assert_eq "tab in path: eligible column" no "$(stacked_field child eligible)"
+    assert_contains "tab in path: reason column" "it is in use in" "$(stacked_field child reason)"
+}
+
+# origin_url_alias <url> -> makes origin's configured URL <url>, which git
+# rewrites to the bare origin's path for every fetch and push.
+origin_url_alias() {
+    git config "url.$(origin_git_dir).insteadOf" "$1"
+    git remote set-url origin "$1"
+}
+
+test_gh_repo_matches_https_origin() {
+    local_state_repo
+    origin_url_alias https://github.com/Acme/Widgets.git
+    STUB_REPO=acme/widgets facts
+    assert_eq "https origin: eligible" yes "$(stacked_field child eligible)"
+    assert_eq "https origin: clear" "" "$UNCLEAR"
+}
+
+test_gh_repo_matches_ssh_origin() {
+    local_state_repo
+    origin_url_alias git@github.com:acme/widgets
+    STUB_REPO=Acme/Widgets facts
+    assert_eq "ssh origin: eligible" yes "$(stacked_field child eligible)"
+    assert_eq "ssh origin: clear" "" "$UNCLEAR"
+}
+
+test_gh_repo_other_than_origin_is_ineligible() {
+    local url
+    for url in https://github.com/me/widgets.git git@github.com:me/widgets.git ssh://git@github.com/me/widgets; do
+        local_state_repo
+        origin_url_alias "$url"
+        STUB_REPO=acme/widgets facts
+        assert_eq "gh repo differs from $url: exit 0" 0 "$rc"
+        assert_refused "gh repo differs from $url" child "gh lists the PRs of acme/widgets, but origin is me/widgets"
+        assert_contains "gh repo differs from $url: unclear" "gh lists the PRs of acme/widgets, but origin is me/widgets" "$UNCLEAR"
+    done
+}
+
+test_unreadable_gh_repo_is_ineligible() {
+    local_state_repo
+    STUB_FAIL=repo-name facts
+    assert_eq "unreadable gh repo: exit 0" 0 "$rc"
+    assert_refused "unreadable gh repo" child "could not confirm that gh and origin name the same repository"
+    assert_contains "unreadable gh repo: unclear" "could not confirm that gh and origin name the same repository" "$UNCLEAR"
+}
+
+test_unreadable_origin_repo_is_ineligible() {
+    local_state_repo
+    origin_url_alias widgets
+    STUB_REPO=acme/widgets facts
+    assert_eq "unreadable origin repo: exit 0" 0 "$rc"
+    assert_refused "unreadable origin repo" child "could not confirm that gh and origin name the same repository"
+}
+
+test_repo_check_runs_without_children() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    STUB_FAIL=repo-name facts
+    assert_eq "no children, repo lookup failure: exit 0" 0 "$rc"
+    assert_contains "no children, repo lookup failure: unclear" "could not confirm that gh and origin name the same repository" "$UNCLEAR"
+    STUB_REPO=upstream/widgets facts
+    assert_contains "no children, other repo: unclear" "gh lists the PRs of upstream/widgets, but origin is " "$UNCLEAR"
+    assert_eq "no children, other repo: STACKED empty" "" "$STACKED"
+    facts
+    assert_eq "no children, same repo: clear" "" "$UNCLEAR"
 }
 
 test_no_pr_one_commit_rebases
@@ -901,6 +1084,21 @@ test_child_head_default_is_ineligible
 test_child_head_base_is_ineligible
 test_child_missing_on_origin_is_ineligible
 test_stacked_round_trips_with_sentinels
+test_stale_default_name_is_ineligible
+test_unreadable_remote_default_makes_all_ineligible
+test_child_with_unpushed_parent_commits_is_ineligible
+test_head_with_two_prs_is_ineligible
+test_case_variant_branch_in_other_worktree
+test_child_bisect_in_missing_worktree
+test_child_in_update_refs_of_other_rebase
+test_unreadable_local_branch_is_ineligible
+test_tab_in_worktree_path_keeps_columns
+test_gh_repo_matches_https_origin
+test_gh_repo_matches_ssh_origin
+test_gh_repo_other_than_origin_is_ineligible
+test_unreadable_gh_repo_is_ineligible
+test_unreadable_origin_repo_is_ineligible
+test_repo_check_runs_without_children
 
 echo ""
 echo "Results: $passes passed, $failures failed"

@@ -19,6 +19,7 @@
 #   COMMITS         non-merge commits on the branch over the base
 #   BEHIND          base commits the branch does not have
 #   REMOTE_SHA      sha of origin/<branch> on the remote, empty when it has none
+#   HEAD_SHA        sha of the local branch
 #   STACKED_PRS     comma-separated open PRs stacked on the branch at any level, such as "#12, #15"
 #   STACKED         one tab-separated row per PR in STACKED_PRS, breadth first, with these columns:
 #                     level       1 for a PR whose base is the branch, 2 for a PR on top of that, and so on
@@ -34,6 +35,8 @@
 #                     eligible    yes when restack-children.sh may rebase and push the branch
 #                     reason      why eligible is no
 #                   A column with no value holds "-", because `read` collapses adjacent tabs.
+#   PROTECTED       newline-separated branches that nothing may rebase or force-push: the base,
+#                   the default branch, and the branch origin's HEAD names
 #   STRATEGY        merge | squash | rebase
 #   REASON          why STRATEGY was picked
 #   UNCLEAR         '; '-joined facts the script could not settle; empty when clean
@@ -93,6 +96,26 @@ not_a_bot() {
 
 org=$(GH_PROMPT_DISABLED=1 gh repo view --json owner --jq .owner.login 2>/dev/null) || org=""
 [[ -n "$org" ]] || note "could not find the repo's owner on GitHub, so no reviewer or author can be classified"
+
+# Prints the owner/name that origin's configured URL ends with, for the https,
+# ssh, and scp-like forms, with or without .git. It fails for any other URL.
+origin_repo() {
+    local url
+    url=$(git config --get remote.origin.url) || return 1
+    url="${url%/}"
+    [[ "${url%.git}" =~ [:/]([^/:]+/[^/:]+)$ ]] && echo "${BASH_REMATCH[1]}"
+}
+
+# gh lists the PRs of the repository it resolves, which is not always origin.
+# Every lease and push uses origin.
+repo_problem=""
+if ! gh_repo=$(GH_PROMPT_DISABLED=1 gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) ||
+    ! pushed_repo=$(origin_repo) || [[ -z "$gh_repo" ]]; then
+    repo_problem="could not confirm that gh and origin name the same repository"
+elif [[ "${gh_repo,,}" != "${pushed_repo,,}" ]]; then
+    repo_problem="gh lists the PRs of $gh_repo, but origin is $pushed_repo"
+fi
+[[ -z "$repo_problem" ]] || note "$repo_problem, so the PRs it found for this branch may be wrong"
 
 pr="" pr_author="" reviewers=""
 if pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$branch" --state open --json number,author 2>/dev/null); then
@@ -161,19 +184,32 @@ if [[ -n "$remote_sha" ]]; then
     fi
 fi
 
-login="" login_read=false
-read_login() {
-    $login_read && return
-    login_read=true
+head_sha=$(git rev-parse HEAD)
+login="" remote_default="" identity_read=false
+# Reads the user's login and origin's default branch once. It runs only when
+# a stacked PR exists.
+read_identity() {
+    $identity_read && return
+    identity_read=true
     login=$(GH_PROMPT_DISABLED=1 gh api user --jq .login 2>/dev/null) || login=""
     [[ -n "$login" ]] || note "could not read your GitHub login, so no stacked PR can be restacked"
+    # <default-name> comes from the local origin/HEAD, which keeps naming the
+    # old branch after origin's default branch changes.
+    remote_default=$(git ls-remote --symref origin HEAD 2>/dev/null |
+        awk '$1 == "ref:" && $3 == "HEAD" { sub("^refs/heads/", "", $2); print $2 }') || remote_default=""
+    [[ -n "$remote_default" ]] || note "could not read origin's default branch, so no stacked PR can be restacked"
+}
+
+is_protected() {
+    [[ "$1" == "$base" || "$1" == "$default" || "$1" == "$remote_default" ]]
 }
 
 # Prints the reasons, joined with '; ', that the PR at <head> may not be
-# restacked, and nothing when it may. Call read_login first.
+# restacked, and nothing when it may. Call read_identity first.
 restack_refusals() {
-    local head="$1" author="$2" cross_repo="$3" parent_sha="$4" lease="$5" local_state="$6" worktree="$7"
-    local reasons=()
+    local level="$1" head="$2" author="$3" cross_repo="$4" parent_sha="$5" lease="$6" local_state="$7" worktree="$8"
+    local reasons=() range_problem
+    [[ -z "$repo_problem" ]] || reasons+=("$repo_problem")
     if [[ -z "$login" ]]; then
         reasons+=("could not read your GitHub login")
     elif [[ "${author,,}" != "${login,,}" ]]; then
@@ -183,18 +219,21 @@ restack_refusals() {
         reasons+=("its branch lives in a fork")
     elif [[ "$lease" == - ]]; then
         reasons+=("its branch could not be read from origin")
+    elif [[ -n "${shared[$head]:-}" ]]; then
+        reasons+=("more than one open PR in this stack has the branch $head")
     fi
-    [[ "$head" != "$base" && "$head" != "$default" ]] || reasons+=("its branch is $head, the base or default branch")
+    if [[ -z "$remote_default" ]]; then
+        reasons+=("could not read origin's default branch")
+    elif is_protected "$head"; then
+        reasons+=("its branch is $head, the base or default branch")
+    fi
     [[ "$local_state" == absent || "$local_state" == same ]] || reasons+=("the local branch $(local_state_words "$local_state")")
     [[ "$worktree" == - ]] || reasons+=("it is in use in $worktree")
     if [[ "$parent_sha" == - ]]; then
         reasons+=("its parent's tip is unknown")
     elif [[ "$lease" != - ]]; then
-        if ! git merge-base --is-ancestor "$parent_sha" "$lease" 2>/dev/null; then
-            reasons+=("it does not contain its parent's tip ${parent_sha:0:7}")
-        elif [[ "$(git rev-list --merges --count "$parent_sha..$lease")" != 0 ]]; then
-            reasons+=("it has merge commits that a rebase would flatten")
-        fi
+        range_problem=$(rebase_range_problem "$level" "$parent_sha" "$lease" "$head_sha")
+        [[ -z "$range_problem" ]] || reasons+=("$range_problem")
     fi
     local joined
     joined=$(printf '%s; ' "${reasons[@]}")
@@ -203,8 +242,8 @@ restack_refusals() {
 
 # Lists open PRs stacked on this branch, breadth first, one row per PR. The
 # columns are documented at the top of this file.
-stacked="" stacked_prs=""
-declare -A visited=(["$branch"]=1)
+stacked="" stacked_prs="" rows=()
+declare -A visited=(["$branch"]=1) shared=()
 queue=("1"$'\t'"$branch"$'\t'"${remote_sha:--}")
 while ((${#queue[@]})); do
     IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
@@ -221,11 +260,18 @@ while ((${#queue[@]})); do
         continue
     fi
     (($(wc -l <<<"$children") < PR_LIST_LIMIT)) || note "$parent has $PR_LIST_LIMIT or more stacked PRs; only the first $PR_LIST_LIMIT were checked"
+    read_identity
     while IFS=$'\t' read -r number head author cross_repo; do
         # Only same-repo heads are searched below, so only they can form a
         # cycle. Two forks may open PRs from branches with the same name.
+        first_pr_of_head=true
         if [[ "$cross_repo" == false ]]; then
-            [[ -z "${visited[$head]:-}" ]] || continue
+            [[ "$head" != "$branch" ]] || continue
+            # One rebase cannot put a branch on top of two parents.
+            if [[ -n "${visited[$head]:-}" ]]; then
+                shared[$head]=1
+                first_pr_of_head=false
+            fi
             visited[$head]=1
         fi
         lease="-"
@@ -236,19 +282,26 @@ while ((${#queue[@]})); do
         fi
         local_state=$(local_branch_state "$head" "$lease")
         worktree=$(branch_in_use_at "$head") || worktree="$WORKTREE_LIST_FAILED"
-        worktree="${worktree:--}"
-        read_login
-        refusals=$(restack_refusals "$head" "$author" "$cross_repo" "$parent_sha" "$lease" "$local_state" "$worktree")
-        eligible=no
-        [[ -n "$refusals" ]] || eligible=yes
-        stacked+="$level"$'\t'"$number"$'\t'"$head"$'\t'"$parent"$'\t'"$parent_sha"$'\t'"$author"$'\t'"$cross_repo"$'\t'"$lease"$'\t'"$local_state"$'\t'"$worktree"$'\t'"$eligible"$'\t'"${refusals:--}"$'\n'
+        # A tab in the path would shift the row's later columns.
+        # restack-children.sh finds the worktree again and never reads this path.
+        worktree="${worktree//$'\t'/ }"
+        rows+=("$level"$'\t'"$number"$'\t'"$head"$'\t'"$parent"$'\t'"$parent_sha"$'\t'"$author"$'\t'"$cross_repo"$'\t'"$lease"$'\t'"$local_state"$'\t'"${worktree:--}")
         stacked_prs+="${stacked_prs:+, }#$number"
         # A fork's branch name means nothing on origin. A PR from the default
         # branch would list every PR in the repo as its child.
-        if [[ "$cross_repo" == false && "$head" != "$base" && "$head" != "$default" ]]; then
+        if [[ "$cross_repo" == false ]] && $first_pr_of_head && ! is_protected "$head"; then
             queue+=("$((level + 1))"$'\t'"$head"$'\t'"$lease")
         fi
     done <<<"$children"
+done
+# The search can find a head's second PR after that head's first row. The
+# refusals run after the search so that shared lists every such head.
+for row in "${rows[@]}"; do
+    IFS=$'\t' read -r level _ head _ parent_sha author cross_repo lease local_state worktree <<<"$row"
+    refusals=$(restack_refusals "$level" "$head" "$author" "$cross_repo" "$parent_sha" "$lease" "$local_state" "$worktree")
+    eligible=no
+    [[ -n "$refusals" ]] || eligible=yes
+    stacked+="$row"$'\t'"$eligible"$'\t'"${refusals:--}"$'\n'
 done
 stacked="${stacked%$'\n'}"
 
@@ -260,7 +313,7 @@ elif [[ -n "$other_authors" ]]; then
     reason="the branch has commits from $other_authors"
 elif [[ -n "$stacked_prs" ]]; then
     strategy="merge"
-    reason="PRs $stacked_prs are stacked on this branch, and a merge leaves their diffs unchanged"
+    reason="PRs $stacked_prs are stacked on this branch, and a merge does not rewrite the commits they are built on"
 elif (( commits > SQUASH_THRESHOLD )); then
     strategy="squash"
     reason="no other humans reviewed or committed, and the branch has $commits commits (more than $SQUASH_THRESHOLD)"
@@ -279,8 +332,10 @@ printf 'UNKNOWN=%q\n' "$unknown"
 printf 'COMMITS=%q\n' "$commits"
 printf 'BEHIND=%q\n' "$behind"
 printf 'REMOTE_SHA=%q\n' "$remote_sha"
+printf 'HEAD_SHA=%q\n' "$head_sha"
 printf 'STACKED_PRS=%q\n' "$stacked_prs"
 printf 'STACKED=%q\n' "$stacked"
+printf 'PROTECTED=%q\n' "$base"$'\n'"$default"$'\n'"$remote_default"
 printf 'STRATEGY=%q\n' "$strategy"
 printf 'REASON=%q\n' "$reason"
 printf 'UNCLEAR=%q\n' "$unclear"

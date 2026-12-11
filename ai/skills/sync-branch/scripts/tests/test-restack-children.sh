@@ -9,7 +9,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RESTACK="${SCRIPT_DIR}/../restack-children.sh"
 FACTS="${SCRIPT_DIR}/../sync-branch-facts.sh"
 
-TESTTMP="$(cd "$(mktemp -d)" && pwd -P)"
+TESTTMP="$(mktemp -d)"
+TESTTMP="$(cd "${TESTTMP}" && pwd -P)"
 trap 'rm -rf "${TESTTMP}"' EXIT
 
 # shellcheck source=ai/skills/sync-branch/scripts/tests/lib.sh
@@ -68,8 +69,10 @@ write_facts() {
     {
         printf 'BRANCH=%q\n' feature
         printf 'REMOTE_SHA=%q\n' "$(origin_sha feature)"
+        printf 'HEAD_SHA=%q\n' "$(git rev-parse HEAD)"
         printf 'STACKED_PRS=%q\n' "$prs"
         printf 'STACKED=%q\n' "$(printf '%s\n' "$@")"
+        printf 'PROTECTED=%q\n' main
     } >"$FACTS_FILE"
 }
 
@@ -125,7 +128,7 @@ assert_intact() {
 
 # manual_rebase <new parent tip> <old parent tip>
 manual_rebase() {
-    echo "rebase --onto $1 $2"
+    echo "rebase --no-update-refs --onto $1 $2"
 }
 
 # manual_push <head> <lease>
@@ -154,16 +157,21 @@ test_restacks_child_and_grandchild() {
     assert_intact "restack" "$before"
 }
 
-test_updates_local_branch_when_same() {
+test_local_branch_stays_and_move_is_printed() {
     new_repo
-    child_branch child feature
-    local lease
-    lease=$(origin_sha child)
-    write_facts "$(row 1 12 child feature "$OLD_TIP")"
+    local name='x;touch${IFS}pwned' lease new
+    child_branch "$name" feature
+    lease=$(origin_sha "$name")
+    write_facts "$(row 1 12 "$name" feature "$OLD_TIP")"
     rewrite_feature
     restack "$FACTS_FILE" "$NEW_TIP"
-    assert_restacked "local same" child "$NEW_TIP" "$OLD_TIP" "$lease"
-    assert_eq "local same: local branch follows origin" "$(origin_sha child)" "$(local_sha child)"
+    new=$(origin_sha "$name")
+    assert_restacked "local same" "$name" "$NEW_TIP" "$OLD_TIP" "$lease"
+    assert_eq "local same: local branch stays at the lease" "$lease" "$(local_sha "$name")"
+    assert_contains "local same: move command" "    git branch --force x\;touch\\\$\\{IFS\\}pwned $new" "$out"
+    run_printed_commands
+    assert_eq "local same: nothing ran from the name" "" "$(ls pwned 2>/dev/null || true)"
+    assert_eq "local same: the printed command moves it" "$new" "$(local_sha "$name")"
 }
 
 test_absent_local_branch_stays_absent() {
@@ -224,7 +232,7 @@ test_conflict_aborts_and_skips_descendants() {
     assert_eq "conflict: descendant unchanged" "$kid_lease" "$(origin_sha conflicted-kid)"
     assert_restacked "conflict: sibling" sibling "$NEW_TIP" "$OLD_TIP" "$s_lease"
     assert_eq "conflict: exit 0" 0 "$rc"
-    assert_contains "conflict: reported" conflict "$(tr '[:upper:]' '[:lower:]' <<<"$out")"
+    assert_contains "conflict: reported" "#12 conflicted: not restacked: the rebase onto ${NEW_TIP:0:7} conflicts" "$out"
     assert_contains "conflict: rebase command" "$(manual_rebase "$NEW_TIP" "$OLD_TIP")" "$out"
     assert_contains "conflict: push command" "$(manual_push conflicted "$c_lease")" "$out"
     assert_contains "conflict: descendant waits for its parent" "after restacking #12" "$out"
@@ -255,10 +263,12 @@ test_lease_rejection_skips_descendants() {
     assert_eq "lease rejection: local branch unchanged" "$lease" "$(local_sha child)"
     assert_eq "lease rejection: descendant unchanged" "$gc_lease" "$(origin_sha grandchild)"
     assert_eq "lease rejection: exit 0" 0 "$rc"
-    assert_contains "lease rejection: reason" "the push to origin failed" "$out"
-    assert_contains "lease rejection: push command" "$(manual_push child "$lease")" "$out"
+    assert_contains "lease rejection: reason" "origin/child moved to ${pushed:0:7} after the facts were read" "$out"
+    assert_contains "lease rejection: push leases on origin's new sha" "$(manual_push child "$pushed")" "$out"
     assert_contains "lease rejection: descendant waits for its parent" "after restacking #12" "$out"
     assert_intact "lease rejection" "$before"
+    run_printed_commands
+    assert_restacked "lease rejection: by hand, with the other push" child "$NEW_TIP" "$OLD_TIP" "$pushed"
 }
 
 test_skips_rows_not_eligible() {
@@ -514,7 +524,7 @@ test_cleanup_after_failure() {
 run_printed_commands() {
     local line
     while IFS= read -r line; do
-        eval "$line" >/dev/null 2>&1
+        eval "$line" >/dev/null 2>&1 || true
     done < <(sed -n 's/^    \(git .*\)$/\1/p' <<<"$out")
     git checkout -q feature
 }
@@ -547,7 +557,7 @@ test_diverged_local_branch_warns_first() {
     assert_contains "diverged: reconcile warning" "Reconcile the local branch child with $(origin_sha child) first" "$out"
 }
 
-test_containment_failure_prints_log_command() {
+test_containment_failure_row_gets_no_commands() {
     new_repo
     local stale lease
     git checkout -q -b elsewhere main
@@ -559,7 +569,38 @@ test_containment_failure_prints_log_command() {
     write_facts "$(row 1 12 child feature "$stale" no "it does not contain its parent's tip ${stale:0:7}")"
     rewrite_feature
     restack "$FACTS_FILE" "$NEW_TIP"
-    assert_contains "containment: log command" "git log --oneline $stale..$lease" "$out"
+    assert_not_contains "containment: no command" "    git " "$out"
+    assert_contains "containment: why" "it does not contain its parent's tip ${stale:0:7}" "$(sed -n '2,$p' <<<"$out")"
+    assert_contains "containment: shas for a restack by hand" "$stale..$lease" "$out"
+    assert_contains "containment: new parent tip" "$NEW_TIP" "$out"
+}
+
+test_unpushed_parent_commits_row_gets_no_commands() {
+    new_repo
+    commit_file unpushed.txt
+    child_branch child feature
+    local lease
+    lease=$(origin_sha child)
+    write_facts "$(row 1 12 child feature "$OLD_TIP" no "its author is alice")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_not_contains "unpushed parent commits: no command" "    git " "$out"
+    assert_contains "unpushed parent commits: why" "commits of its parent branch that origin lacks" "$out"
+    assert_contains "unpushed parent commits: shas for a restack by hand" "$OLD_TIP..$lease" "$out"
+    assert_eq "unpushed parent commits: origin unchanged" "$lease" "$(origin_sha child)"
+}
+
+test_refuses_facts_without_head_sha() {
+    new_repo
+    child_branch child feature
+    local lease
+    lease=$(origin_sha child)
+    write_facts "$(row 1 12 child feature "$OLD_TIP")"
+    sed -i.bak '/^HEAD_SHA=/d' "$FACTS_FILE"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_eq "no HEAD_SHA: exit 1" 1 "$rc"
+    assert_eq "no HEAD_SHA: origin unchanged" "$lease" "$(origin_sha child)"
 }
 
 test_printed_commands_quote_branch_names() {
@@ -599,7 +640,7 @@ test_unknown_worktree_prints_runnable_commands() {
     rewrite_feature
     restack "$FACTS_FILE" "$NEW_TIP"
     assert_not_contains "unknown worktree: no git -C placeholder" "git -C (unknown" "$out"
-    assert_contains "unknown worktree: switch command" "git switch child && git $(manual_rebase "$NEW_TIP" "$OLD_TIP")" "$out"
+    assert_contains "unknown worktree: switch command" "git switch child && git merge --ff-only $(origin_sha child) && git $(manual_rebase "$NEW_TIP" "$OLD_TIP")" "$out"
 }
 
 test_facts_file_handoff() {
@@ -623,8 +664,186 @@ test_facts_file_handoff() {
     assert_restacked "handoff grandchild" grandchild "$(origin_sha child)" "$lease" "$gc_lease"
 }
 
+# git switch creates a missing local branch from origin/<head>, which can be
+# older than the sha the push leases on.
+test_stale_tracking_ref_keeps_origin_commits() {
+    new_repo
+    child_branch child feature 2
+    local lease
+    lease=$(origin_sha child)
+    git_quiet branch -D child
+    git update-ref refs/remotes/origin/child "$lease~1"
+    write_facts "$(row 1 12 child feature "$OLD_TIP" no "its author is alice")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    run_printed_commands
+    assert_restacked "stale tracking ref: by hand" child "$NEW_TIP" "$OLD_TIP" "$lease"
+}
+
+test_merge_commit_row_gets_no_commands() {
+    new_repo
+    git checkout -q -b child feature
+    commit_file child-0.txt
+    git checkout -q -b side
+    commit_file side.txt
+    git checkout -q child
+    git_quiet merge --no-ff --no-commit side
+    echo resolution >resolution.txt
+    git add resolution.txt
+    git_quiet commit -m "merge side"
+    git_quiet push origin child
+    git checkout -q feature
+    local lease
+    lease=$(origin_sha child)
+    write_facts "$(row 1 12 child feature "$OLD_TIP" no "it has merge commits that a rebase would flatten")"
+    rewrite_feature
+    restack --print-only "$FACTS_FILE" "$NEW_TIP"
+    assert_not_contains "merge commit: no command" "    git " "$out"
+    assert_contains "merge commit: shas for a restack by hand" "$OLD_TIP..$lease" "$out"
+    assert_contains "merge commit: new parent tip" "$NEW_TIP" "$out"
+    run_printed_commands
+    assert_eq "merge commit: origin unchanged" "$lease" "$(origin_sha child)"
+}
+
+test_missing_unrelated_worktree_survives() {
+    new_repo
+    child_branch child feature
+    local wt
+    wt="$(dirname "$PWD")/unrelated-wt"
+    git worktree add -q --detach "$wt" main
+    mv "$wt" "$wt.unmounted"
+    write_facts "$(row 1 12 child feature "$OLD_TIP")"
+    rewrite_feature
+    restack --print-only "$FACTS_FILE" "$NEW_TIP"
+    assert_contains "missing worktree: kept after print-only" "worktree $wt" "$(git worktree list --porcelain)"
+    local before
+    before=$(worktree_count)
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_contains "missing worktree: kept after a restack" "worktree $wt" "$(git worktree list --porcelain)"
+    assert_intact "missing worktree" "$before"
+}
+
+test_protected_head_is_never_pushed() {
+    new_repo
+    local main_sha
+    main_sha=$(origin_sha main)
+    write_facts "$(row 1 12 main feature "$OLD_TIP" yes)"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_eq "protected head: origin unchanged" "$main_sha" "$(origin_sha main)"
+    assert_contains "protected head: reason" "main is the base or default branch" "$out"
+    assert_not_contains "protected head: no command" "    git " "$out"
+    restack --print-only "$FACTS_FILE" "$NEW_TIP"
+    assert_not_contains "protected head, print only: no command" "    git " "$out"
+}
+
+test_refuses_facts_without_protected() {
+    new_repo
+    child_branch child feature
+    local lease
+    lease=$(origin_sha child)
+    write_facts "$(row 1 12 child feature "$OLD_TIP")"
+    sed -i.bak '/^PROTECTED=/d' "$FACTS_FILE"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_eq "no PROTECTED: exit 1" 1 "$rc"
+    assert_eq "no PROTECTED: origin unchanged" "$lease" "$(origin_sha child)"
+}
+
+test_saved_worktree_with_other_branch_is_not_used() {
+    new_repo
+    child_branch child feature
+    local wt lease unrelated
+    lease=$(origin_sha child)
+    wt="$(dirname "$PWD")/child-wt"
+    git worktree add -q "$wt" child
+    write_facts "$(row 1 12 child feature "$OLD_TIP" no "it is in use in $wt" "$wt")"
+    git -C "$wt" checkout -q -b unrelated
+    git -C "$wt" -c commit.gpgsign=false commit -q --allow-empty -m "unrelated work"
+    unrelated=$(local_sha unrelated)
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_not_contains "worktree moved on: no command runs there" "git -C" "$out"
+    run_printed_commands
+    assert_eq "worktree moved on: its branch is untouched" "$unrelated" "$(local_sha unrelated)"
+    assert_restacked "worktree moved on: by hand" child "$NEW_TIP" "$OLD_TIP" "$lease"
+}
+
+test_skips_child_checked_out_during_rebase() {
+    new_repo
+    child_branch child feature
+    local lease wt
+    lease=$(origin_sha child)
+    write_facts "$(row 1 12 child feature "$OLD_TIP")"
+    rewrite_feature
+    wt="$(dirname "$PWD")/child-wt"
+    shim_git "$(printf '[[ " $* " == *" rebase --quiet "* && ! -e %q ]] && "$real" worktree add -q %q child' "$wt" "$wt")"
+    restack "$FACTS_FILE" "$NEW_TIP"
+    restore_git
+    assert_eq "checked out during the rebase: fixture checked it out" child "$(git -C "$wt" symbolic-ref --short HEAD)"
+    assert_eq "checked out during the rebase: origin unchanged" "$lease" "$(origin_sha child)"
+    assert_contains "checked out during the rebase: reason" "it is now in use in $wt" "$out"
+}
+
+test_unread_lease_row_gets_no_push() {
+    new_repo
+    write_facts "$(printf '1\t12\tghost\tfeature\t%s\tme\tfalse\t-\tabsent\t-\tno\tits branch could not be read from origin' "$OLD_TIP")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_contains "unread lease: reason" "could not be read from origin" "$out"
+    assert_not_contains "unread lease: no command" "    git " "$out"
+}
+
+test_printed_rebase_ignores_update_refs_config() {
+    new_repo
+    child_branch child feature 2
+    local lease marker
+    lease=$(origin_sha child)
+    git branch marker child~1
+    marker=$(local_sha marker)
+    git config rebase.updateRefs true
+    write_facts "$(row 1 12 child feature "$OLD_TIP" no "its author is alice")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    run_printed_commands
+    assert_restacked "printed update refs: by hand" child "$NEW_TIP" "$OLD_TIP" "$lease"
+    assert_eq "printed update refs: branch inside the replayed range does not move" "$marker" "$(local_sha marker)"
+}
+
+test_fork_grandchild_of_skipped_child_names_no_origin_ref() {
+    new_repo
+    child_branch child feature
+    local lease
+    lease=$(origin_sha child)
+    write_facts \
+        "$(row 1 12 child feature "$OLD_TIP" no "its author is alice")" \
+        "$(printf '2\t15\tforkkid\tchild\t%s\talice\ttrue\t-\tabsent\t-\tno\tits branch lives in a fork' "$lease")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    local fork_lines
+    fork_lines=$(sed -n '/^#15 /,$p' <<<"$out")
+    assert_contains "fork grandchild: waits for its parent" "after restacking #12" "$fork_lines"
+    assert_not_contains "fork grandchild: no origin ref" "origin/child" "$fork_lines"
+    assert_contains "fork grandchild: names the parent and old tip" "after $lease onto the new tip of child in this repository" "$fork_lines"
+}
+
+test_parent_pr_ignores_fork_row_with_same_head() {
+    new_repo
+    child_branch topic feature
+    child_branch grandchild topic
+    local lease
+    lease=$(origin_sha topic)
+    write_facts \
+        "$(row 1 10 topic feature "$OLD_TIP" no "its branch lives in a fork" - true)" \
+        "$(row 1 11 topic feature "$OLD_TIP" no "its author is alice")" \
+        "$(row 2 15 grandchild topic "$lease")"
+    rewrite_feature
+    restack "$FACTS_FILE" "$NEW_TIP"
+    assert_contains "fork with the parent's name: waits for the same-repo PR" "#15 grandchild: not restacked: #11 was not restacked" "$out"
+}
+
 test_restacks_child_and_grandchild
-test_updates_local_branch_when_same
+test_local_branch_stays_and_move_is_printed
 test_absent_local_branch_stays_absent
 test_skips_local_branch_that_moved
 test_conflict_aborts_and_skips_descendants
@@ -647,10 +866,23 @@ test_cleanup_after_failure
 test_facts_file_handoff
 test_behind_local_branch_keeps_origin_commits
 test_diverged_local_branch_warns_first
-test_containment_failure_prints_log_command
+test_containment_failure_row_gets_no_commands
+test_unpushed_parent_commits_row_gets_no_commands
+test_refuses_facts_without_head_sha
 test_printed_commands_quote_branch_names
 test_worktree_list_failure_skips_row
 test_unknown_worktree_prints_runnable_commands
+test_stale_tracking_ref_keeps_origin_commits
+test_merge_commit_row_gets_no_commands
+test_missing_unrelated_worktree_survives
+test_protected_head_is_never_pushed
+test_refuses_facts_without_protected
+test_saved_worktree_with_other_branch_is_not_used
+test_skips_child_checked_out_during_rebase
+test_unread_lease_row_gets_no_push
+test_printed_rebase_ignores_update_refs_config
+test_fork_grandchild_of_skipped_child_names_no_origin_ref
+test_parent_pr_ignores_fork_row_with_same_head
 
 echo ""
 echo "Results: $passes passed, $failures failed"
