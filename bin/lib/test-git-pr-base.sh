@@ -191,10 +191,44 @@ assert "unresolvable PR base falls through to default" test "$SOURCE" = default
 assert "unresolvable PR base: BASE is the default branch" test "$BASE" = main
 assert "unresolvable PR base: PR stays empty" test -z "$PR"
 assert "unresolvable PR base: PR_HEAD stays empty" test -z "$PR_HEAD"
-assert "unresolvable PR base: NOTES carries the fetch hint" notes_contain 'fetch origin nosuchbase:refs/remotes/origin/nosuchbase'
+HINT='git fetch origin "+refs/heads/*:refs/remotes/origin/*"'
+assert "unresolvable PR base: NOTES carries the fetch hint" notes_contain "run '$HINT' and retry"
 
 helper_stderr GH_TSV=$'nosuchbase\t44' bash "$BIN"
-assert "unresolvable PR base: fetch hint on stderr" grep -q 'fetch origin nosuchbase' "$ERR"
+assert "unresolvable PR base: fetch hint on stderr" grep -qF "run '$HINT'" "$ERR"
+
+# ── Test: the fetch command in NOTES fetches only origin's branch ─────────────
+
+git config branch.child.parent nosuchbase
+rc=0; resolve bash "$BIN" || rc=$?
+assert "unresolvable recorded parent: NOTES carries the fetch hint" notes_contain "(no such ref; try '$HINT')"
+git config --unset branch.child.parent
+
+# A full-ref source such as refs/heads/release also matches origin's
+# refs/heads/refs/heads/release when refs/heads/release is absent. Git reads a
+# "+" at the start of a refspec as its force flag. origin also has the branch
+# that the rest of +plus names. The clone's remote.origin.fetch names only
+# main, as a --single-branch clone's does.
+PARENT_SHA=$(git -C "$UPSTREAM" rev-parse refs/heads/parent)
+git -C "$UPSTREAM" update-ref refs/heads/refs/heads/release "$M1_SHA"
+git -C "$UPSTREAM" update-ref refs/heads/plus "$M1_SHA"
+git -C "$UPSTREAM" update-ref refs/heads/+plus "$PARENT_SHA"
+git config remote.origin.fetch +refs/heads/main:refs/remotes/origin/main
+hint_shells=(bash)
+command -v zsh >/dev/null 2>&1 && hint_shells+=(zsh)
+for sh in "${hint_shells[@]}"; do
+  git update-ref -d refs/remotes/origin/+plus 2>/dev/null || true
+  "$sh" -c "$HINT" >/dev/null 2>&1 || true
+  check_eq "fetch hint in $sh: a branch absent on origin gets no tracking ref" \
+    "$(git rev-parse --verify --quiet refs/remotes/origin/release || true)" ""
+  check_eq "fetch hint in $sh: a branch whose name starts with + gets its own commit" \
+    "$(git rev-parse --verify --quiet refs/remotes/origin/+plus || true)" "$PARENT_SHA"
+done
+git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git -C "$UPSTREAM" update-ref -d refs/heads/refs/heads/release
+git -C "$UPSTREAM" update-ref -d refs/heads/plus
+git -C "$UPSTREAM" update-ref -d refs/heads/+plus
+git fetch -q --prune origin
 
 # ── Test: gh failing warns; gh absent is silent ──────────────────────────────
 
@@ -476,6 +510,50 @@ check_eq "upstream is the default branch: only the local name is queried" "$(que
 assert "upstream is the default branch: falls back to default" test "$SOURCE" = default
 assert "upstream is the default branch: NOTES is empty" test -z "$NOTES"
 
+# Git shortens the target of origin/HEAD to remotes/origin/main when a local
+# branch is named origin/main.
+git update-ref refs/heads/origin/main refs/remotes/origin/main
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "upstream is the default branch, local origin/main exists: only the local name is queried" "$(queried_heads)" child
+assert "upstream is the default branch, local origin/main exists: its PR is not taken" test -z "$PR"
+git update-ref -d refs/heads/origin/main
+
+# The default branch is itself named remotes/origin/main, and main is another
+# branch that has a PR.
+git update-ref refs/remotes/origin/remotes/origin/main refs/remotes/origin/main
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/remotes/origin/main
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "default is named remotes/origin/main, upstream is main: the upstream is queried" "$(queried_heads)" child,main
+assert "default is named remotes/origin/main, upstream is main: PR" test "$PR" = 60
+set_upstream origin refs/heads/remotes/origin/main
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "default is named remotes/origin/main, upstream is the default: only the local name is queried" "$(queried_heads)" child
+git update-ref -d refs/remotes/origin/remotes/origin/main
+
+set_upstream origin refs/heads/main
+git symbolic-ref --delete refs/remotes/origin/HEAD
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "upstream is the default branch, origin/HEAD is unset: only the local name is queried" "$(queried_heads)" child
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+
+# A tag has the branch's name. Git then shortens HEAD to heads/child.
+git tag child origin/main
+set_upstream origin refs/heads/child
+rc=0; resolve GH_PRS="$PRS" bash "$BIN" || rc=$?
+check_eq "tag named like the branch: the branch name is queried" "$(queried_heads)" child
+assert "tag named like the branch: PR" test "$PR" = 42
+assert "tag named like the branch: PR_HEAD" test "$PR_HEAD" = child
+set_upstream origin refs/heads/security/foo
+rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
+check_eq "tag named like the branch: the upstream is read from the branch's config" "$(queried_heads)" child,security/foo
+assert "tag named like the branch: the upstream's PR" test "$PR" = 50
+git config branch.child.parent parent
+rc=0; resolve bash "$BIN" || rc=$?
+assert "tag named like the branch: the recorded parent is read" test "$SOURCE" = config
+git config --unset branch.child.parent
+git tag -d child >/dev/null
+queried_heads >/dev/null
+
 # A child created with --track from a stacked parent: the parent's PR answers.
 set_upstream origin refs/heads/parent
 rc=0; resolve GH_PRS="$PRS.nolocal" bash "$BIN" || rc=$?
@@ -518,6 +596,66 @@ assert "detached HEAD exits 0" test "$rc" -eq 0
 assert "detached HEAD ignores the PR answer" test "$SOURCE" = default
 assert "detached HEAD: BASE is the default branch" test "$BASE" = main
 git checkout -q child
+
+# ── Test: --branch resolves the named branch, not the checked-out one ────────
+
+# child-base is an ancestor of child and not of rewritten-parent. Each check
+# below gives another answer when the helper reads HEAD in place of child.
+git branch child-base child~1
+git checkout -q rewritten-parent
+queried_heads >/dev/null
+
+printf 'child\tchild-base\t42\n' > "$PRS.branch"
+rc=0; resolve GH_PRS="$PRS.branch" bash "$BIN" --branch child || rc=$?
+assert "--branch: exits 0" test "$rc" -eq 0
+check_eq "--branch: the named branch is queried" "$(queried_heads)" child
+assert "--branch: PR" test "$PR" = 42
+assert "--branch: PR_HEAD" test "$PR_HEAD" = child
+assert "--branch: BASE" test "$BASE" = child-base
+assert "--branch: the ancestor check reads the named branch" test -z "$NOTES"
+
+git config branch.child.parent child-base
+rc=0; resolve bash "$BIN" --branch=child || rc=$?
+assert "--branch=: exits 0" test "$rc" -eq 0
+assert "--branch=: the recorded parent narrows against the named branch" test "$SOURCE" = config
+assert "--branch=: BASE" test "$BASE" = child-base
+git config --unset branch.child.parent
+
+rc=0; resolve bash "$BIN" --branch child --parent child-base || rc=$?
+assert "--branch with --parent: exits 0" test "$rc" -eq 0
+assert "--branch with --parent: SOURCE" test "$SOURCE" = override
+helper_stderr bash "$BIN" --branch child --parent child-base
+assert_not "--branch with --parent: the override narrows against the named branch" grep -q proceeding "$ERR"
+
+queried_heads >/dev/null
+git checkout -q --detach
+rc=0; resolve GH_PRS="$PRS.branch" bash "$BIN" --branch child || rc=$?
+check_eq "--branch on a detached HEAD: the named branch is queried" "$(queried_heads)" child
+assert "--branch on a detached HEAD: PR" test "$PR" = 42
+
+# A tag is not a branch.
+git tag only-a-tag child
+for bad in nosuch only-a-tag 'child~1'; do
+  rc=0
+  out=$(run_bounded 10 env PATH="$SHIM_PATH" bash "$BIN" --branch "$bad") || rc=$?
+  assert "--branch $bad: exits 1" test "$rc" -eq 1
+  assert "--branch $bad: prints nothing" test -z "$out"
+done
+git tag -d only-a-tag >/dev/null
+
+rc=0
+out=$(run_bounded 10 env PATH="$SHIM_PATH" bash "$BIN" --branch) || rc=$?
+assert "valueless --branch exits 2" test "$rc" -eq 2
+assert "valueless --branch prints nothing" test -z "$out"
+
+rc=0
+out=$(run_bounded 10 env PATH="$SHIM_PATH" bash "$BIN" --branch '') || rc=$?
+assert "empty --branch exits 2" test "$rc" -eq 2
+assert "empty --branch prints nothing" test -z "$out"
+
+git checkout -q child
+git branch -D child-base >/dev/null
+queried_heads >/dev/null
 
 # ── Test: stdout is exactly the seven contract keys, in order ────────────────
 

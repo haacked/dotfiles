@@ -32,12 +32,12 @@ Example invocations:
 
 ```bash
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
-git fetch origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+git fetch origin "+refs/heads/${BASE}*:refs/remotes/origin/${BASE}*"
 git rev-parse --verify --quiet "refs/remotes/origin/$BASE" >/dev/null && REF="origin/$BASE"
 FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS"
 ```
 
-If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `NOTES` says an open PR targets a branch that has no local ref, the helper fell back to another base: run the `git fetch` command the note names, then repeat this step. The helper resolves `REF` before the fetch, so it names a local branch when `origin/$BASE` did not exist yet. That local branch can be behind the fetched one, so the line after the fetch points `REF` at `origin/$BASE`. The fetch names `refs/remotes/origin/$BASE` as its destination, because a clone that fetches only some branches, such as a single-branch clone, otherwise leaves that ref missing or old. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, remote commits that HEAD lacks, or an open PR that targets another base than `BASE`): report its message and **stop**.
+If the helper leaves `BASE` or `REF` empty, tell the user and **stop**. If `NOTES` says an open PR targets a branch that has no local ref, the helper fell back to another base: run the `git fetch` command the note names, then repeat this step. The helper resolves `REF` before the fetch, so it names a local branch when `origin/$BASE` did not exist yet. That local branch can be behind the fetched one, so the line after the fetch points `REF` at `origin/$BASE`. The fetch names its destination, because a clone that fetches only some branches, such as a single-branch clone, otherwise leaves `origin/$BASE` missing or old. Its refspec is a glob, because git matches a single-name source such as `refs/heads/release` against origin's `refs/heads/refs/heads/release` when origin has no `release` branch. A glob maps each of origin's branches that start with `$BASE` to the tracking ref of the same name, and it writes nothing for `$BASE` when origin has no such branch. If `sync-branch-facts.sh` exits non-zero, it refused the branch (detached HEAD, the base branch itself, an operation in progress, uncommitted changes, remote commits that HEAD lacks, or an open PR that targets another base than `BASE`): report its message and **stop**.
 
 The script prints these keys. `SQUASH_THRESHOLD` at the top of the script sets the commit count above which it picks squash.
 
@@ -103,8 +103,8 @@ Confirm `git branch --show-current` still prints `$BRANCH`. Never pass `--force`
 
 | Strategy | `REMOTE_SHA` empty | `REMOTE_SHA` set |
 | --- | --- | --- |
-| squash, rebase | `git push -u origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` | `git push --force-with-lease="refs/heads/$REMOTE_BRANCH:$REMOTE_SHA" origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` |
-| merge | `git push -u origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` | `git push origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` |
+| squash, rebase | `git push -u origin "refs/heads/${BRANCH}:refs/heads/${REMOTE_BRANCH}"` | `git push --force-with-lease="refs/heads/$REMOTE_BRANCH:$REMOTE_SHA" origin "refs/heads/${BRANCH}:refs/heads/${REMOTE_BRANCH}"` |
+| merge | `git push -u origin "refs/heads/${BRANCH}:refs/heads/${REMOTE_BRANCH}"` | `git push origin "refs/heads/${BRANCH}:refs/heads/${REMOTE_BRANCH}"` |
 
 Each push names `refs/heads/$BRANCH` as its source instead of `HEAD`, so a checkout that moved to another branch after the check above cannot publish that branch's commit. Each push names `REMOTE_BRANCH` as its destination, so a local branch with another name from its PR's branch updates the PR instead of creating a branch named `BRANCH` on `origin`. The lease names `REMOTE_SHA` instead of relying on `origin/$REMOTE_BRANCH`, because any fetch moves that tracking ref and would let the push overwrite commits nobody here has seen.
 
