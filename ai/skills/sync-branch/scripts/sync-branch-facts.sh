@@ -12,9 +12,8 @@
 #   REMOTE_BRANCH   branch on origin that BRANCH pushes to: its upstream's name
 #                   when the upstream is on origin and is not the base or default
 #                   branch, and BRANCH otherwise
-#   PR              number of an open PR whose head is REMOTE_BRANCH in the repo that
-#                   origin's push URL names, empty when there is none or gh could not
-#                   resolve that URL
+#   PR              number of an open PR whose head is REMOTE_BRANCH in a repo that
+#                   origin pushes to, empty when there is none
 #   PR_AUTHOR       login of the PR author
 #   ORG             owner of the GitHub repo, empty when gh could not find it
 #   REVIEWERS       comma-separated reviewers other than the PR author who are not bots
@@ -72,6 +71,19 @@ join_lines() {
     sort -u | paste -sd, - | sed 's/,/, /g'
 }
 
+# url_host <url> -> prints the URL's lowercased host, or nothing for a local path.
+url_host() {
+    local host=""
+    if [[ "$1" =~ ^[A-Za-z][A-Za-z0-9+.-]*://([^/]*) ]]; then
+        host=${BASH_REMATCH[1]}
+    elif [[ "$1" =~ ^([^/:]+): ]]; then
+        host=${BASH_REMATCH[1]}
+    fi
+    host=${host##*@}
+    host=${host%%:*}
+    printf '%s' "$host" | tr '[:upper:]' '[:lower:]'
+}
+
 unknown=""
 # Fails when <account> is a bot. Adds an account that nobody has classified to unknown.
 not_a_bot() {
@@ -81,7 +93,11 @@ not_a_bot() {
     [[ "$kind" != bot ]]
 }
 
-org=$(GH_PROMPT_DISABLED=1 gh repo view --json owner --jq .owner.login 2>/dev/null) || org=""
+# gh lists PRs of the repo it resolves from the remotes or GH_REPO. That repo can differ from where origin pushes.
+repo_json=$(GH_PROMPT_DISABLED=1 gh repo view --json nameWithOwner,url 2>/dev/null) || repo_json=""
+listed_repo=$(jq -r '.nameWithOwner // empty' <<<"$repo_json")
+listed_host=$(url_host "$(jq -r '.url // empty' <<<"$repo_json")")
+org=${listed_repo%%/*}
 [[ -n "$org" ]] || note "could not find the repo's owner on GitHub, so no reviewer or author can be classified"
 
 # A branch created from a stacked parent with --track has the parent as its
@@ -92,17 +108,36 @@ if [[ "$remote_branch" != "$branch" ]]; then
 fi
 
 pr="" pr_author="" reviewers=""
-# gh resolves the URL to the repo's current owner and name, so a rename or transfer still matches.
-origin_repo=""
-if origin_url=$(git remote get-url --push origin 2>/dev/null) && [[ -n "$origin_url" ]]; then
-    origin_repo=$(GH_PROMPT_DISABLED=1 gh repo view "$origin_url" --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || origin_repo=""
-fi
-if [[ -z "$origin_repo" ]]; then
-    note "could not find origin's repo on GitHub from its push URL, so the branch's PR is unknown"
+# The PR counts when its head is a repo that origin pushes to.
+# gh resolves each push URL to the repo's current name, which follows a rename or transfer.
+# gh gets only a URL on the host it already queries, because it would send that host's token to any other host.
+# A local path cannot host a PR, so origin then pushes to the repo gh lists.
+push_repos="" push_hosts=0
+while read -r push_url; do
+    host=$(url_host "$push_url")
+    [[ -n "$host" ]] || continue
+    push_hosts=$((push_hosts + 1))
+    if [[ -z "$listed_host" || "$host" != "$listed_host" ]]; then
+        note "origin pushes to $push_url, which is not on ${listed_host:-the GitHub host}, so the branch's PR there is unknown"
+    elif resolved=$(GH_PROMPT_DISABLED=1 gh repo view "$push_url" --json nameWithOwner --jq .nameWithOwner 2>/dev/null) && [[ -n "$resolved" ]]; then
+        push_repos+="$resolved"$'\n'
+    else
+        note "could not find the repo of origin's push URL $push_url on GitHub"
+    fi
+done < <(git remote get-url --push --all origin 2>/dev/null)
+((push_hosts > 0)) || push_repos="$listed_repo"
+
+if [[ -z "$listed_repo" ]]; then
+    note "could not look up the branch's PR on GitHub, so its reviewers are unknown"
 elif pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state open --limit 100 --json number,author,baseRefName,headRepository 2>/dev/null); then
     # `gh pr list --head` also lists PRs from other repos whose branch has the same name.
-    pr_json=$(jq --arg repo "$origin_repo" '[.[]
-        | select((.headRepository.nameWithOwner // "" | ascii_downcase) == ($repo | ascii_downcase))]' <<<"$pr_json")
+    pr_json=$(jq --arg repos "$push_repos" '($repos | ascii_downcase | split("\n") | map(select(. != ""))) as $ok
+        | map(.pushed = ((.headRepository.nameWithOwner // "" | ascii_downcase) as $head | $ok | index([$head]) != null))' <<<"$pr_json")
+    ignored=$(jq -r '.[] | select(.pushed | not) | "#\(.number) from \(.headRepository.nameWithOwner // "a deleted repo")"' <<<"$pr_json" | join_lines)
+    pr_json=$(jq 'map(select(.pushed))' <<<"$pr_json")
+    if [[ -n "$ignored" && "$(jq length <<<"$pr_json")" == 0 ]]; then
+        note "ignored open PR(s) $ignored, whose head is not a repo that origin pushes to"
+    fi
     pr=$(jq -r '.[0].number // empty' <<<"$pr_json")
     pr_author=$(jq -r '.[0].author.login // empty' <<<"$pr_json")
     pr_base=$(jq -r '.[0].baseRefName // empty' <<<"$pr_json")
