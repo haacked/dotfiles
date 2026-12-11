@@ -354,17 +354,22 @@ def lines_changed(root, base, head):
     return total
 
 
+def is_ancestor(root, sha, head):
+    return subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", sha, head],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
 def loop_status(root, log):
     """Where the pass stands: its review count, fix commits, cap, next base, and next action."""
     reviews = log["rounds"]
     last = reviews[-1]
     head = git(root, "rev-parse", "HEAD").decode().strip()
-    # A reset under address-pr-reviews --no-commit moves HEAD behind the reviewed head, which adds no fix commit.
-    moved = head != last["input_sha"] and subprocess.run(
-        ["git", "-C", str(root), "merge-base", "--is-ancestor", last["input_sha"], head],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    ).returncode == 0
+    # Only commits on top of the reviewed head count as fix commits.
+    # A reset under address-pr-reviews --no-commit, a rebase, or an amend moves HEAD to a commit that does not descend from the reviewed head.
+    moved = head != last["input_sha"] and is_ancestor(root, last["input_sha"], head)
     trend = []
     for number, review in enumerate(reviews, 1):
         found = confirmed(review)
@@ -545,8 +550,6 @@ def editing_log(paths, reason):
 
 
 def record_verdict(args, paths):
-    if args.verdict == "confirmed" and not (args.mechanism and args.origin):
-        raise ValueError("A confirmed finding needs --mechanism and --origin")
     with editing_log(paths, args.reason) as log:
         review = next((r for r in log["rounds"] if r["run_id"] == args.run), None)
         if review is None:
@@ -558,15 +561,13 @@ def record_verdict(args, paths):
         finding = review["findings"][args.finding - 1]
         # A second call with the same verdict, such as one that adds --test, keeps each field it leaves out.
         same = finding.get("verdict") == args.verdict
-        for name in ("rule", "mechanism", "origin", "test"):
+        for name in ("rule", "mechanism", "origin", "test", "reverses_fix"):
             value = getattr(args, name)
             if value is not None or not same:
                 finding[name] = value
-        finding.update(
-            verdict=args.verdict,
-            reason=args.reason,
-            reverses_fix=args.reverses_fix or (same and finding.get("reverses_fix", False)),
-        )
+        finding.update(verdict=args.verdict, reason=args.reason)
+        if args.verdict == "confirmed" and not (finding.get("mechanism") and finding.get("origin")):
+            raise ValueError("A confirmed finding needs --mechanism and --origin")
     return finding
 
 
@@ -919,9 +920,7 @@ def resolve_base(root, base, head):
     sha = result.stdout.strip()
     if sha == head:
         raise ValueError(f"--base {base} is HEAD, so there is nothing to review")
-    if subprocess.run(
-        ["git", "-C", str(root), "merge-base", "--is-ancestor", sha, head]
-    ).returncode:
+    if not is_ancestor(root, sha, head):
         raise ValueError(f"--base {base} is not an ancestor of HEAD")
     return sha
 
@@ -981,10 +980,10 @@ def run(args, root, paths, legacy):
             and previous.get("effort", "max") == args.effort
             and previous.get("base_sha") == base_sha
             and previous.get("fixes_run") == fixes_run
-            and not mark_stale(previous, root, before, recorded)["stale"]
             # A review that finished before the runner kept a fix log cannot take verdicts, so it runs again.
             and log is not None
             and log["rounds"][-1]["run_id"] == previous["run_id"]
+            and not mark_stale(previous, root, before, recorded)["stale"]
         ):
             return previous
         if before["dirty"]:
@@ -1194,7 +1193,7 @@ def main():
     verdict.add_argument("--test", help="the test that builds the finding's input, as path::name")
     verdict.add_argument(
         "--reverses-fix",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="the fix this finding needs undoes an earlier fix of this pass",
     )
     checkpoint = commands.add_parser("checkpoint", parents=[common])

@@ -201,6 +201,7 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.calls_file = self.root / "calls.jsonl"
         self.prompts_file = self.root / "prompts.jsonl"
         self.state_path = self.repo / ".notes/go-correctness-review-state.json"
+        self.fix_log_path = self.repo / ".notes/go-correctness-review-fix-log.json"
         self.env = {
             key: value
             for key, value in os.environ.items()
@@ -972,7 +973,12 @@ class CorrectnessReviewTests(unittest.TestCase):
         args = ["verdict", "--run", run_id, "--finding", str(finding), "--verdict", verdict]
         for name, value in fields.items():
             option = "--" + name.replace("_", "-")
-            args += [option] if value is True else [option, value]
+            if value is True:
+                args.append(option)
+            elif value is False:
+                args.append("--no-" + option[2:])
+            else:
+                args += [option, value]
         result = self.invoke(*args)
         self.assertEqual(result.returncode, 0, result.stderr)
         return self.output(result)
@@ -1414,18 +1420,22 @@ class CorrectnessReviewTests(unittest.TestCase):
             self.continue_review("--fixes-run", first["run_id"], "--base", first["input_sha"])
         )
 
-        log = json.loads((self.repo / ".notes/go-correctness-review-fix-log.json").read_text())
+        log = json.loads(self.fix_log_path.read_text())
         self.assertEqual([r["run_id"] for r in log["rounds"]], [first["run_id"], third["run_id"]])
 
-    def test_a_finding_in_a_redesigned_mechanism_after_the_checkpoint_stops_the_pass(self):
+    def redesigned(self, *mechanisms):
+        """Runs three reviews that confirm a regression in one mechanism, then commits a redesign of the named mechanisms."""
         self.chain(
             [("high", "wildcard", "new")],
             [("high", "wildcard", "regression")],
             [("high", "wildcard", "regression")],
         )
-        result = self.checkpoint("redesign", "Compare in Unicode space.", "wildcard", decided_by="fable")
+        result = self.checkpoint("redesign", "Compare in Unicode space.", *mechanisms, decided_by="fable")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.commit("redesign\n", "Redesign")
+
+    def test_a_finding_in_a_redesigned_mechanism_after_the_checkpoint_stops_the_pass(self):
+        self.redesigned("wildcard")
         self.findings(FINDING, dict(FINDING, title="Elsewhere"))
         fourth = self.assert_success(self.continue_review())
         self.verdict(fourth["run_id"], 1, mechanism="ordering", origin="new")
@@ -1470,14 +1480,7 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.assert_refused_in_place(self.continue_review(), "pass has stopped", saved, 3)
 
     def test_a_redesign_without_a_mechanism_stops_on_a_finding_in_any_mechanism(self):
-        self.chain(
-            [("high", "wildcard", "new")],
-            [("high", "wildcard", "regression")],
-            [("high", "wildcard", "regression")],
-        )
-        result = self.checkpoint("redesign", "Compare in Unicode space.", decided_by="fable")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.commit("redesign\n", "Redesign")
+        self.redesigned()
         fourth = self.assert_success(self.continue_review())
 
         self.verdict(fourth["run_id"], mechanism="ordering", origin="new")
@@ -1497,7 +1500,7 @@ class CorrectnessReviewTests(unittest.TestCase):
             self.continue_review("--fixes-run", runs[1]["run_id"], "--base", runs[1]["input_sha"])
         )
 
-        log = json.loads((self.repo / ".notes/go-correctness-review-fix-log.json").read_text())
+        log = json.loads(self.fix_log_path.read_text())
         self.assertIsNone(log["checkpoint"])
         self.assertEqual(len(log["rounds"]), 3)
 
@@ -1510,22 +1513,28 @@ class CorrectnessReviewTests(unittest.TestCase):
 
         self.assertEqual((loop["next_action"], loop["fix_commits"]), ("fix", 0))
 
-    def test_a_second_verdict_that_adds_a_test_keeps_the_rule(self):
+    def test_a_second_verdict_that_adds_a_test_keeps_the_other_fields(self):
         first = self.assert_success(self.run_review())
         self.verdict(first["run_id"], rule="Every read returns the stored value.", reverses_fix=True)
 
-        finding = self.verdict(first["run_id"], test="tests/test_value.py::test_reads_the_stored_value")
+        result = self.invoke("verdict", "--run", first["run_id"], "--finding", "1", "--verdict", "confirmed",
+                             "--reason", "The input breaks it.", "--test", "tests/test_value.py::test_reads_the_stored_value")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        finding = self.output(result)
 
+        self.assertEqual((finding["mechanism"], finding["origin"]), ("value", "new"))
         self.assertEqual(finding["rule"], "Every read returns the stored value.")
         self.assertTrue(finding["reverses_fix"])
         self.assertEqual(finding["test"], "tests/test_value.py::test_reads_the_stored_value")
+        self.assertFalse(self.verdict(first["run_id"], reverses_fix=False)["reverses_fix"])
+        self.assertEqual(self.loop()["next_action"], "fix")
         changed = self.verdict(first["run_id"], verdict="dismissed", reason="A guard catches it.")
         self.assertIsNone(changed["rule"])
         self.assertFalse(changed["reverses_fix"])
 
     def test_a_review_without_a_fix_log_runs_again_instead_of_being_reused(self):
         first = self.assert_success(self.run_review())
-        (self.repo / ".notes/go-correctness-review-fix-log.json").unlink()
+        self.fix_log_path.unlink()
 
         saved = self.state_path.read_bytes()
 

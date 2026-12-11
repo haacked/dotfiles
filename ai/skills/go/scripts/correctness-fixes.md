@@ -11,7 +11,7 @@ Record every finding's verdict through the runner before you edit code, one call
 ```bash
 python3 scripts/correctness-review.py verdict --namespace <namespace> --run <run_id> --finding <n> \
   --verdict confirmed|dismissed|deferred --reason "<why>" \
-  [--rule "<rule>"] [--mechanism "<mechanism>"] [--origin <origin>] [--test "<path::name>"] [--reverses-fix]
+  [--rule "<rule>"] [--mechanism "<mechanism>"] [--origin <origin>] [--test "<path::name>"] [--reverses-fix | --no-reverses-fix]
 ```
 
 - `<n>` counts the findings in `findings_file` from 1.
@@ -22,7 +22,7 @@ python3 scripts/correctness-review.py verdict --namespace <namespace> --run <run
   - `--rule` is the rule from **State the rule** below.
   - `--reverses-fix` marks a finding whose fix would undo an earlier fix of this pass, such as switching a decision back.
 - Add `--test` once the fix's table test exists.
-- Recording a verdict again for the same finding replaces it.
+- Recording the same verdict again for a finding keeps each field the call leaves out, so `--test` can be added alone with `--reason`. `--no-reverses-fix` clears that mark. A different verdict replaces the whole record.
 
 The runner keeps these records in its fix log, which survives a context compaction. It puts every earlier review's findings, verdicts, reasons, and rules in the next review's prompt, so the reviewer does not raise a dismissed finding again without saying why the reason is wrong. It refuses the next review while a finding of the last one has no verdict.
 
