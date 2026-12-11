@@ -171,10 +171,11 @@ def findings_valid(state, paths):
     return verified_findings(state, paths) is not None
 
 
-def mark_stale(state, root, current, paths, log):
-    """Adds `stale` to a reviewed state: true once HEAD, the branch, the findings, or what the fix log says of the earlier reviews changed.
+def mark_stale(state, root, current, paths):
+    """Adds `stale` to a reviewed state: true once HEAD, the branch, or the findings changed.
 
     The parent's own uncommitted fixes do not make the review stale.
+    The verdicts that the reviewer read cannot change, because `verdict` records only for the last review of the pass.
     """
     state["artifact_valid"] = findings_valid(state, paths)
     state["stale"] = (
@@ -182,18 +183,8 @@ def mark_stale(state, root, current, paths, log):
         or state.get("branch") != current["branch"]
         or state.get("input_sha") != current["input_sha"]
         or not state["artifact_valid"]
-        or fixes_changed(state, log)
     )
     return state
-
-
-def fixes_changed(state, log):
-    """Whether a verdict or the checkpoint changed since the review in state showed the earlier reviews to its reviewer."""
-    rounds = log["rounds"] if log else []
-    index = next((i for i, r in enumerate(rounds) if r["run_id"] == state.get("run_id")), 0)
-    return index > 0 and state.get("fixes_sha256") != fixes_digest(
-        fixes_text(rounds[:index], log.get("checkpoint"))
-    )
 
 
 def status(root, paths, current):
@@ -203,7 +194,7 @@ def status(root, paths, current):
             state["phase"] = "interrupted"
     log = read_fix_log(current)
     if state["phase"] == "reviewed":
-        mark_stale(state, root, snapshot(root), paths, log)
+        mark_stale(state, root, snapshot(root), paths)
     state["loop"] = loop_status(root, log) if log else None
     return state
 
@@ -385,11 +376,10 @@ def loop_status(root, log):
     # Only commits on top of the reviewed head count as fix commits.
     # A reset under address-pr-reviews --no-commit, a rebase, or an amend moves HEAD to a commit that does not descend from the reviewed head.
     moved = head != last["input_sha"] and is_ancestor(root, last["input_sha"], head)
-    # That reset leaves HEAD behind the reviewed head with the reviewed changes staged.
-    # A clean checkout behind the reviewed head holds none of them.
+    # That reset leaves HEAD behind the reviewed head with the reviewed commit's tree in the index.
     reviewed_code_present = head == last["input_sha"] or (
         is_ancestor(root, head, last["input_sha"])
-        and bool(git(root, "status", "--porcelain", "--untracked-files=no"))
+        and not git(root, "diff", "--cached", "--name-only", last["input_sha"])
     )
     rewritten = not moved and not reviewed_code_present
     trend = []
@@ -448,41 +438,11 @@ def loop_status(root, log):
     return result
 
 
-def chain_parent(args, log, head):
-    """The fix log's reviews through the one whose findings the commits under review fix.
+def continued_reviews(args, root, log, head):
+    """The reviews of the pass that a continuing review follows, or a refusal when the arguments do not name the pass.
 
-    That review is the one --fixes-run names, or else the latest review that did not read HEAD.
-    It is the last review or the one before it, so a new review discards the verdicts of the last review at most.
-    It never discards a checkpoint.
-    """
-    reviews = log["rounds"]
-    if args.fixes_run is not None:
-        index = next((i for i, r in enumerate(reviews) if r["run_id"] == args.fixes_run), None)
-        if index is None:
-            raise ValueError(
-                f"--fixes-run {args.fixes_run} names a review that the fix log of this pass does not hold"
-            )
-        if index < len(reviews) - 2:
-            raise ValueError(
-                f"--fixes-run {args.fixes_run} names review {index + 1} of {len(reviews)}, "
-                "and a review replaces only the last review of the pass"
-            )
-        reviews = reviews[: index + 1]
-    elif reviews[-1]["input_sha"] == head and len(reviews) > 1:
-        reviews = reviews[:-1]
-    checkpoint = log.get("checkpoint")
-    if checkpoint and checkpoint["review"] > len(reviews):
-        raise ValueError(
-            f"This review would replace review {checkpoint['review']} and discard the checkpoint "
-            f"that recorded {checkpoint['decision']} after it. A review with --base starts a new pass"
-        )
-    return reviews
-
-
-def continue_pass(args, root, paths, log, head):
-    """The base and the earlier reviews for a review that continues the pass, or a refusal.
-
-    --max-fix-rounds becomes the cap of the pass before any refusal, so `status` and `checkpoint` read it.
+    They end at the review --fixes-run names, or else at the latest review that did not read HEAD.
+    That is the last review of the pass or the one before it, so a new review replaces the last review at most.
     """
     if log is None:
         raise ValueError(
@@ -491,38 +451,62 @@ def continue_pass(args, root, paths, log, head):
         )
     if (log.get("pr_url") or "").lower() != args.pr_url.lower():
         raise ValueError("The fix log belongs to a review of another pull request")
-    if args.max_fix_rounds and args.max_fix_rounds != log["cap"]:
-        log["cap"] = args.max_fix_rounds
-        save(paths.fix_log, log)
     if not args.fixed_by:
         raise ValueError(
             "A review that continues a pass needs --fixed-by, the model that wrote the fixes"
         )
-    reviews = chain_parent(args, log, head)
-    parent = reviews[-1]
-    pending = unverified(parent)
-    if pending:
+    reviews = log["rounds"]
+    if args.fixes_run is None:
+        count = len(reviews) - (reviews[-1]["input_sha"] == head and len(reviews) > 1)
+    else:
+        count = next((n for n, r in enumerate(reviews, 1) if r["run_id"] == args.fixes_run), None)
+        if count is None:
+            raise ValueError(
+                f"--fixes-run {args.fixes_run} names a review that the fix log of this pass does not hold"
+            )
+        if count < len(reviews) - 1:
+            raise ValueError(
+                f"--fixes-run {args.fixes_run} names review {count} of {len(reviews)}, "
+                "and a review replaces only the last review of the pass"
+            )
+    parent = reviews[count - 1]
+    if args.base is not None and commit_sha(root, args.base) != parent["input_sha"]:
         raise ValueError(
-            f"Review {parent['run_id']} has findings without a verdict: "
-            f"{', '.join(str(n) for n in pending)}. Record each with `verdict` first"
+            f"--base {args.base} is not {parent['input_sha']}, the head that review {parent['run_id']} read"
         )
+    return reviews[:count]
+
+
+def check_continuation(log, earlier):
+    """Refuses a review that follows the reviews in `earlier` when the pass does not allow it.
+
+    A review that replaces the last review of the pass discards that review's record.
+    It is refused while the record holds a finding without a verdict, or once a checkpoint followed it.
+    """
+    for review in log["rounds"][len(earlier) - 1 :]:
+        pending = unverified(review)
+        if pending:
+            raise ValueError(
+                f"Review {review['run_id']} has findings without a verdict: "
+                f"{', '.join(str(n) for n in pending)}. Record each with `verdict` first"
+            )
+    checkpoint = log.get("checkpoint")
+    if checkpoint and checkpoint["review"] > len(earlier):
+        raise ValueError(
+            f"This review would replace review {checkpoint['review']} and discard the checkpoint "
+            f"that recorded {checkpoint['decision']} after it. `status` says how the pass goes on from that review"
+        )
+    parent = earlier[-1]
     if not confirmed(parent):
         raise ValueError(
             f"Review {parent['run_id']} confirms no finding, so the pass has nothing to review"
         )
-    stop = stop_reason(log, reviews)
+    stop = stop_reason(log, earlier)
     if stop:
         raise ValueError(f"The pass has stopped: {stop}")
-    checkpoint = log.get("checkpoint")
-    triggers = checkpoint_triggers(reviews)
-    if triggers and not (checkpoint and checkpoint["review"] <= len(reviews)):
+    triggers = checkpoint_triggers(earlier)
+    if triggers and not checkpoint:
         raise ValueError("The checkpoint has not run: " + "; ".join(triggers))
-    base = resolve_base(root, parent["input_sha"], head)
-    if args.base is not None and resolve_base(root, args.base, head) != base:
-        raise ValueError(
-            f"--base {args.base} is not {base}, the head that review {parent['run_id']} read"
-        )
-    return base, reviews
 
 
 def fixer_warning(args):
@@ -590,9 +574,12 @@ def editing_log(paths, reason):
 
 def record_verdict(args, paths):
     with editing_log(paths, args.reason) as log:
-        review = next((r for r in log["rounds"] if r["run_id"] == args.run), None)
-        if review is None:
-            raise ValueError(f"--run {args.run} names a review that the fix log of this pass does not hold")
+        review = log["rounds"][-1]
+        if review["run_id"] != args.run:
+            raise ValueError(
+                f"--run {args.run} is not {review['run_id']}, the last review of this pass. "
+                "The reviewer of a later review read the earlier verdicts, so only the last review's verdicts change"
+            )
         if not 1 <= args.finding <= len(review["findings"]):
             raise ValueError(
                 f"--finding {args.finding} is not a finding of review {args.run}, which has {len(review['findings'])}"
@@ -932,11 +919,6 @@ def fixes_text(reviews, checkpoint):
     return text
 
 
-def fixes_digest(fixes):
-    """The hash a finished review keeps of the earlier reviews it showed the reviewer, or None for a review that starts a pass."""
-    return hashlib.sha256(fixes.encode()).hexdigest() if fixes else None
-
-
 def build_prompt(base, head, title, body, intent, fixes, change):
     values = {
         "BASE": base,
@@ -976,7 +958,7 @@ def check_findings(result):
     return result
 
 
-def resolve_base(root, base, head):
+def commit_sha(root, base):
     result = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "--verify", "--end-of-options"]
         + [base + "^{commit}"],
@@ -985,7 +967,11 @@ def resolve_base(root, base, head):
     )
     if result.returncode:
         raise ValueError(f"--base {base} does not name a commit")
-    sha = result.stdout.strip()
+    return result.stdout.strip()
+
+
+def resolve_base(root, base, head):
+    sha = commit_sha(root, base)
     if sha == head:
         raise ValueError(f"--base {base} is HEAD, so there is nothing to review")
     if not is_ancestor(root, sha, head):
@@ -1035,10 +1021,15 @@ def run(args, root, paths, legacy):
             base_sha = resolve_base(root, args.base, before["input_sha"])
             cap = args.max_fix_rounds or DEFAULT_MAX_FIX_ROUNDS
         else:
-            base_sha, earlier = continue_pass(args, root, paths, log, before["input_sha"])
-            cap = log["cap"]
+            earlier = continued_reviews(args, root, log, before["input_sha"])
+            base_sha = earlier[-1]["input_sha"]
             fixes_run = earlier[-1]["run_id"]
             check_fixes_run(fixes_run, paths, legacy)
+            # The refusals below depend on the cap, so a request that names the pass sets it first.
+            if args.max_fix_rounds and args.max_fix_rounds != log["cap"]:
+                log["cap"] = args.max_fix_rounds
+                save(paths.fix_log, log)
+            cap = log["cap"]
         fixes = fixes_text(earlier, log and log.get("checkpoint"))
         if (
             previous["phase"] == "reviewed"
@@ -1054,11 +1045,14 @@ def run(args, root, paths, legacy):
             # A review that finished before the runner kept a fix log cannot take verdicts, so it runs again.
             and log is not None
             and log["rounds"][-1]["run_id"] == previous["run_id"]
-            and not mark_stale(previous, root, before, recorded, log)["stale"]
+            and not mark_stale(previous, root, before, recorded)["stale"]
         ):
             if log["cap"] != cap:
                 save(paths.fix_log, dict(log, cap=cap))
             return dict(previous, cap=cap)
+        if earlier is not None:
+            check_continuation(log, earlier)
+            resolve_base(root, base_sha, before["input_sha"])
         if before["dirty"]:
             raise ValueError(
                 "Review requires a clean checkout; inspect and commit any partial fixes before retrying"
@@ -1103,7 +1097,7 @@ def review_attempt(args, root, paths, locks, before, base_sha, chain):
     if args.intent:
         state["intent"] = str(Path(args.intent).expanduser().resolve())
     if earlier is not None:
-        state.update(fixes_run=earlier[-1]["run_id"], fixes_sha256=fixes_digest(fixes))
+        state["fixes_run"] = earlier[-1]["run_id"]
     warning = fixer_warning(args)
     if warning:
         state["fixer_warning"] = warning
