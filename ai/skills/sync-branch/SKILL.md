@@ -32,7 +32,7 @@ Example invocations:
 
 ```bash
 eval "$(bash "$HOME/.dotfiles/bin/lib/git-pr-base.sh")"
-git fetch origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+git fetch origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
 git rev-parse --verify --quiet "refs/remotes/origin/$BASE" >/dev/null && REF="origin/$BASE"
 FACTS=$(scripts/sync-branch-facts.sh "$REF" "$BASE" "$DEFAULT") && eval "$FACTS"
 ```
@@ -103,8 +103,8 @@ Confirm `git branch --show-current` still prints `$BRANCH`. Never pass `--force`
 
 | Strategy | `REMOTE_SHA` empty | `REMOTE_SHA` set |
 | --- | --- | --- |
-| squash, rebase | `git push -u origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` | `git push --force-with-lease="refs/heads/$REMOTE_BRANCH:$REMOTE_SHA" origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` |
-| merge | `git push -u origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` | `git push origin "refs/heads/$BRANCH:refs/heads/$REMOTE_BRANCH"` |
+| squash, rebase | `git push -u origin "refs/heads/${BRANCH}:refs/heads/${REMOTE_BRANCH}"` | `git push --force-with-lease="refs/heads/$REMOTE_BRANCH:$REMOTE_SHA" origin "refs/heads/${BRANCH}:refs/heads/${REMOTE_BRANCH}"` |
+| merge | `git push -u origin "refs/heads/${BRANCH}:refs/heads/${REMOTE_BRANCH}"` | `git push origin "refs/heads/${BRANCH}:refs/heads/${REMOTE_BRANCH}"` |
 
 Each push names `refs/heads/$BRANCH` as its source instead of `HEAD`, so a checkout that moved to another branch after the check above cannot publish that branch's commit. Each push names `REMOTE_BRANCH` as its destination, so a local branch with another name from its PR's branch updates the PR instead of creating a branch named `BRANCH` on `origin`. The lease names `REMOTE_SHA` instead of relying on `origin/$REMOTE_BRANCH`, because any fetch moves that tracking ref and would let the push overwrite commits nobody here has seen.
 

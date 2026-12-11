@@ -68,8 +68,9 @@ The rules apply in this order. The first one that matches decides.
    Implement (implement)                  entry present
    Quality passes (simplify-commit)       entry present and the tree is clean, or the dirty
                                           tree is a reviewed review run's saved fixes
-   Open the PR (pr)                       the recorded PR, or an open PR on the branch, is open;
-                                          a closed or merged PR stops the run
+   Open the PR (pr)                       the recorded PR is open; an unrecorded PR leaves
+                                          the step to git-pr-base.sh; a closed or merged
+                                          PR stops the run
    Request ReviewHog (reviewhog-requested) skipped, at HEAD, or (without skip-reviewhog) a
                                           ReviewHog round in flight
    Review (review-code)                   at HEAD
@@ -255,16 +256,17 @@ class Position:
                 return "stale", "the tree is dirty"
             return "done", ""
         if key == "pr":
+            # Open the PR finds an unrecorded PR through git-pr-base.sh, which
+            # also stops on a PR found through the upstream branch.
+            if not value:
+                return "missing", "not recorded"
             if not remote:
-                return ("done", "") if value else ("missing", "not recorded")
+                return "done", ""
             pr = self.github.pr(value)
             if pr is None:
                 return "missing", "no open PR on the branch"
             if pr["state"] != "OPEN":
                 return "stop", f"PR #{pr['number']} is {pr['state'].lower()}; this branch is finished"
-            if not value:
-                self.actions.append(f"record - pr: {pr['number']}")
-                self.entries["pr"] = str(pr["number"])
             return "done", ""
         if key == "reviewhog-requested":
             state, why = self.by_head(key)
