@@ -68,9 +68,9 @@ _pr_base_open_pr() {
   # shellcheck disable=SC2016 # $ENV is jq's, not the shell's.
   run_bounded "$2" env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 PR_BASE_PUSH_REPO="$3" \
     gh pr list --head "$1" --state open --json number,baseRefName,headRepositoryOwner,headRepository \
-    --jq '[map(select($ENV.PR_BASE_PUSH_REPO != "" and (((.headRepositoryOwner.login // "") + "/" + (.headRepository.name // "") | ascii_downcase) == $ENV.PR_BASE_PUSH_REPO)))[0], .[0]]
-      | (.[0] // .[1] // {}) + {other: (.[0] == null)}
-      | [(.baseRefName // ""), (.number // "" | tostring), (if .other then "other" else "" end)] | @tsv'
+    --jq 'map(select(((.headRepositoryOwner.login // "") + "/" + (.headRepository.name // "") | ascii_downcase) == $ENV.PR_BASE_PUSH_REPO))[0] as $own
+      | ($own // .[0] // {})
+      | [(.baseRefName // ""), (.number // "" | tostring), (if $own then "" else "other" end)] | @tsv'
 }
 
 # True when an _pr_base_open_pr line names a PR from origin's push repository.
