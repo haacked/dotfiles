@@ -57,12 +57,37 @@ command -v jq > /dev/null 2>&1 || fail "Required command not found: jq"
 . "${SCRIPT_DIR}/../../../helpers/command-steps.sh" || fail "Cannot load command-steps.sh"
 # shellcheck source=../../../helpers/repo-context.sh
 . "${SCRIPT_DIR}/../../../helpers/repo-context.sh" || fail "Cannot load repo-context.sh"
+# shellcheck source=../../../../bin/lib/git-origin-branch.sh
+. "${SCRIPT_DIR}/../../../../bin/lib/git-origin-branch.sh" || fail "Cannot load git-origin-branch.sh"
 
 derive_org_repo || fail "No GitHub origin remote"
 repo_context_is_path_safe || fail "Unsafe org or repo name in the origin URL"
 
 branch=$(resolve_branch_name network) ||
     fail "No branch to report on: HEAD is detached, RAN_BRANCH is unset, and no PR has this commit as its head"
+
+# Tiers 1-2 of bin/lib/git-default-branch.sh, inlined: those two are local and
+# the rest of that helper probes the network.
+base_ref=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2> /dev/null)
+if [ -z "$base_ref" ]; then
+    for candidate in origin/main origin/master; do
+        if git show-ref --verify --quiet "refs/remotes/${candidate}" 2> /dev/null; then
+            base_ref="$candidate"
+            break
+        fi
+    done
+fi
+
+# The PR lookup searches origin's repository by head branch name. That name can
+# differ from the local branch name. Every other use of the branch uses the
+# local name. A detached HEAD already has the PR's head branch name, and a local
+# branch with that name can track another branch. Git shortens the default
+# branch to remotes/origin/<name> when a local branch is named origin/<name>.
+pr_head_ref="$branch"
+if [ "$(git branch --show-current 2> /dev/null)" = "$branch" ]; then
+    default_branch="${base_ref#remotes/}"
+    pr_head_ref=$(origin_branch_name "$branch" "${default_branch#origin/}")
+fi
 
 # isCrossRepository drops a fork's PR that happens to use the same branch name.
 # An open PR wins over the newest closed or merged one. Each review thread
@@ -89,7 +114,7 @@ PR_QUERY='query($owner: String!, $name: String!, $head: String!) {
 work_dir=$(mktemp -d) || fail "Could not create a temporary directory"
 trap 'rm -rf "$work_dir"' EXIT
 GH_PAGER='' gh api graphql -f query="$PR_QUERY" \
-    -f owner="$REPO_ORG" -f name="$REPO_REPO" -f head="$branch" \
+    -f owner="$REPO_ORG" -f name="$REPO_REPO" -f head="$pr_head_ref" \
     > "${work_dir}/pr.json" 2> /dev/null &
 pr_lookup_pid=$!
 GIT_OPTIONAL_LOCKS=0 git status --porcelain > "${work_dir}/status" 2> /dev/null &
@@ -99,17 +124,6 @@ head_sha=$(git rev-parse --short HEAD 2> /dev/null) || fail "No commits on this 
 head_full=$(git rev-parse HEAD)
 log_file=$(command_log_path "$REPO_ORG" "$REPO_REPO" "$branch") || fail "Branch name has no safe log filename"
 
-# Tiers 1-2 of bin/lib/git-default-branch.sh, inlined: those two are local and
-# the rest of that helper probes the network.
-base_ref=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2> /dev/null)
-if [ -z "$base_ref" ]; then
-    for candidate in origin/main origin/master; do
-        if git show-ref --verify --quiet "refs/remotes/${candidate}" 2> /dev/null; then
-            base_ref="$candidate"
-            break
-        fi
-    done
-fi
 merge_base=$(git merge-base HEAD "$base_ref" 2> /dev/null)
 [ -n "$merge_base" ] || fail "Could not resolve a base branch to measure this branch against"
 

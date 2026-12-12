@@ -18,7 +18,7 @@ The step never waits without a bound:
 2. When the header holds `test-plan-runner`, an earlier run dispatched the runner and stopped before it recorded the result. In Claude, try TaskStop on that agent. When it reports that no such task exists, go on. Remove the entry either way.
 3. Run `python3 "$GO_SKILL_DIR/scripts/devbox-stack.py" down`, which cleans up after an earlier run that stopped inside this step, and handle its exit as Finish does. A resume then starts over at Decide and reuses `<dir>/plan.md` when it exists. It reruns the browser pass from the first item, because verdicts are recorded only after the runner returns.
 4. Save `active-stage: test-plan` and `next-action: decide`.
-5. Read the repository name with `gh repo view --json nameWithOwner -q .nameWithOwner`. The *blocking route* applies when that name equals `PostHog/posthog` (compare case-insensitively), in any harness. The *browser route* applies on the blocking route when `HARNESS` is `claude`. When the command fails, the outcome is `not-run` with the reason "gh repo view failed: <its error>" and the unblock "check `gh auth status`, then run `/go` again". Go to Finish.
+5. Read the repository name with `gh repo view --json nameWithOwner -q .nameWithOwner`. The *blocking route* applies when that name is a PostHog monorepo, in any harness. The *browser route* applies on the blocking route when `HARNESS` is `claude`. When the command fails, the outcome is `not-run` with the reason "gh repo view failed: <its error>" and the unblock "check `gh auth status`, then run `/go` again". Go to Finish.
 
 Every exit from this step, including `skipped` and `manual`, goes through Finish at the end of this file. An exit below that says the step cannot run the plan gives a reason and an unblock. On the blocking route its outcome is `not-run` with that reason and unblock. Elsewhere its outcome is `manual` with the reason followed by "; check the change by hand", because the plan there is only a checklist and does not block the merge.
 
@@ -61,12 +61,33 @@ Skill("test-plan", args: "--force --save .notes/go-test-plan/<sha>/plan.md")
 
 Read `<dir>/plan.md`. Take the first route that applies:
 
-1. The blocking route does not apply: the outcome is `manual` with the reason "the browser run supports only PostHog/posthog".
+1. The blocking route does not apply: the outcome is `manual` with the reason "the browser run supports only the PostHog monorepos".
 2. No item in the plan can be checked in a browser alone, because each one needs a shell, logs, Redis or database reads, a second service, or a fault injector such as toxiproxy: the outcome is `manual` with the reason "no item can be checked in a browser".
 3. The browser route does not apply: the outcome is `not-run` with the reason "the browser run needs Claude Code" and the unblock "run `/go` in Claude Code". Codex has no inline subagent MCP server, so it cannot drive the browser.
 4. Otherwise run the plan in the browser, as the next two sections describe.
 
 Each route other than the browser run goes to Finish.
+
+## Put a private branch on the box
+
+This section applies only when the repository is `PostHog/posthog-private`. `hogli devbox:worktree` clones the public `PostHog/posthog` onto the box, and the box has no GitHub login. So it cannot fetch the branch, its first sync fails to check the branch out, and the sync then reports a conflict for every file that differs. The parent pushes the branch to the box over SSH instead, which needs no GitHub access.
+
+Run `python3 "$GO_SKILL_DIR/scripts/devbox-stack.py" preflight` and route a nonzero exit as `up` below does. Take `workspace` and `label` from its JSON, and `branch` from `git branch --show-current`. Check whether the box's checkout already holds HEAD. `devbox:exec` can exit 0 when the remote command fails, so read the sentinel, not the exit code. When the output holds `BOX_AT_HEAD`, skip to Bring up the stack:
+
+```bash
+bin/hogli devbox:exec -n "$label" -- bash -c "cd ~/posthog && test \"\$(git rev-parse HEAD)\" = $(git rev-parse HEAD) && echo BOX_AT_HEAD"
+```
+
+Otherwise run these in order, and stop at the first that fails with the outcome `not-run`, the reason "moving the box to the private branch failed: <the step and its error>", and the unblock "fix the box's checkout or sync, then run `/go` again":
+
+```bash
+bin/hogli devbox:sync -n "$label" --terminate
+git push "coder.$workspace:posthog" "HEAD:refs/heads/$branch"
+bin/hogli devbox:exec -n "$label" -- bash -c "cd ~/posthog && git checkout -q -f -B '$branch' $(git rev-parse HEAD) && echo BOX_CHECKED_OUT"
+bin/hogli devbox:sync -n "$label" --no-checkout-branch
+```
+
+The checkout step succeeded only when its output holds `BOX_CHECKED_OUT`. The push target is the Coder SSH host that the sync already uses. `git checkout -f` discards the copies that the failed sync left on the box, and every one of them is a copy of a local file. Then read `bin/hogli devbox:sync -n "$label" --json` until its state is `watching`. When it lists conflicts and each conflict path lies under a `.ruff_cache` directory, delete those directories on the box with `devbox:exec` and read the state again, because the cache is not source. Any other conflict path stops the step as above.
 
 ## Bring up the stack
 

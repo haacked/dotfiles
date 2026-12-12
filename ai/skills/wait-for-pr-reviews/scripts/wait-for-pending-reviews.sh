@@ -13,6 +13,9 @@
 # bot review, merge, or close arrives, and after --recheck seconds without one,
 # because ReviewHog can finish by editing its status comment, which produces no
 # event. With neither sbd nor the daemon, it checks every --interval seconds.
+# While Veria AI is pending (a check_run entry), each block lasts at most 60
+# seconds, because a clean Veria review submits no review and so sends no event.
+# Every --interval sleep is cut to that limit and to the time left before --timeout.
 #
 # Usage: wait-for-pending-reviews.sh <repo> <pr_number> [--timeout <sec>] [--interval <sec>] [--recheck <sec>]
 #
@@ -78,14 +81,27 @@ if [[ -z "$REPO" || -z "$PR_NUMBER" ]]; then
   exit 1
 fi
 
+# sleep_for_interval compares --interval with the wait budget as numbers. A value with another unit, such as 2m, would compare as text.
+if [[ ! "$INTERVAL" =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)s?$ ]]; then
+  echo "--interval takes a number of seconds: $INTERVAL" >&2
+  exit 1
+fi
+INTERVAL="${INTERVAL%s}"
+
 start_seconds=$SECONDS
 consecutive_failures=0
 fallback_logged=false
+recheck=$RECHECK
 
 wait_budget() {
   local remaining=$((TIMEOUT - (SECONDS - start_seconds)))
-  local budget=$((remaining < RECHECK ? remaining : RECHECK))
+  local budget=$((remaining < recheck ? remaining : recheck))
   echo $((budget > 1 ? budget : 1))
+}
+
+# awk compares the two, because Bash arithmetic rejects an --interval such as 0.5 or 08.
+sleep_for_interval() {
+  sleep "$(awk -v interval="$INTERVAL" -v budget="$(wait_budget)" 'BEGIN { print (interval < budget ? interval : budget) }')"
 }
 
 # Blocks until the next check is due. sb and gh-events both exit 0 when the wait
@@ -123,7 +139,7 @@ wait_for_next_check() { # since
     fallback_logged=true
     log_info "Could not block on sbd or the gh-events daemon; checking every ${INTERVAL}s" >&2
   fi
-  sleep "$INTERVAL"
+  sleep_for_interval
 }
 
 # Practically unreachable on stdout: a timeout requires at least one successful
@@ -141,11 +157,18 @@ while true; do
   if verdict=$("$CHECK_SCRIPT" "$REPO" "$PR_NUMBER"); then
     consecutive_failures=0
     last_verdict="$verdict"
-    if [[ "$(echo "$verdict" | jq '.pending | length')" -eq 0 ]]; then
+    # read treats a run of tabs as one separator. The reviewer list, which can be empty, therefore comes last.
+    IFS=$'\t' read -r pending_count veria_pending reviewers < <(jq -r \
+      '[(.pending | length), any(.pending[]; .signal == "check_run"), ([.pending[].reviewer] | join(", "))] | @tsv' <<< "$verdict")
+    if [[ "$veria_pending" == true ]]; then
+      recheck=$((RECHECK < 60 ? RECHECK : 60))
+    else
+      recheck=$RECHECK
+    fi
+    if [[ "$pending_count" -eq 0 ]]; then
       echo "$verdict"
       exit 0
     fi
-    reviewers=$(echo "$verdict" | jq -r '[.pending[].reviewer] | join(", ")')
     log_info "Waiting on ${reviewers}… (${elapsed}s/${TIMEOUT}s)" >&2
   else
     consecutive_failures=$((consecutive_failures + 1))
@@ -166,6 +189,6 @@ while true; do
   if [[ "$consecutive_failures" -eq 0 ]]; then
     wait_for_next_check "$checked_at"
   else
-    sleep "$INTERVAL"
+    sleep_for_interval
   fi
 done

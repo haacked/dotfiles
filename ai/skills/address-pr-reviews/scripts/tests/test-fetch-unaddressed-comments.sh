@@ -344,6 +344,21 @@ assert_out "a comment that starts with @posthog reviewer is not a review request
 assert_out "a comment that ends with @posthog review is not a review request" \
   "$(kind_of "Please fix the typo. @posthog review")" '["pr_comment"]'
 
+# Veria AI posts findings as inline comments under a COMMENTED review with an empty
+# body, and keeps one overview issue comment that it edits in place. Only the inline
+# finding is feedback to address. GraphQL names the bot "veria-ai", and REST names it
+# "veria-ai[bot]".
+VERIA_FINDING=$'**High: Unquoted expansion**\n\nThe path splits on spaces.'
+VERIA_OVERVIEW="$(jq -r -n '"### PR overview\n\nThis PR adds a flag.\n\n### Reviews\n\n- [`1f0a2b3`](https://github.com/acme/widgets/pull/4242/commits/1f0a2b3c4d5e6f708192a3b4c5d6e7f809a1b2c3) \u2014 1 new issue"')"
+new_case "$(world \
+  "$(array "$(thread 951 veria-ai Bot false "$VERIA_FINDING")")" \
+  "$(array "$(review 952 veria-ai Bot COMMENTED "")")" \
+  "$(array "$(comment 953 veria-ai Bot "$VERIA_OVERVIEW")")")"
+run_fetch
+assert "a Veria review exits 0" test "$rc" -eq 0
+assert_out "only Veria's inline finding comes back, as a bot's" \
+  '[.[] | {kind, id, author, is_bot}]' '[{"kind":"inline","id":951,"author":"veria-ai","is_bot":true}]'
+
 # The empty result fires only when no kind has anything left.
 new_case "$(world \
   "$(array "$(thread 222 reviewer-a User true "$INLINE_RESOLVED")")" \

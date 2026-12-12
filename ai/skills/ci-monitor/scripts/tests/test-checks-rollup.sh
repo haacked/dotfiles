@@ -14,28 +14,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=bin/lib/test-helpers.sh
+source "${SCRIPT_DIR}/../../../../../bin/lib/test-helpers.sh"
+# shellcheck source=ai/skills/ci-monitor/scripts/tests/rollup-fixtures.sh
+source "${SCRIPT_DIR}/rollup-fixtures.sh"
 ROLLUP_JQ="${SCRIPT_DIR}/../helpers/checks-rollup.jq"
-
-passes=0
-failures=0
-
-# check_run <name> <workflow> <status> <conclusion> [<startedAt>] [<detailsUrl>]
-check_run() {
-    jq -c -n --arg name "$1" --arg wf "$2" --arg status "$3" --arg concl "$4" \
-        --arg started "${5:-2026-09-01T00:00:00Z}" \
-        --arg url "${6:-https://github.com/o/r/actions/runs/1/job/2}" '
-        {__typename: "CheckRun", name: $name, workflowName: $wf, status: $status,
-         conclusion: $concl, startedAt: $started, completedAt: $started, detailsUrl: $url}'
-}
-
-# status_context <context> <state> [<startedAt>] [<targetUrl>]
-status_context() {
-    jq -c -n --arg ctx "$1" --arg state "$2" \
-        --arg started "${3:-2026-09-01T00:00:00Z}" \
-        --arg url "${4:-https://ci.example.com/build/1}" '
-        {__typename: "StatusContext", context: $ctx, state: $state,
-         startedAt: $started, targetUrl: $url}'
-}
 
 # rollup <check json...> -> a JSON array of the given check objects
 rollup() {
@@ -197,6 +180,93 @@ DISTINCT_WORKFLOWS=$(rollup \
     "$(check_run "test" "CI" "COMPLETED" "SUCCESS")" \
     "$(check_run "test" "Nightly" "COMPLETED" "SUCCESS")")
 assert_length "same name, different workflow, is not a duplicate" "${DISTINCT_WORKFLOWS}" "2"
+
+# ── Reviewer checks ──────────────────────────────────────────────────────────
+# Veria AI is a GitHub App that reviews PRs. Its check run is a reviewer, not CI,
+# so the rollup marks it reviewer: true and every other check reviewer: false.
+# The rollup carries no app id. Only a CheckRun with Veria's exact name and no
+# workflow counts, because a GitHub Actions job always has a workflow and a
+# commit status is a StatusContext.
+
+# assert_output <description> <rollup json> <jq filter over the output> <expected>
+assert_output() {
+    check_eq "$1" "$(run_rollup "$2" | jq -c "$3")" "$4"
+}
+
+# with_field <check json> <jq update> -> the check with the update applied
+with_field() {
+    jq -c "$2" <<<"$1"
+}
+
+VERIA_RUNNING=$(rollup "$(check_run "${VERIA}" "" "IN_PROGRESS" "")")
+assert_field "a Veria check run with an empty workflow is a reviewer" "${VERIA_RUNNING}" "${VERIA}" "reviewer" "true"
+assert_field "marking Veria a reviewer keeps its state" "${VERIA_RUNNING}" "${VERIA}" "state" "IN_PROGRESS"
+assert_field "marking Veria a reviewer keeps its bucket" "${VERIA_RUNNING}" "${VERIA}" "bucket" "pending"
+
+VERIA_NULL_WORKFLOW=$(rollup "$(with_field "$(check_run "${VERIA}" "" "IN_PROGRESS" "")" '.workflowName = null')")
+assert_field "a Veria check run with a null workflow is a reviewer" "${VERIA_NULL_WORKFLOW}" "${VERIA}" "reviewer" "true"
+
+VERIA_NO_WORKFLOW=$(rollup "$(with_field "$(check_run "${VERIA}" "" "IN_PROGRESS" "")" 'del(.workflowName)')")
+assert_field "a Veria check run without a workflow field is a reviewer" "${VERIA_NO_WORKFLOW}" "${VERIA}" "reviewer" "true"
+
+VERIA_FAILED=$(rollup "$(check_run "${VERIA}" "" "COMPLETED" "FAILURE")")
+assert_field "a failed Veria check run is still a reviewer" "${VERIA_FAILED}" "${VERIA}" "reviewer" "true"
+assert_field "a failed Veria check run keeps its fail bucket" "${VERIA_FAILED}" "${VERIA}" "bucket" "fail"
+
+VERIA_NO_TYPENAME=$(rollup "$(with_field "$(check_run "${VERIA}" "" "IN_PROGRESS" "")" 'del(.__typename)')")
+assert_field "a node named like Veria without a __typename is not a reviewer" "${VERIA_NO_TYPENAME}" "${VERIA}" "reviewer" "false"
+
+VERIA_BLANK_WORKFLOW=$(rollup "$(with_field "$(check_run "${VERIA}" "" "IN_PROGRESS" "")" '.workflowName = " "')")
+assert_field "a Veria-named check run with a blank but non-empty workflow is not a reviewer" "${VERIA_BLANK_WORKFLOW}" "${VERIA}" "reviewer" "false"
+
+ACTIONS_NAMED_VERIA=$(rollup "$(check_run "${VERIA}" "CI" "IN_PROGRESS" "")")
+assert_field "an Actions job named like Veria is not a reviewer" "${ACTIONS_NAMED_VERIA}" "${VERIA}" "reviewer" "false"
+
+STATUS_NAMED_VERIA=$(rollup "$(status_context "${VERIA}" "PENDING")")
+assert_field "a commit status named like Veria is not a reviewer" "${STATUS_NAMED_VERIA}" "${VERIA}" "reviewer" "false"
+
+STATUS_NAMED_VERIA_WITH_NAME=$(rollup "$(with_field "$(status_context "${VERIA}" "PENDING")" '.name = "Veria AI - PR Review" | .workflowName = ""')")
+assert_field "a commit status with Veria's name and an empty workflow is not a reviewer" \
+    "${STATUS_NAMED_VERIA_WITH_NAME}" "${VERIA}" "reviewer" "false"
+
+for other in "veria ai - pr review" "Veria AI - PR Review (beta)" "Veria AI" " Veria AI - PR Review" "Vercel"; do
+    OTHER_APP=$(rollup "$(check_run "${other}" "" "IN_PROGRESS" "")")
+    assert_field "an app check run named '${other}' is not a reviewer" "${OTHER_APP}" "${other}" "reviewer" "false"
+done
+
+assert_field "a CI check is not a reviewer" "${MIX}" "lint" "reviewer" "false"
+
+MIX_WITH_VERIA=$(rollup \
+    "$(check_run "lint" "CI" "COMPLETED" "SUCCESS")" \
+    "$(check_run "test" "CI" "COMPLETED" "FAILURE")" \
+    "$(check_run "${VERIA}" "" "IN_PROGRESS" "")" \
+    "$(check_run "build" "Nightly" "IN_PROGRESS" "")" \
+    "$(status_context "vercel/deployment" "SUCCESS")" \
+    "$(status_context "${VERIA}" "PENDING")")
+assert_length "the rollup keeps every check beside Veria's" "${MIX_WITH_VERIA}" "6"
+assert_output "every check carries a boolean reviewer field" "${MIX_WITH_VERIA}" \
+    'all(.[]; has("reviewer") and (.reviewer | type) == "boolean")' "true"
+assert_output "only Veria's check run is a reviewer" "${MIX_WITH_VERIA}" \
+    '[.[] | select(.reviewer) | {name, workflow}]' "[{\"name\":\"${VERIA}\",\"workflow\":\"\"}]"
+assert_output "an empty rollup gives no checks" 'null' 'length' "0"
+
+# merge-gate.py's checks_behind_a_failed_run runs the rollup over one-node arrays and
+# reads output[0], so a reviewer node must stay in the output.
+assert_length "a one-node rollup holding Veria's check run keeps it" "${VERIA_RUNNING}" "1"
+
+VERIA_RERUN=$(rollup \
+    "$(check_run "${VERIA}" "" "COMPLETED" "FAILURE" "2026-09-01T00:00:00Z")" \
+    "$(check_run "${VERIA}" "" "IN_PROGRESS" "" "2026-09-01T00:05:00Z")")
+assert_length "Veria's runs collapse to the newest" "${VERIA_RERUN}" "1"
+assert_field "Veria's newest run is a reviewer" "${VERIA_RERUN}" "${VERIA}" "reviewer" "true"
+assert_field "Veria's newest run keeps its state" "${VERIA_RERUN}" "${VERIA}" "state" "IN_PROGRESS"
+
+VERIA_BESIDE_ACTIONS=$(rollup \
+    "$(check_run "${VERIA}" "" "IN_PROGRESS" "")" \
+    "$(check_run "${VERIA}" "CI" "COMPLETED" "FAILURE")")
+assert_length "Veria's check run and an Actions job with its name stay apart" "${VERIA_BESIDE_ACTIONS}" "2"
+assert_output "the Actions job with Veria's name keeps its failure and is not a reviewer" "${VERIA_BESIDE_ACTIONS}" \
+    '[.[] | select(.workflow == "CI") | {reviewer, bucket}]' '[{"reviewer":false,"bucket":"fail"}]'
 
 echo ""
 echo "Passed: ${passes}, Failed: ${failures}"

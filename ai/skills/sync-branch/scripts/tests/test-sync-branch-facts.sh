@@ -21,8 +21,9 @@ source "${SCRIPT_DIR}/lib.sh"
 new_repo() {
     local dir
     dir=$(mktemp -d "${TESTTMP}/repo.XXXXXX")
-    git init -q --bare -b main "$dir/origin.git"
-    git clone -q "$dir/origin.git" "$dir/work" 2>/dev/null
+    mkdir -p "$dir/github.com/acme"
+    git init -q --bare -b main "$dir/github.com/acme/origin.git"
+    git clone -q "$dir/github.com/acme/origin.git" "$dir/work" 2>/dev/null
     cd "$dir/work"
     git config user.name "Me Myself"
     git config user.email "me@example.com"
@@ -69,14 +70,26 @@ facts_env=()
 facts() {
     local out args=("$@")
     ((${#args[@]})) || args=(origin/main main main)
+    rm -f "$STUB_PR_ARGS"
     rc=0
-    BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR="" STACKED="" STACKED_PRS=""
+    BRANCH="" REMOTE_BRANCH="" ORG="" UNKNOWN="" PR="" PR_AUTHOR="" REVIEWERS="" OTHER_AUTHORS="" COMMITS="" BEHIND="" REMOTE_SHA="" STRATEGY="" REASON="" UNCLEAR="" STACKED="" STACKED_PRS=""
     out=$(env "${facts_env[@]}" "$FACTS" "${args[@]}" 2>"${TESTTMP}/err") || rc=$?
     err=$(cat "${TESTTMP}/err")
     eval "$out"
 }
 
-pr_json='[{"number":7,"author":{"login":"me"}}]'
+pr_json='[{"number":7,"author":{"login":"me"},"baseRefName":"main"}]'
+
+# pr_list_arg <flag> -> prints the value `gh pr list` got for <flag>.
+pr_list_arg() {
+    sed -n "/^$1\$/{n;p;}" "$STUB_PR_ARGS"
+}
+
+# track <branch> <merge-ref> [remote] -> sets <branch>'s upstream.
+track() {
+    git config "branch.$1.remote" "${3:-origin}"
+    git config "branch.$1.merge" "$2"
+}
 
 test_no_pr_one_commit_rebases() {
     new_repo
@@ -267,6 +280,8 @@ test_remote_sha_reported() {
     facts
     assert_eq "remote sha" "$(git rev-parse HEAD)" "$REMOTE_SHA"
     assert_eq "pushed branch: exit 0" 0 "$rc"
+    assert_eq "no upstream: remote branch is the local name" feature "$REMOTE_BRANCH"
+    assert_eq "no upstream: PR lookup uses the local name" feature "$(pr_list_arg --head)"
     assert_eq "pushed branch: clear" "" "$UNCLEAR"
 }
 
@@ -284,6 +299,114 @@ test_refuses_remote_ahead() {
     assert_eq "remote ahead: exit 1" 1 "$rc"
     assert_contains "remote ahead: message" "has 1 commit(s) that HEAD does not have" "$err"
     assert_eq "remote ahead: no strategy" "" "$STRATEGY"
+}
+
+# renamed_session_repo -> a local branch "session" whose upstream is the pushed
+# origin/security/foo.
+renamed_session_repo() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin HEAD:refs/heads/security/foo
+    git branch -q -m session
+    track session refs/heads/security/foo
+}
+
+pr_on_p_json='[{"number":7,"author":{"login":"me"},"baseRefName":"p"}]'
+
+test_renamed_upstream_names_the_remote_branch() {
+    renamed_session_repo
+    STUB_PR_JSON="$pr_json" facts
+    assert_eq "renamed upstream: exit 0" 0 "$rc"
+    assert_eq "renamed upstream: branch keeps the local name" session "$BRANCH"
+    assert_eq "renamed upstream: remote branch" security/foo "$REMOTE_BRANCH"
+    assert_eq "renamed upstream: PR lookup uses the remote branch" security/foo "$(pr_list_arg --head)"
+    assert_eq "renamed upstream: PR" 7 "$PR"
+    assert_eq "renamed upstream: remote sha" "$(git rev-parse HEAD)" "$REMOTE_SHA"
+    assert_contains "renamed upstream: unclear asks the user to confirm" \
+        "pushes to origin/security/foo, which has another name" "$UNCLEAR"
+}
+
+test_renamed_upstream_ahead_refuses() {
+    renamed_session_repo
+    local other
+    other=$(mktemp -d "${TESTTMP}/other.XXXXXX")
+    git clone -q -b security/foo "$(git remote get-url origin)" "$other" 2>/dev/null
+    git -C "$other" -c user.name=Bob -c user.email=bob@example.com -c commit.gpgsign=false \
+        commit -q --allow-empty -m "remote work"
+    git -C "$other" push -q origin security/foo 2>/dev/null
+    facts
+    assert_eq "renamed upstream ahead: exit 1" 1 "$rc"
+    assert_contains "renamed upstream ahead: message" "origin/security/foo has 1 commit(s)" "$err"
+}
+
+# A child branch created with --track from a stacked parent has the parent as
+# its upstream. The script cannot tell it from a renamed PR branch. UNCLEAR
+# makes the skill ask before it rewrites history or pushes.
+test_upstream_on_stacked_parent_is_unclear() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin HEAD:refs/heads/parent
+    git checkout -q -b child
+    commit_as me@example.com "Me Myself"
+    track child refs/heads/parent
+    STUB_PR_JSON="$pr_json" facts
+    assert_eq "upstream on stacked parent: remote branch" parent "$REMOTE_BRANCH"
+    assert_contains "upstream on stacked parent: unclear" "confirm origin/parent is this branch's PR branch" "$UNCLEAR"
+}
+
+test_pr_on_another_base_refuses() {
+    renamed_session_repo
+    STUB_PR_JSON="$pr_on_p_json" facts
+    assert_eq "PR on another base: exit 1" 1 "$rc"
+    assert_contains "PR on another base: message" "PR #7 targets 'p', but the base given is 'main'" "$err"
+    assert_eq "PR on another base: no strategy" "" "$STRATEGY"
+}
+
+test_several_merge_entries_use_the_first() {
+    renamed_session_repo
+    git config --add branch.session.merge refs/heads/integration
+    facts
+    assert_eq "several merge entries: remote branch" security/foo "$REMOTE_BRANCH"
+}
+
+test_pr_on_given_stacked_base_passes() {
+    renamed_session_repo
+    git_quiet push origin main:refs/heads/p
+    git_quiet fetch origin
+    STUB_PR_JSON="$pr_on_p_json" facts origin/p p main
+    assert_eq "PR on the given stacked base: exit 0" 0 "$rc"
+    assert_eq "PR on the given stacked base: PR" 7 "$PR"
+}
+
+test_excluded_or_foreign_upstream_uses_local_name() {
+    local case
+    for case in "refs/heads/main origin" "refs/heads/security/foo fork"; do
+        new_repo
+        commit_as me@example.com "Me Myself"
+        # shellcheck disable=SC2086 # Splits the case into merge ref and remote.
+        track feature $case
+        facts
+        assert_eq "upstream $case: local name" feature "$REMOTE_BRANCH"
+        assert_eq "upstream $case: no remote sha" "" "$REMOTE_SHA"
+    done
+}
+
+test_upstream_on_default_under_stacked_base_uses_local_name() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    track feature refs/heads/main
+    facts origin/main parent main
+    assert_eq "upstream on default under a stacked base: local name" feature "$REMOTE_BRANCH"
+}
+
+test_upstream_on_stacked_base_uses_local_name() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin main:refs/heads/parent
+    git_quiet fetch origin
+    track feature refs/heads/parent
+    facts origin/parent parent main
+    assert_eq "upstream on the stacked base: local name" feature "$REMOTE_BRANCH"
 }
 
 test_refuses_base_branch() {
@@ -377,6 +500,40 @@ test_other_authors_win_over_child() {
     facts
     assert_eq "other authors over child: merge" merge "$STRATEGY"
     assert_eq "other authors over child: reason unchanged" "the branch has commits from bob@example.com" "$REASON"
+}
+
+# Child PRs target the branch's name on origin, which a local branch under
+# another name does not share.
+test_renamed_upstream_roots_the_stack_at_the_remote_branch() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin HEAD:refs/heads/feat
+    git branch -q -m feat-local
+    track feat-local refs/heads/feat
+    stub_children feat "[$(pr_row 12 child), $(pr_row 14 feat)]"
+    stub_children feat-local "[$(pr_row 99 stray)]"
+    stub_children child "[$(pr_row 15 feat)]"
+    facts
+    assert_eq "renamed root: exit 0" 0 "$rc"
+    assert_eq "renamed root: PRs on the remote branch are listed" "#12" "$STACKED_PRS"
+    assert_eq "renamed root: parent" feat "$(stacked_field child parent)"
+    assert_eq "renamed root: parent tip" "$(git rev-parse HEAD)" "$(stacked_field child parent_sha)"
+    assert_eq "renamed root: level" 1 "$(stacked_field child level)"
+    assert_eq "renamed root: a PR from the remote branch is not its own child" 0 "$(stacked_rows_for feat)"
+    assert_eq "renamed root: PRs on the local name are not listed" 0 "$(stacked_rows_for stray)"
+    assert_eq "renamed root: merge" merge "$STRATEGY"
+}
+
+test_pr_from_origins_branch_with_the_local_name_is_listed() {
+    new_repo
+    commit_as me@example.com "Me Myself"
+    git_quiet push origin HEAD:refs/heads/feat
+    git branch -q -m feat-local
+    track feat-local refs/heads/feat
+    stub_children feat "[$(pr_row 13 feat-local)]"
+    facts
+    assert_eq "head named like the local branch: listed" "#13" "$STACKED_PRS"
+    assert_eq "head named like the local branch: parent" feat "$(stacked_field feat-local parent)"
 }
 
 test_cycle_stops() {
@@ -1056,6 +1213,15 @@ test_unreadable_reviews_are_unclear
 test_behind_count
 test_remote_sha_reported
 test_refuses_remote_ahead
+test_renamed_upstream_names_the_remote_branch
+test_renamed_upstream_ahead_refuses
+test_upstream_on_stacked_parent_is_unclear
+test_pr_on_another_base_refuses
+test_several_merge_entries_use_the_first
+test_pr_on_given_stacked_base_passes
+test_excluded_or_foreign_upstream_uses_local_name
+test_upstream_on_default_under_stacked_base_uses_local_name
+test_upstream_on_stacked_base_uses_local_name
 test_refuses_base_branch
 test_refuses_default_branch_when_stacked
 test_refuses_detached_head
@@ -1065,6 +1231,8 @@ test_no_children_leaves_stacked_empty
 test_child_pr_picks_merge
 test_reviewers_win_over_child
 test_other_authors_win_over_child
+test_renamed_upstream_roots_the_stack_at_the_remote_branch
+test_pr_from_origins_branch_with_the_local_name_is_listed
 test_cycle_stops
 test_fork_prs_with_shared_head_names_are_listed
 test_fork_pr_named_like_branch_picks_merge

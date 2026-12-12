@@ -8,7 +8,8 @@
 # The stub answers:
 #   gh repo view                   STUB_ORG (default acme)
 #   gh repo view --json nameWithOwner  STUB_REPO (default: the last two parts of origin's URL)
-#   gh pr list --head <b>          STUB_PR_JSON (default [])
+#   gh pr list --head <b>          STUB_PR_JSON (default []). The stub writes the arguments of
+#                                  this call to STUB_PR_ARGS, one per line.
 #   gh pr list --base <b>          ${STUB_CHILDREN_DIR}/<b>.json, or [] when absent
 #   gh api graphql                 a team count of 1 for each login in STUB_TEAM_MEMBERS
 #   any other gh api call          STUB_REVIEWS_JSON (default [])
@@ -47,7 +48,10 @@ fi
 case "$cmd" in
     repo-view) echo "${STUB_ORG-acme}" ;;
     repo-name) echo "${STUB_REPO-$(git remote get-url origin | sed -E 's|\.git$||; s|.*/([^/]+/[^/]+)$|\1|')}" ;;
-    pr-list) echo "${STUB_PR_JSON:-[]}" ;;
+    pr-list)
+        printf '%s\n' "$@" >"$STUB_PR_ARGS"
+        echo "${STUB_PR_JSON:-[]}"
+        ;;
     pr-base)
         if [[ -f "${STUB_CHILDREN_DIR}/${base}.json" ]]; then
             cat "${STUB_CHILDREN_DIR}/${base}.json"
@@ -80,6 +84,7 @@ export PATH="${TESTTMP}/bin:${PATH}"
 export STUB_CHILDREN_DIR="${TESTTMP}/children"
 export STUB_TEAM_MEMBERS="alice carol"
 export GITHUB_ACCOUNTS_FILE="${TESTTMP}/accounts.tsv"
+export STUB_PR_ARGS="${TESTTMP}/pr-list-args"
 # Git prefers GIT_SSH_COMMAND to core.sshCommand and GIT_SSH, so an ssh command
 # that the suite inherits never runs.
 export GIT_SSH_COMMAND=false

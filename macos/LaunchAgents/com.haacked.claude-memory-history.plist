@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.haacked.claude-memory-history</string>
+
+    <!--
+        Install with `claude-memory-history install`. The zsh login shell
+        puts Homebrew's git on PATH.
+    -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-lc</string>
+        <string><![CDATA[
+log_dir="$HOME/.local/state/claude-memory-history"
+mkdir -p "$log_dir"
+exec "$HOME/.dotfiles/bin/claude-memory-history" snapshot >> "$log_dir/launchd.log" 2>&1
+]]></string>
+    </array>
+
+    <!--
+        Fire at 17 minutes past every hour. If the Mac is asleep, launchd runs
+        one snapshot on wake.
+    -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Minute</key>
+        <integer>17</integer>
+    </dict>
+</dict>
+</plist>

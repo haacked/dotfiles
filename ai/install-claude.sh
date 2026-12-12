@@ -432,6 +432,11 @@ if [ "$INSTALL_HOOKS" = "true" ]; then
             "type": "command",
             "command": "~/.dotfiles/ai/bin/enforce-create-pr-skill.sh",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "~/.dotfiles/ai/bin/shell-guard.py",
+            "timeout": 5
           }
         ]
       }

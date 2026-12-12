@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# claude-memory-history - Keep a local Git history of Claude Code's memory files.
+#
+# The repository lives at ~/.claude/projects and tracks only each project's memory/ folder.
+# ai/README.md#memory-history explains the design.
+#
+# Usage: claude-memory-history <init|snapshot|install|uninstall>
+
+set -euo pipefail
+
+PROG=$(basename "$0")
+LAUNCHCTL=${LAUNCHCTL:-launchctl}
+LAUNCH_AGENTS=${LAUNCH_AGENTS:-$HOME/Library/LaunchAgents}
+LABEL=com.haacked.claude-memory-history
+# The plist runs ~/.dotfiles/bin/claude-memory-history. The link points into the same checkout.
+PLIST_SOURCE="$HOME/.dotfiles/macos/LaunchAgents/$LABEL.plist"
+PLIST_DEST="$LAUNCH_AGENTS/$LABEL.plist"
+DOMAIN="gui/$(id -u)"
+PROJECTS="$HOME/.claude/projects"
+# A snapshot stages only paths that match this pathspec, whatever any ignore file says.
+MEMORY_PATHSPEC=':(glob)*/memory/**'
+
+# Git would otherwise act on whatever repository these name.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+# The global config's hooks are meant for code repositories.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
+usage() {
+  echo "Usage: $PROG <command>"
+  echo ""
+  echo "Keep a local Git history of the memory folders under ~/.claude/projects."
+  echo "  init       create the repository there, or update its settings, and commit the current memory"
+  echo "  snapshot   commit whatever memory changed since the last snapshot"
+  echo "  install    run init, then link and load the LaunchAgent that snapshots every hour"
+  echo "  uninstall  unload and unlink the LaunchAgent, and keep the repository"
+}
+
+# Naming the repository keeps git from searching parent folders when $PROJECTS has no .git.
+g() {
+  git --git-dir="$PROJECTS/.git" --work-tree="$PROJECTS" -C "$PROJECTS" "$@"
+}
+
+is_managed() {
+  [[ "$(g config --local --get claude-memory-history.managed 2>/dev/null)" == true ]]
+}
+
+# Other sessions write memory at any time. A person may also run git in this folder. The snapshot builds its
+# commit in a private index, so it never waits on .git/index.lock. The private index starts empty and receives
+# only the memory files on disk, so the commit holds no other path, whatever HEAD holds. update-index --remove
+# skips a file that vanished after ls-files listed it. The body runs in a subshell, so its exit, trap, and
+# GIT_INDEX_FILE end with it.
+cmd_snapshot() (
+  if ! is_managed; then
+    echo "error: $PROJECTS holds no repository made by $PROG. Run '$PROG init' first." >&2
+    exit 1
+  fi
+
+  tmp=$(mktemp -d "$PROJECTS/.git/snapshot.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  export GIT_INDEX_FILE="$tmp/index"
+  old=$(g rev-parse -q --verify HEAD || true)
+  g read-tree --empty
+  touch "$tmp/start"
+  staged=true
+  g ls-files -z --others --exclude-from="$PROJECTS/.git/info/exclude" -- "$MEMORY_PATHSPEC" 2>"$tmp/warnings" |
+    g update-index -z --add --remove --stdin || staged=false
+  # ls-files exits 0 when it cannot open a folder. It prints only a warning. The files inside would then count
+  # as deleted.
+  if [[ -s "$tmp/warnings" ]]; then
+    cat "$tmp/warnings" >&2
+    staged=false
+  fi
+  # A file that vanishes between git's lstat and open fails the update. A file that a session rewrites during
+  # the read can stage an empty or partial version, and the update still succeeds. Either change leaves a memory
+  # file newer than the start file. Renaming a memory folder or a project folder changes the time of the folder
+  # that holds it, and of nothing inside it. The run then skips. The next run records the finished file.
+  if [[ -n "$({
+    find "$PROJECTS" "$PROJECTS"/* -maxdepth 0 -newer "$tmp/start" -print -quit
+    find "$PROJECTS"/*/memory -newer "$tmp/start" -print -quit
+  } 2>/dev/null)" ]]; then
+    echo "Skipped: a session changed memory while the snapshot read it"
+    exit 0
+  fi
+  # A failure with no memory change since staging began has another cause, such as an unreadable file.
+  [[ "$staged" == true ]] || exit 1
+
+  changes=$(g diff --cached --name-status --no-renames)
+  [[ -n "$changes" ]] || exit 0
+  # The message goes through stdin, because a long list of paths exceeds the size limit of one argument.
+  # shellcheck disable=SC2086 # The -p and the sha must split into two words.
+  commit=$(printf 'Snapshot memory\n\n%s\n' "$changes" | g commit-tree ${old:+-p $old} -F - "$(g write-tree)")
+  # Git holds a ref lock for milliseconds, so update-ref waits up to 5 seconds for a git command run by hand
+  # in this folder. A process that died left any lock that outlasts the wait. That run fails.
+  if ! g -c core.filesRefLockTimeout=5000 update-ref HEAD "$commit" "$old"; then
+    if [[ "$(g rev-parse -q --verify HEAD || true)" != "$old" ]]; then
+      echo "Skipped: another git command moved HEAD during the snapshot"
+      exit 0
+    fi
+    exit 1
+  fi
+  echo "Committed $(grep -c '' <<<"$changes") changed files"
+  # With the shared index matching HEAD, `git status` in the folder shows only changes since this snapshot.
+  # The move replaces any index that a person staged by hand in this folder. A run that commits nothing leaves
+  # the shared index alone. A run whose commit a later snapshot has already built on also leaves it alone.
+  if [[ "$(g rev-parse -q --verify HEAD)" == "$commit" ]]; then
+    mv -f "$GIT_INDEX_FILE" "$PROJECTS/.git/index"
+  fi
+)
+
+cmd_init() {
+  if [[ ! -d "$PROJECTS" ]]; then
+    echo "error: $PROJECTS does not exist" >&2
+    exit 1
+  fi
+  if [[ ! -e "$PROJECTS/.git" ]]; then
+    git init -q -b main "$PROJECTS"
+    g config claude-memory-history.managed true
+  elif ! is_managed; then
+    echo "error: $PROJECTS/.git exists, and $PROG did not create it" >&2
+    exit 1
+  fi
+  g config user.name "Claude memory snapshot"
+  g config user.email "claude-memory-history@localhost"
+  # This file limits `git status` to memory files. The snapshot also reads it to skip Finder's .DS_Store files.
+  cat >"$PROJECTS/.git/info/exclude" <<'EOF'
+/*
+!/*/
+/*/*
+!/*/memory/
+.DS_Store
+EOF
+  cmd_snapshot
+}
+
+unload_agent() {
+  if "$LAUNCHCTL" print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+    "$LAUNCHCTL" bootout "$DOMAIN/$LABEL"
+  fi
+}
+
+cmd_install() {
+  if [[ ! -f "$PLIST_SOURCE" ]]; then
+    echo "error: $PLIST_SOURCE does not exist" >&2
+    exit 1
+  fi
+  cmd_init
+  mkdir -p "$LAUNCH_AGENTS"
+  if [[ -e "$PLIST_DEST" && ! -L "$PLIST_DEST" ]]; then
+    echo "error: $PLIST_DEST is a regular file. Remove it first." >&2
+    exit 1
+  fi
+  ln -sfn "$PLIST_SOURCE" "$PLIST_DEST"
+  unload_agent
+  "$LAUNCHCTL" bootstrap "$DOMAIN" "$PLIST_DEST"
+  echo "Loaded $LABEL. It snapshots $PROJECTS every hour."
+}
+
+cmd_uninstall() {
+  unload_agent
+  if [[ -L "$PLIST_DEST" ]]; then
+    rm "$PLIST_DEST"
+  fi
+  echo "Unloaded $LABEL. The history stays in $PROJECTS/.git."
+}
+
+case "${1:-}" in
+  init) cmd_init ;;
+  snapshot) cmd_snapshot ;;
+  install) cmd_install ;;
+  uninstall) cmd_uninstall ;;
+  -h | --help) usage ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

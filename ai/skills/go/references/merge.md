@@ -6,7 +6,7 @@ Choosing `--merge-pr` is the developer's decision to land the PR, which `ci-moni
 
 First check the run itself:
 
-- `ci` equals HEAD, or `ci-started` equals HEAD when `SKIP_CI` is true. `test-plan` equals HEAD with any outcome. `stamphog` equals HEAD, with or without a trailing `codeowners` but not with `ci-pending`, or reads `skipped`. Without `SKIP_CI`, a red or unfinished CI leaves `ci` unrecorded at HEAD, so a red head never gets here. A `failed` or `not-run` test plan refuses through the next check.
+- `ci` equals HEAD, or `ci-started` equals HEAD when `SKIP_CI` is true. `test-plan` equals HEAD with any outcome. `stamphog` equals HEAD, with or without a trailing `codeowners` but not with `ci-pending`, or reads `skipped`. `veria` equals HEAD with any outcome, or reads `skipped`. Without `SKIP_CI`, a red or unfinished CI leaves `ci` unrecorded at HEAD, so a red head never gets here. A `failed` or `not-run` test plan refuses through the next check.
 - `## Blocked` is missing or empty, and no line in `## Flagged calls` carries the `merge-blocker` tag.
 - The working tree is clean. The gate checks that the PR's head on GitHub is the local HEAD.
 

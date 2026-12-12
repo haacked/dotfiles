@@ -26,7 +26,7 @@ The `merge` row appears only when `.notes/go-state.md` names this branch and rec
 
 The `correctness-review` row is `/go`'s correctness review, which runs on Codex or Claude. No command starts it, so it counts only the record `/go` writes when that review finishes. It is optional, so a branch that never ran it lists nothing outstanding for it.
 
-The report makes one GitHub call for these rows and for the review threads `address-pr-reviews` reads. When GitHub does not answer, those rows read only the log, and the report's last line names them. The call looks the PR up in `origin`'s repository by the local branch name, so it finds no PR when the PR comes from a fork or when the local branch has a different name from the PR's branch, as after `gh pr checkout` can leave it.
+The report makes one GitHub call for these rows and for the review threads `address-pr-reviews` reads. When GitHub does not answer, those rows read only the log, and the report's last line names them. The call looks the PR up in `origin`'s repository by the name of the branch's upstream when the upstream is on `origin` and is not the base branch, and by the local branch name otherwise. It finds no PR when the PR comes from a fork, or when the local branch has a different name from the PR's branch and has no upstream on `origin`. A branch created with `--track` from a stacked parent has the parent as its upstream, so it reports the parent's PR.
 
 ## Steps
 

@@ -27,9 +27,11 @@
 #
 # Input (stdin): the raw `statusCheckRollup` array from `gh pr view --json
 # statusCheckRollup`, or null when the PR has no rollup.
-# Output: [{name, state, bucket, workflow, link}], deduplicated the way gh
-# dedupes repeated check runs for the same commit (most recent by startedAt
-# wins, keyed on StatusContext .context or CheckRun .name + .workflowName).
+# Output: [{name, state, bucket, workflow, link, reviewer}], deduplicated the
+# way gh dedupes repeated check runs for the same commit (most recent by
+# startedAt wins, keyed on StatusContext .context or CheckRun .name +
+# .workflowName). reviewer is true for Veria AI's check run and false for every
+# other check. Callers leave reviewer checks out of CI.
 
 # CheckRun carries status (QUEUED/IN_PROGRESS/COMPLETED/WAITING/PENDING/
 # REQUESTED) and, once COMPLETED, conclusion (ACTION_REQUIRED/TIMED_OUT/
@@ -62,6 +64,16 @@ def name_of:
 def link_of:
   if (.detailsUrl // "") != "" then .detailsUrl else (.targetUrl // "") end;
 
+# Veria AI (GitHub App 1723776) reviews PRs. Its check run can stay
+# IN_PROGRESS for an hour after its review posts. The rollup carries no app id.
+# A GitHub Actions job always has a workflowName. A commit status is a
+# StatusContext. Only a CheckRun with Veria's exact name and no workflow is a
+# reviewer. A node without a __typename counts as CI.
+def is_reviewer:
+  .__typename == "CheckRun"
+  and .name == "Veria AI - PR Review"
+  and (.workflowName // "") == "";
+
 def dedup_key:
   if .__typename == "StatusContext" then "s:" + (.context // "")
   else "c:" + (.name // "") + "/" + (.workflowName // "")
@@ -80,5 +92,6 @@ def dedup_key:
     state: $state,
     bucket: bucket_of($state),
     workflow: (.workflowName // ""),
-    link: link_of
+    link: link_of,
+    reviewer: is_reviewer
   })

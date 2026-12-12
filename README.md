@@ -54,7 +54,7 @@ Skills live in [`ai/skills/`](ai/skills). The installer symlinks the same direct
 | [`explain-open`](ai/skills/explain-open) | Explain unanswered decisions and open or skipped code-review items in plain English with impact analysis and a recommendation. |
 | [`followup`](ai/skills/followup) | Capture a follow-up item mid-session, list open items, close one, or run a review pass. |
 | [`github-pr-operations`](ai/skills/github-pr-operations) | Reference for GitHub PR review endpoints and resolving review threads via `gh`. |
-| [`go`](ai/skills/go) | Plan, implement, and review a task end to end: review-code and ReviewHog in parallel, a correctness review by the other model (Codex under Claude, Claude under Codex) of the branch and of each commit of its fixes, PR marked ready, CI watched to green, a manual test plan written when the change warrants one and run in a browser on PostHog/posthog, stamphog asked to approve, open items explained. |
+| [`go`](ai/skills/go) | Plan, implement, and review a task end to end: review-code and ReviewHog in parallel, a correctness review by the other model (Codex under Claude, Claude under Codex) of the branch and of each commit of its fixes, PR marked ready, Veria AI's review addressed where the repo uses it, CI watched to green, a manual test plan written when the change warrants one and run in a browser on PostHog/posthog, stamphog asked to approve, open items explained. |
 | [`handoff`](ai/skills/handoff) | Write or resume a handoff document so the next agent session can pick up the current work. |
 | [`metabase-prod-query`](ai/skills/metabase-prod-query) | Guarded workflow for querying PostHog production Metabase via `hogli metabase:*`. |
 | [`note`](ai/skills/note) | Capture complex technical discoveries into structured, reusable notes. |
@@ -155,6 +155,7 @@ These scripts run pull request reviews through Claude Code or Codex. The `review
 | [`claude-session`](bin/claude-session) | Manage tmux sessions for Claude Code (new, attach, list, kill, status). |
 | [`claude-sessions`](bin/claude-sessions) | List live Claude sessions and background agents with status, waiting prompt, branch, PR status, the PRs each one waits on, and signing state. `--json` adds each transcript's tail. `--plan` and `--render` group the sessions and print the markdown for `/sessions`. |
 | [`claude-session-tokens`](bin/claude-session-tokens) | Read token usage from the current Claude Code session JSONL. |
+| [`claude-memory-history`](bin/claude-memory-history) | Keep a local Git history, with no remote, of the memory folders under `~/.claude/projects`. `install` creates the repository and loads a LaunchAgent that commits changed memory every hour. See [`ai/README.md`](ai/README.md#memory-history). |
 | [`token-count`](bin/token-count) | Count tokens in a text file using `tiktoken` (cl100k_base) via uv's inline script deps. |
 
 ### Shell, git, and OS configuration

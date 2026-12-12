@@ -43,8 +43,6 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Read(/tmp/**)",
       "Read(~/.claude/**)",
       "Read(//Users/haacked/dev/**)",
-      "Bash(* > /tmp/*)",
-      "Bash(DJANGO_SETTINGS_MODULE=:*)",
       "Bash([ -d :*)",
       "Bash([ -e :*)",
       "Bash([ -f :*)",
@@ -61,14 +59,11 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(~/.claude/skills/*)",
       "Bash(~/.dotfiles/ai/skills/*)",
       "Bash(awk:*)",
-      "Bash(bash:*)",
       "Bash(brew info:*)",
       "Bash(brew list:*)",
       "Bash(cargo :*)",
       "Bash(cat:*)",
       "Bash(chmod:*)",
-      "Bash(claude:*)",
-      "Bash(curl:*)",
       "Bash(docker compose:*)",
       "Bash(docker network:*)",
       "Bash(echo:*)",
@@ -131,9 +126,7 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(markdownlint:*)",
       "Bash(mypy --version && mypy -p posthog | mypy-baseline filter:*)",
       "Bash(mypy:*)",
-      "Bash(node:*)",
       "Bash(npm:*)",
-      "Bash(npx:*)",
       "Bash(openssl:*)",
       "Bash(osascript:*)",
       "Bash(pbcopy:*)",
@@ -142,11 +135,8 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(pnpm:*)",
       "Bash(pyenv:*)",
       "Bash(pytest:*)",
-      "Bash(python -c:*)",
       "Bash(python -m mypy:*)",
       "Bash(python -m pytest:*)",
-      "Bash(python3:*)",
-      "Bash(python:*)",
       "Bash(redis-cli:*)",
       "Bash(rg:*)",
       "Bash(ruff:*)",
@@ -155,16 +145,13 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(sed:*)",
       "Bash(snob:*)",
       "Bash(sort:*)",
-      "Bash(source:*)",
       "Bash(ssh:*)",
       "Bash(swift:*)",
       "Bash(tail:*)",
       "Bash(tmux:*)",
       "Bash(wc:*)",
       "Bash(which:*)",
-      "Bash(xargs:*)",
-      "Bash(xattr:*)",
-      "Bash(zsh:*)"
+      "Bash(xattr:*)"
     ]
   },
   "autoMode": {
@@ -181,7 +168,11 @@ EOF
 # The merge below only adds entries. This step rewrites those rules to "Bash(dir/*)" in place.
 # It also deletes retired rules. "Bash(cd :* && cargo:*)" matches no command. "Bash(cargo :*)" already allows cargo.
 # "Bash(gh api:*)" would let POST and DELETE requests skip auto mode's check, because an allow rule bypasses that check.
-RETIRED_RULES='["Bash(cd :* && cargo:*)", "Bash(gh api:*)"]'
+# The bash, zsh, curl, python, node, source, npx and xargs rules let any command that starts with those programs skip that check, including a command that a page or a PR comment told the agent to run.
+# "Bash(claude:*)" would also let the agent start a nested session with --dangerously-skip-permissions.
+# "Bash(* > /tmp/*)" matches any command that writes to /tmp, such as "bash -c '…' > /tmp/x".
+# "Bash(DJANGO_SETTINGS_MODULE=:*)" requires a space after the "=", so it matches no command.
+RETIRED_RULES='["Bash(cd :* && cargo:*)", "Bash(* > /tmp/*)", "Bash(DJANGO_SETTINGS_MODULE=:*)", "Bash(gh api:*)", "Bash(bash:*)", "Bash(zsh:*)", "Bash(curl:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(node:*)", "Bash(python -c:*)", "Bash(source:*)", "Bash(npx:*)", "Bash(xargs:*)", "Bash(claude:*)"]'
 if command -v jq > /dev/null 2>&1 && \
    jq -e --argjson retired "$RETIRED_RULES" '.permissions.allow[]? | select(test("\\*:\\*\\)$") or IN($retired[]))' "$SETTINGS_FILE" > /dev/null 2>&1; then
     if jq --argjson retired "$RETIRED_RULES" '.permissions.allow |= (map(select(IN($retired[]) | not) | sub("\\*:\\*\\)$"; "*)")) | unique)' "$SETTINGS_FILE" > "${SETTINGS_FILE}.tmp"; then
@@ -200,7 +191,7 @@ if command -v jq > /dev/null 2>&1 && \
    jq -e '.permissions.allow[] | select(. == "Bash(cargo :*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
    jq -e '.permissions.allow[] | select(. == "Bash(git log:*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
    jq -e '.permissions.allow[] | select(. == "Bash(gh pr list:*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Bash(npx:*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
+   jq -e '.permissions.allow[] | select(. == "Bash(git diff:*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
    jq -e '.permissions.allow[] | select(. == "Bash(~/.claude/skills/*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
    jq -e '.permissions.allow[] | select(. == "Bash(~/.dotfiles/ai/skills/*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
    jq -e '.permissions.allow[] | select(. == "Bash(ruff:*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \

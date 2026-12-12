@@ -9,7 +9,10 @@
 #
 # Output keys:
 #   BRANCH          current branch
-#   PR              open PR number for the branch, empty when there is none
+#   REMOTE_BRANCH   branch on origin that BRANCH pushes to: its upstream's name
+#                   when the upstream is on origin and is not the base or default
+#                   branch, and BRANCH otherwise
+#   PR              open PR number for REMOTE_BRANCH, empty when there is none
 #   PR_AUTHOR       login of the PR author
 #   ORG             owner of the GitHub repo, empty when gh could not find it
 #   REVIEWERS       comma-separated reviewers other than the PR author who are not bots
@@ -18,10 +21,10 @@
 #                   could not classify. They count as humans until someone records them.
 #   COMMITS         non-merge commits on the branch over the base
 #   BEHIND          base commits the branch does not have
-#   REMOTE_SHA      sha of origin/<branch> on the remote, empty when it has none
-#   STACKED_PRS     comma-separated open PRs stacked on the branch at any level, such as "#12, #15"
+#   REMOTE_SHA      sha of REMOTE_BRANCH on origin, empty when it has none
+#   STACKED_PRS     comma-separated open PRs stacked on REMOTE_BRANCH at any level, such as "#12, #15"
 #   STACKED         one tab-separated row per PR in STACKED_PRS, breadth first, with these columns:
-#                     level       1 for a PR whose base is the branch, 2 for a PR on top of that, and so on
+#                     level       1 for a PR whose base is REMOTE_BRANCH, 2 for a PR on top of that, and so on
 #                     pr          PR number
 #                     head        the PR's branch
 #                     parent      the branch the PR targets
@@ -34,8 +37,9 @@
 #   UNCLEAR         '; '-joined facts the script could not settle; empty when clean
 #
 # Exits 1 without output when the branch must not be synced: detached HEAD,
-# the base or default branch, an operation in progress, a dirty tree, or a
-# remote branch with commits that HEAD lacks.
+# the base or default branch, an operation in progress, a dirty tree, a
+# remote branch with commits that HEAD lacks, or an open PR whose base is not
+# <base-name>.
 
 set -euo pipefail
 
@@ -45,6 +49,8 @@ PR_LIST_LIMIT=100
 
 # shellcheck source=bin/lib/github-accounts.sh
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../../bin/lib/github-accounts.sh"
+# shellcheck source=bin/lib/git-origin-branch.sh
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../../bin/lib/git-origin-branch.sh"
 
 ref="${1:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
 base="${2:?usage: sync-branch-facts.sh <base-ref> <base-name> <default-name>}"
@@ -65,6 +71,7 @@ for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD;
 done
 [[ -z "$(git status --porcelain)" ]] || refuse "the working tree has uncommitted changes; commit or stash them first"
 git rev-parse --verify --quiet "$ref^{commit}" >/dev/null || refuse "base ref '$ref' does not resolve"
+remote_branch=$(origin_branch_name "$branch" "$base" "$default")
 
 unclear=""
 note() {
@@ -120,10 +127,25 @@ else
 fi
 [[ -z "$repo_problem" ]] || note "$repo_problem, so the PRs it found for this branch may be wrong"
 
+# A branch created from a stacked parent with --track has the parent as its
+# upstream. That looks the same in git as a local branch that pushes to its
+# PR's branch under another name. Only the user can tell the two apart.
+if [[ "$remote_branch" != "$branch" ]]; then
+    note "'$branch' pushes to origin/$remote_branch, which has another name; confirm origin/$remote_branch is this branch's PR branch and not a branch it was created from"
+fi
+
 pr="" pr_author="" reviewers=""
-if pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$branch" --state open --json number,author 2>/dev/null); then
+if pr_json=$(GH_PROMPT_DISABLED=1 gh pr list --head "$remote_branch" --state open --json number,author,baseRefName 2>/dev/null); then
     pr=$(jq -r '.[0].number // empty' <<<"$pr_json")
     pr_author=$(jq -r '.[0].author.login // empty' <<<"$pr_json")
+    pr_base=$(jq -r '.[0].baseRefName // empty' <<<"$pr_json")
+    # git-pr-base.sh looks up the local name before the upstream name. An
+    # explicit --parent skips its PR lookup. Either way it can name another
+    # base from the PR found here. Syncing onto the wrong base would rewrite
+    # the PR's history against a branch the PR does not target.
+    if [[ -n "$pr_base" && "$pr_base" != "$base" ]]; then
+        refuse "PR #$pr targets '$pr_base', but the base given is '$base'"
+    fi
 else
     note "could not look up the branch's PR on GitHub, so its reviewers are unknown"
 fi
@@ -179,19 +201,19 @@ origin_tip() {
     awk -v ref="refs/heads/$1" '$2 == ref { print $1 }' <<<"$lines"
 }
 
-remote_sha=$(origin_tip "$branch") || note "could not read origin/$branch from the remote"
+remote_sha=$(origin_tip "$remote_branch") || note "could not read origin/$remote_branch from the remote"
 if [[ -n "$remote_sha" ]]; then
     # The push leases on remote_sha. A remote commit that HEAD lacks would pass
     # that lease, and the push would delete it.
-    fetch_if_missing "$remote_sha" "$branch" ||
-        refuse "could not fetch origin/$branch to check it for commits HEAD lacks"
+    fetch_if_missing "$remote_sha" "$remote_branch" ||
+        refuse "could not fetch origin/$remote_branch to check it for commits HEAD lacks"
     if ! git merge-base --is-ancestor "$remote_sha" HEAD; then
         missing=$(git rev-list --count "HEAD..$remote_sha")
-        refuse "origin/$branch has $missing commit(s) that HEAD does not have; pull or reconcile them first"
+        refuse "origin/$remote_branch has $missing commit(s) that HEAD does not have; pull or reconcile them first"
     fi
 fi
 
-# Lists open PRs stacked on this branch, breadth first, one row per PR. The
+# Lists open PRs stacked on REMOTE_BRANCH, breadth first, one row per PR. The
 # columns are documented at the top of this file.
 stacked="" stacked_prs=""
 # A parent tip read from origin says nothing about a PR that gh lists from
@@ -206,8 +228,8 @@ first_parent_sha="${remote_sha:--}"
 walk_stack() {
     local -x LC_ALL=C
     local -A visited
-    visited[$branch]=1
-    queue=("1"$'\t'"$branch"$'\t'"$first_parent_sha")
+    visited[$remote_branch]=1
+    queue=("1"$'\t'"$remote_branch"$'\t'"$first_parent_sha")
     while ((${#queue[@]})); do
         IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
         queue=("${queue[@]:1}")
@@ -230,14 +252,14 @@ walk_stack() {
         fi
         [[ -n "$children" ]] || continue
         if ((level > MAX_STACK_DEPTH)); then
-            note "PRs are stacked more than $MAX_STACK_DEPTH levels above $branch; those above $parent were not checked"
+            note "PRs are stacked more than $MAX_STACK_DEPTH levels above $remote_branch; those above $parent were not checked"
             continue
         fi
         [[ "$parent_sha" != - || "$level" == 1 || -n "$repo_problem" ]] ||
             note "could not read the tip of $parent on origin, so the PRs stacked on it have no old parent tip"
         (($(wc -l <<<"$children") < PR_LIST_LIMIT)) || note "$parent has $PR_LIST_LIMIT or more stacked PRs; only the first $PR_LIST_LIMIT were checked"
         while IFS=$'\t' read -r number head author cross_repo; do
-            [[ "$cross_repo" != false || "$head" != "$branch" ]] || continue
+            [[ "$cross_repo" != false || "$head" != "$remote_branch" ]] || continue
             stacked+="$level"$'\t'"$number"$'\t'"$head"$'\t'"$parent"$'\t'"$parent_sha"$'\t'"$author"$'\t'"$cross_repo"$'\n'
             stacked_prs+="${stacked_prs:+, }#$number"
             # A fork's branch name means nothing on origin. A PR from the default
@@ -273,6 +295,7 @@ else
 fi
 
 printf 'BRANCH=%q\n' "$branch"
+printf 'REMOTE_BRANCH=%q\n' "$remote_branch"
 printf 'ORG=%q\n' "$org"
 printf 'PR=%q\n' "$pr"
 printf 'PR_AUTHOR=%q\n' "$pr_author"
