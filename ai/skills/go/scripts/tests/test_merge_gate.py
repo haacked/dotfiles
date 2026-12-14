@@ -1002,6 +1002,42 @@ class FeedbackAfterAddressingTest(MergeGateTest):
         approval["body_changed_at"] = None
         self.assert_merges(self.with_feedback(approval))
 
+    def test_review_edit_time_decides_whatever_body_rest_returned(self):
+        # REST is read before GraphQL, so a body added between the two reads shows as a blank body with an edit time.
+        before, after = "2026-11-04T10:45:00Z", "2026-11-04T12:30:00Z"
+        rows = [
+            ("blank approval, never edited, before the pass", "alice", "User", "APPROVED", " ", COMMENTED_AT, None, "merge"),
+            ("blank approval, never edited, after the pass", "alice", "User", "APPROVED", "", LATER, None, "merge"),
+            ("blank approval edited before the pass", "alice", "User", "APPROVED", "", COMMENTED_AT, before, "merge"),
+            ("blank approval edited after the pass", "alice", "User", "APPROVED", "", COMMENTED_AT, LATER, "edited"),
+            ("blank approval submitted and edited after the pass", "alice", "User", "APPROVED", "", LATER, after, "edited"),
+            ("blank dismissed review edited after the pass", "alice", "User", "DISMISSED", "\n", COMMENTED_AT, LATER, "edited"),
+            ("blank comment review edited after the pass", "alice", "User", "COMMENTED", "", COMMENTED_AT, LATER, "edited"),
+            ("deleted user's blank approval edited after the pass", "", "", "APPROVED", "", COMMENTED_AT, LATER, "edited"),
+            ("approval with a body edited after the pass", "alice", "User", "APPROVED", ASKS, COMMENTED_AT, LATER, "edited"),
+            ("approval with a body edited before the pass", "alice", "User", "APPROVED", ASKS, COMMENTED_AT, before, "merge"),
+            ("approval with a body submitted after the pass", "alice", "User", "APPROVED", ASKS, LATER, None, "submitted"),
+            ("author's blank review edited after the pass", "haacked", "User", "COMMENTED", "", COMMENTED_AT, LATER, "merge"),
+            ("bot's blank approval edited after the pass", "some-app[bot]", "Bot", "APPROVED", "", COMMENTED_AT, LATER, "merge"),
+            ("stamphog's blank approval edited after the pass", "stamphog[bot]", "Bot", "APPROVED", "", COMMENTED_AT, LATER, "merge"),
+        ]
+        for name, login, kind, state, body, at, edited, expected in rows:
+            with self.subTest(case=name):
+                data = self.with_feedback(review(login, state, at=at, kind=kind, body=body, edited=edited))
+                verdict = decide(data)
+                reasons = " | ".join(verdict["reasons"])
+                self.assertEqual(verdict["address_again"], expected != "merge", reasons)
+                if expected == "merge":
+                    self.assertNotIn("after reviews were addressed", reasons)
+                else:
+                    verb = "edited the body of" if expected == "edited" else "submitted"
+                    self.assertIn(f"{login or 'a deleted user'} {verb} a {state} review at {max(at, edited or '')}, after reviews were addressed", reasons)
+
+    def test_unsubmitted_review_edited_after_addressing_does_not_address_again(self):
+        draft = review("alice", "APPROVED", at=None)
+        draft["body_changed_at"] = LATER
+        self.assertFalse(decide(self.with_feedback(draft))["address_again"])
+
 
     def test_person_conversation_comment_after_addressing_addresses_again(self):
         data = self.with_feedback(comments=[conversation_comment("bob", LATER)])

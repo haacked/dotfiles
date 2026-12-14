@@ -36,7 +36,8 @@ In every repository, the gate refuses when:
     review comment from anyone but the author, or a person's conversation comment
     other than an `@posthog review` request. A person's review body and
     conversation comment count from the time they last changed, so an edit after
-    --addressed-at counts too. When GraphQL does not list a person's review with
+    --addressed-at counts too. An edited review counts whatever body the gate
+    read, because it reads the edit time after the body. When GraphQL does not list a person's review with
     its edit time, the gate cannot tell whether the body changed after
     --addressed-at, so it refuses;
   - Veria AI is still reviewing the head, as wait-for-pr-reviews' pending-reviews.jq
@@ -464,14 +465,17 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
         for review in data["reviews"]:
             if not review.get("submitted_at") or lower(review["login"]) in (author, STAMPHOG_LOGIN):
                 continue
-            person_body = is_person(review, author) and review["body"].strip()
+            person = is_person(review, author)
+            person_body = person and review["body"].strip()
             changed_at = review.get("body_changed_at")
+            # GraphQL is read after REST, so an edit time can belong to a body that REST returned blank.
+            edited = person and changed_at is not None and changed_at > review["submitted_at"]
             login = review["login"] or "a deleted user"
             if review["submitted_at"] > addressed_at and (person_body or review["state"] != "APPROVED"):
                 address_again_reasons.append(f"{login} submitted a {review['state']} review at {review['submitted_at']}, after reviews were addressed")
             elif person_body and changed_at is None:
                 reasons.append(f"could not read when {login}'s {review['state']} review body last changed")
-            elif person_body and changed_at > addressed_at:
+            elif (person_body or edited) and changed_at > addressed_at:
                 address_again_reasons.append(f"{login} edited the body of a {review['state']} review at {changed_at}, after reviews were addressed")
         for comment in data["review_comments"]:
             if comment.get("created_at") and comment["created_at"] > addressed_at and lower(comment["login"]) != author:
