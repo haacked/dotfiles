@@ -87,8 +87,8 @@ _pr_base_has_owned_pr() {
 # git fetch matches a refspec source such as refs/heads/<name> against other
 # refs on origin when origin has no branch <name>. A glob refspec maps each
 # refs/heads/<name> on origin to origin/<name> by its exact name. The hint
-# names the glob itself. A clone whose remote.origin.fetch names fewer branches
-# then also gets the tracking ref.
+# passes the glob on the command line. A clone whose remote.origin.fetch names
+# only some branches then still gets the tracking ref.
 _pr_base_fetch_hint='git fetch origin "+refs/heads/*:refs/remotes/origin/*"'
 
 # Prints the lowercased "<owner>/<name>" of the repository that a push to

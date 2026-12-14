@@ -256,8 +256,9 @@ class Position:
                 return "stale", "the tree is dirty"
             return "done", ""
         if key == "pr":
-            # Open the PR finds an unrecorded PR through git-pr-base.sh, which
-            # also stops on a PR found through the upstream branch.
+            # Open the PR looks an unrecorded PR up with git-pr-base.sh. It
+            # stops when the helper found the PR only through the upstream
+            # branch.
             if not value:
                 return "missing", "not recorded"
             if not remote:
