@@ -637,26 +637,21 @@ class PositionTest(unittest.TestCase):
         for state, step in (("OPEN", "Request ReviewHog"), ("CLOSED", "stop"), ("MERGED", "stop")):
             with self.subTest(state=state):
                 github = real_github(dict(OPEN_PR, state=state), {"pending": []}, pr=None)
-                self.assert_next(facts(recorded), step, github=github)
+                result, _ = self.assert_next(facts(recorded), step, github=github)
                 self.assertEqual(github.commands[0][:4], ["gh", "pr", "view", "7"])
-        for name, github in (("real", real_github(pr=None)), ("fake", FakeGitHub(number=None))):
-            with self.subTest(state="gh fails", github=name):
-                if name == "real":
-                    github.run = lambda command, what: go_position.GitHub.run(github, ["false"], what)
-                with self.assertRaises(go_position.InputError):
-                    decide(facts(recorded), github=github)
+                if step == "stop":
+                    self.assertIn(state.lower(), result["reason"])
+        with self.subTest(state="gh fails"):
+            github = real_github(pr=None)
+            github.run = lambda command, what: go_position.GitHub.run(github, ["false"], what)
+            with self.assertRaises(go_position.InputError):
+                decide(facts(recorded), github=github)
         unreadable = [(state, 7, text) for state in ("OPEN", "CLOSED", "MERGED") for text in ("8", "None")]
         unreadable += [("OPEN", None, text) for text in ("7", "8", "None")]
         for state, number, text in unreadable:
             with self.subTest(state=state, number=number, recorded=text):
                 with self.assertRaises(go_position.InputError):
                     decide(facts(entries_before("reviewhog-requested", pr=text)), github=FakeGitHub(state=state, number=number))
-
-    def test_closed_or_merged_pr_stops(self):
-        for state in ("CLOSED", "MERGED"):
-            with self.subTest(state=state):
-                result, _ = self.assert_next(facts(entries_before("reviewhog-requested")), "stop", github=FakeGitHub(state=state))
-                self.assertIn(state.lower(), result["reason"])
 
     def test_reviewhog_rows(self):
         self.assert_next(facts(entries_before("review-code", reviewhog_requested="skipped")), "Review")

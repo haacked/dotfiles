@@ -30,3 +30,14 @@ origin_branch_name() {
     done
     printf '%s\n' "$name"
 }
+
+# Print the name of origin's default branch, or nothing when origin/HEAD is
+# unset. The function reads the full target of origin/HEAD. The --short form
+# reads remotes/origin/<name> when a local branch is named origin/<name>.
+origin_default_branch() {
+    local target
+    target=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2> /dev/null) || return 0
+    case "$target" in
+        refs/remotes/origin/?*) printf '%s\n' "${target#refs/remotes/origin/}" ;;
+    esac
+}

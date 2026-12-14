@@ -256,15 +256,11 @@ get_pr_base() {
     # another repository has a PR from a branch with the local name.
     if [ "$pr_rc" -eq 0 ] && [ -n "$push_repo" ] && ! _pr_base_has_owned_pr "$pr_line"; then
       # The recorded parent is a bare branch name, or a name spelled with an
-      # origin/ prefix. A bare name can itself start with origin/, so both
-      # readings are excluded. The full target of origin/HEAD names the
-      # default branch. $default is remotes/origin/<name> when a local branch
-      # is named origin/<name>.
-      default_head=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null) || default_head=""
-      case "$default_head" in
-        refs/remotes/origin/?*) default_head="${default_head#refs/remotes/origin/}" ;;
-        *) default_head="$default" ;;
-      esac
+      # origin/ prefix. A bare name can itself start with origin/. The lookup
+      # excludes both readings. $default reads remotes/origin/<name> when a
+      # local branch is named origin/<name>. It serves only as the fallback.
+      default_head=$(origin_default_branch)
+      default_head="${default_head:-$default}"
       lookup_head=$(origin_branch_name "$branch" "$default_head" "$cfg_parent" "${cfg_parent#origin/}")
       if [ "$lookup_head" != "$branch" ]; then
         upstream_line=$(_pr_base_open_pr "$lookup_head" "$deadline" "$push_repo") || pr_rc=$?

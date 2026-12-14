@@ -68,9 +68,10 @@ The rules apply in this order. The first one that matches decides.
    Implement (implement)                  entry present
    Quality passes (simplify-commit)       entry present and the tree is clean, or the dirty
                                           tree is a reviewed review run's saved fixes
-   Open the PR (pr)                       the recorded PR is open; an unrecorded PR leaves
-                                          the step to git-pr-base.sh; a closed or merged
-                                          PR stops the run
+   Open the PR (pr)                       the recorded PR is open; with none recorded the
+                                          row reads missing and Open the PR looks it up
+                                          with git-pr-base.sh; a closed or merged PR stops
+                                          the run
    Request ReviewHog (reviewhog-requested) skipped, at HEAD, or (without skip-reviewhog) a
                                           ReviewHog round in flight
    Review (review-code)                   at HEAD
