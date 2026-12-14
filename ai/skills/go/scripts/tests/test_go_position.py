@@ -113,7 +113,7 @@ class FakeGitHub:
     def pr(self, number):
         if not number:
             return None
-        if not self.number:
+        if str(number) != str(self.number):
             raise go_position.InputError(f"could not read PR #{number}")
         return self.call("pr", dict(OPEN_PR, number=self.number, state=self.state))
 
@@ -645,6 +645,10 @@ class PositionTest(unittest.TestCase):
                     github.run = lambda command, what: go_position.GitHub.run(github, ["false"], what)
                 with self.assertRaises(go_position.InputError):
                     decide(facts(recorded), github=github)
+        for state in ("OPEN", "CLOSED", "MERGED"):
+            with self.subTest(state=state, recorded="a number the fake does not hold"):
+                with self.assertRaises(go_position.InputError):
+                    decide(facts(entries_before("reviewhog-requested", pr="8")), github=FakeGitHub(state=state))
 
     def test_closed_or_merged_pr_stops(self):
         for state in ("CLOSED", "MERGED"):
