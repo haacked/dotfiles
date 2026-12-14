@@ -1344,34 +1344,78 @@ def graphql_review(database_id, submitted=LATER, edited=None, login="alice"):
     return {"databaseId": database_id, "submittedAt": submitted, "lastEditedAt": edited, "author": {"__typename": "User", "login": login}, "onBehalfOf": {"nodes": []}}
 
 
+ARGUMENT_LIST = r'\((?:"(?:[^"\\\n]|\\.)*"|[^(){}"])*\)'
+
+
 def selected_review_fields(query):
-    """Return {field: its sub-selection or None} for each node of the query's paged reviews connection.
+    """Return {field: its sub-selection or None} for each node under the response keys repository > pullRequest > reviews > nodes.
 
-    Raises ValueError for a selection that holds anything but field names, one argument list after a field, commas, and balanced braces, or that names a field twice in one selection set.
+    The helper tokenizes the whole query and parses every selection set from the operation's root.
+    At each level of that path, every entry is a field with an optional alias and at most one argument list, and the path key appears once, with no alias and with a sub-selection.
+    Inside nodes, no entry has an alias, a fragment, a directive, or a repeated field.
+    Raises ValueError for any other query, including one that holds a comment, a block string, or anything before the query keyword or after the root selection set.
     """
-    selection = re.search(r"reviews\(first: 100, after: \$endCursor\) \{.*?\n\s*nodes \{ ([^\n]*) \}\n", query, re.S).group(1)
+    # The tokenizer does not read comments or block strings, which can hide a brace or a parenthesis.
+    if "#" in query or '"""' in query:
+        raise ValueError("cannot answer a query that holds a comment or a block string")
+    # The four alternatives cover every character but whitespace and commas, so no part of the query goes unread.
+    tokens = re.findall(rf"[{{}}]|{ARGUMENT_LIST}|\w+|[^\s,{{}}\w]+", query)
 
-    def fields_until_close(tokens, nested):
-        # field is the field that the next argument list or selection set belongs to.
-        fields, field, takes_arguments = {}, None, False
-        for token in tokens:
-            if token == "}" and nested:
-                return fields
-            if token == "{" and field:
-                fields[field], field = fields_until_close(tokens, True), None
-            elif re.fullmatch(r"\w+", token) and token not in fields:
-                field, takes_arguments = token, True
-                fields[field] = None
-            elif token.startswith("(") and token.endswith(")") and field and takes_arguments:
-                takes_arguments = False
-            else:
-                raise ValueError(f"the fixture cannot read {token} in the selection {selection}")
-        if nested:
-            raise ValueError(f"the fixture cannot read the unclosed selection {selection}")
+    position = 0
+
+    def is_name(token):
+        return re.fullmatch(r"\w+", token) is not None
+
+    def is_arguments(token):
+        return re.fullmatch(ARGUMENT_LIST, token) is not None
+
+    def take_if(matches, ahead=0):
+        """Return the token `ahead` places after the next one and move past it, or None when it does not match."""
+        nonlocal position
+        if position + ahead < len(tokens) and matches(tokens[position + ahead]):
+            position += ahead + 1
+            return tokens[position - 1]
+        return None
+
+    def selection_set():
+        """Return the (response key, aliased, readable, sub-selection) entries up to the closing brace."""
+        entries = []
+        while (key := take_if(lambda token: True)) is not None:
+            if key == "}":
+                return entries
+            if key == "{":
+                entries.append((key, False, False, selection_set()))
+                continue
+            readable = is_name(key)
+            aliased = readable and tokens[position : position + 1] == [":"] and take_if(is_name, ahead=1) is not None
+            if readable:
+                take_if(is_arguments)
+            entries.append((key, aliased, readable, selection_set() if take_if("{".__eq__) else None))
+        raise ValueError("the fixture cannot read a query with an unclosed selection set")
+
+    def unread(entries):
+        return [key for key, _, readable, _ in entries if not readable]
+
+    def node_fields(entries):
+        fields = {}
+        for key, aliased, readable, sub in entries:
+            if not readable or aliased or key in fields:
+                raise ValueError(f"the fixture cannot read {key} in the selection of a review node")
+            fields[key] = None if sub is None else node_fields(sub)
         return fields
 
-    # The four alternatives cover every character but whitespace and commas, so no part of the selection goes unread.
-    return fields_until_close(iter(re.findall(r"[{}]|\([^(){}]*\)|\w+|[^\s,{}\w]+", selection)), False)
+    opens = take_if("query".__eq__) and (take_if(is_name), take_if(is_arguments), take_if("{".__eq__))[-1]
+    if not opens:
+        raise ValueError("the fixture reads only a query keyword, an optional name, and one optional argument list before the first brace")
+    entries = selection_set()
+    if position != len(tokens):
+        raise ValueError(f"the fixture cannot read {tokens[position]} after the query's selection set")
+    for path_key in ("repository", "pullRequest", "reviews", "nodes"):
+        found = [sub for key, aliased, _, sub in entries if key == path_key and not aliased and sub is not None]
+        if unread(entries) or len(found) != 1 or sum(key == path_key for key, *_ in entries) != 1:
+            raise ValueError(f"the fixture cannot read {unread(entries) or path_key} beside the one unaliased {path_key} selection")
+        entries = found[0]
+    return node_fields(entries)
 
 
 def answer_selected(value, fields):
@@ -1672,6 +1716,18 @@ class NormalizeTest(unittest.TestCase):
             ("an argument list before any field", edits_query, "databaseId", "(a: 1) databaseId", review, ValueError),
             ("fields separated by commas", edits_query, "databaseId lastEditedAt submittedAt", "databaseId, lastEditedAt, submittedAt", review, {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
             ("an opening brace without its closing brace", owners_query, "author { login }", "author { login", review, ValueError),
+            # The fixture answers only what the query selects under the response keys repository > pullRequest > reviews > nodes.
+            ("an aliased larger connection before the reviews", edits_query, "      reviews(", "      other: reviews(first: 100, after: $endCursor) {\n        nodes { databaseId lastEditedAt submittedAt author { login } }\n      }\n      reviews(", review, {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
+            ("an aliased larger nodes before the nodes", edits_query, "nodes { databaseId lastEditedAt submittedAt }", "other:\n          nodes { databaseId lastEditedAt submittedAt }\n        nodes { databaseId }", review, {"databaseId": 7}),
+            ("an alias of the pull request", edits_query, "pullRequest(", "pr: pullRequest(", review, ValueError),
+            ("a fragment before the operation", edits_query, "\nquery(", "\nfragment F on PullRequestReview { databaseId }\nquery(", review, ValueError),
+            ("a second operation after the query", edits_query, "  }\n}\n", "  }\n}\nquery Other { viewer { login } }\n", review, ValueError),
+            ("a directive on a path field", edits_query, "after: $endCursor) {", "after: $endCursor) @include(if: true) {", review, ValueError),
+            ("unbalanced arguments", edits_query, "databaseId", "databaseId(()", review, ValueError),
+            ("a string argument that holds a brace, a quote, and a parenthesis", owners_query, "onBehalfOf(first: 20)", 'onBehalfOf(first: 20, query: "a{\\")b")', review, owner_node),
+            ("a comment that hides a closing parenthesis", edits_query, "nodes { databaseId lastEditedAt submittedAt }", "nodes { databaseId(x: 1 # ) lastEditedAt submittedAt (\n) }", review, ValueError),
+            ("a comment in a sibling that hides a brace", edits_query, "nodes { databaseId lastEditedAt submittedAt }", "nodes { databaseId lastEditedAt submittedAt } # {\n}", review, ValueError),
+            ("a block string argument", edits_query, "nodes { databaseId lastEditedAt submittedAt }", 'nodes { databaseId(q: """a"b) lastEditedAt submittedAt (c"d""") }', review, ValueError),
             # These selections answer a value that holds no fixture data, so nothing unselected reaches the gate.
             ("an empty team list without subfields", owners_query, "nodes { combinedSlug }", "nodes", no_teams, {**owner_node, "onBehalfOf": {"nodes": []}}),
             ("a null author without subfields", owners_query, "author { login }", "author", {**review, "author": None}, {**owner_node, "author": None}),
