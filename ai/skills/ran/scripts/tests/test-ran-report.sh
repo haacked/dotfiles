@@ -881,7 +881,7 @@ check_feedback_stale "a deleted user's review body after the pass makes the row 
 # The viewer's own PENDING review has no submittedAt. It must not break the jq.
 feedback_run "[$(review_node null haacked)]" "[]"
 check_feedback_fresh "the viewer's PENDING review keeps the row fresh"
-feedback_run "[$(review_node null reviewer)]" "[]"
+feedback_run "[$(review_node null reviewer User "Please rename fetchAll." "$AFTER_PASS")]" "[]"
 check_feedback_fresh "a PENDING review from someone else keeps the row fresh"
 
 GH_GRAPHQL_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS |

@@ -956,10 +956,10 @@ class FeedbackAfterAddressingTest(MergeGateTest):
                 self.assert_addresses_again(data, f"alice submitted a {state} review at {LATER}")
 
     def test_deleted_user_approval_with_body_after_addressing_addresses_again(self):
-        for login in ("", "ghost"):
+        for login, name in (("", "a deleted user"), ("ghost", "ghost")):
             with self.subTest(login=login):
                 data = self.with_feedback(review(login, "APPROVED", kind="", body=ASKS))
-                self.assert_addresses_again(data, f"{login} submitted a APPROVED review at {LATER}")
+                self.assert_addresses_again(data, f"{name} submitted a APPROVED review at {LATER}")
 
     def test_approval_body_edited_after_addressing_addresses_again(self):
         data = self.with_feedback(review("alice", "APPROVED", at=COMMENTED_AT, body=ASKS, edited=LATER))
@@ -1010,7 +1010,7 @@ class FeedbackAfterAddressingTest(MergeGateTest):
 
     def test_conversation_comment_edited_after_addressing_addresses_again(self):
         data = self.with_feedback(comments=[conversation_comment("bob", COMMENTED_AT, LATER)])
-        self.assert_addresses_again(data, f"bob commented on the PR at {COMMENTED_AT}, after reviews were addressed")
+        self.assert_addresses_again(data, f"bob edited a comment on the PR at {LATER}, after reviews were addressed")
 
     def test_deleted_user_comment_after_addressing_addresses_again(self):
         for login, name in (("", "a deleted user"), ("ghost", "ghost")):

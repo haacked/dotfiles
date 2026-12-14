@@ -464,20 +464,22 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
         for review in data["reviews"]:
             if not review.get("submitted_at") or lower(review["login"]) in (author, STAMPHOG_LOGIN):
                 continue
-            has_body = is_person(review, author) and review["body"].strip()
+            person_body = is_person(review, author) and review["body"].strip()
             changed_at = review.get("body_changed_at")
-            if review["submitted_at"] > addressed_at and (has_body or review["state"] != "APPROVED"):
-                address_again_reasons.append(f"{review['login']} submitted a {review['state']} review at {review['submitted_at']}, after reviews were addressed")
-            elif has_body and changed_at is None:
-                reasons.append(f"could not read when {review['login']}'s {review['state']} review body last changed")
-            elif has_body and changed_at > addressed_at:
-                address_again_reasons.append(f"{review['login']} edited the body of a {review['state']} review at {changed_at}, after reviews were addressed")
+            login = review["login"] or "a deleted user"
+            if review["submitted_at"] > addressed_at and (person_body or review["state"] != "APPROVED"):
+                address_again_reasons.append(f"{login} submitted a {review['state']} review at {review['submitted_at']}, after reviews were addressed")
+            elif person_body and changed_at is None:
+                reasons.append(f"could not read when {login}'s {review['state']} review body last changed")
+            elif person_body and changed_at > addressed_at:
+                address_again_reasons.append(f"{login} edited the body of a {review['state']} review at {changed_at}, after reviews were addressed")
         for comment in data["review_comments"]:
             if comment.get("created_at") and comment["created_at"] > addressed_at and lower(comment["login"]) != author:
                 address_again_reasons.append(f"{comment['login']} left a review comment at {comment['created_at']}, after reviews were addressed")
         for comment, changed_at in person_conversation_comments(data, author, triggers):
             if changed_at and changed_at > addressed_at:
-                address_again_reasons.append(f"{comment['login'] or 'a deleted user'} commented on the PR at {comment['created_at']}, after reviews were addressed")
+                verb = "commented on" if changed_at == comment.get("created_at") else "edited a comment on"
+                address_again_reasons.append(f"{comment['login'] or 'a deleted user'} {verb} the PR at {changed_at}, after reviews were addressed")
 
     approved_by = []
     if policy == "posthog":

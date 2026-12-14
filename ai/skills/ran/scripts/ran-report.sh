@@ -224,7 +224,8 @@ if wait "$pr_lookup_pid" &&
         | map(select(.isCrossRepository | not))
         | (map(select(.state == "OPEN")) + .)[0]
         | if . == null then null
-          else {number, state, draft: .isDraft, head: .headRefOid,
+          else (.author.login // "") as $author
+          | {number, state, draft: .isDraft, head: .headRefOid,
                 ci: .commits.nodes[0].commit.statusCheckRollup.state,
                 in_queue: (.isInMergeQueue // false),
                 more_threads: (.reviewThreads.pageInfo.hasNextPage // false),
@@ -234,11 +235,10 @@ if wait "$pr_lookup_pid" &&
                 more_reviews: (.reviews.pageInfo.hasPreviousPage // false),
                 comments_floor: (if .comments.pageInfo.hasPreviousPage // false
                                  then [(.comments.nodes // [])[] | .createdAt | select(. != null) | fromdateiso8601] | min
-                                 else null end)}
-               + ((.author.login // "") as $author
-                  | {feedback: [((.reviews.nodes // [])[] | select(.submittedAt != null)),
-                                (.comments.nodes // [])[]
-                                | select(keep($author)) | changed_at | select(. != null)]})
+                                 else null end),
+                feedback: ([((.reviews.nodes // [])[] | select(.submittedAt != null)),
+                            (.comments.nodes // [])[]]
+                           | map(select(keep($author)) | changed_at | select(. != null)))}
           end' "${work_dir}/pr.json" 2> /dev/null) &&
     [ -n "$pr_json" ]; then
     github=true

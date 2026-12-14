@@ -81,7 +81,7 @@ gh api --paginate 'repos/<owner>/<repo>/issues/<number>/comments?per_page=100' -
 ~/.dotfiles/ai/skills/ci-monitor/scripts/ci-queue-status.sh <number> <owner>/<repo> 2>&1
 ```
 
-Save the fifth as `QUEUE`. It is read-only and answers `no_queue` on a repo without a queue, so it runs unconditionally on the PRs that got this far. `statusCheckRollup` cannot stand in for it: Trunk tests a queued PR on a `trunk-merge/pr-<N>/<uuid>` branch, so a PR the queue is failing, or has already dropped, still reads green there.
+Save the third as `REVIEWS`, the fourth as `CONVERSATION`, and the fifth as `QUEUE`. When state has a `last_comment_at`, append `&since=<last_comment_at>` to the `CONVERSATION` URL. GitHub applies `since` to update time, so it never drops a comment created after `last_comment_at`. `QUEUE` is read-only and answers `no_queue` on a repo without a queue, so it runs unconditionally on the PRs that got this far. `statusCheckRollup` cannot stand in for it: Trunk tests a queued PR on a `trunk-merge/pr-<N>/<uuid>` branch, so a PR the queue is failing, or has already dropped, still reads green there.
 
 Never infer one PR's queue state from another's. `no_queue` means only that this PR has no Trunk comment and that no merge branch exists anywhere at that instant, and `ci-queue-status.sh` notes an idle queue is indistinguishable from no queue — so reusing that answer for a sibling could hand Step 4 a green light for a PR the queue is holding, and that push cannot be undone. The inference runs one way safely: when any PR in a repo comes back with a queue, treat a stored `no_queue` on that repo's other PRs as stale and fetch them, pre-filter or not.
 
@@ -100,7 +100,7 @@ On a fall-through, classify on the remaining signals. These can co-occur — a P
 
 - **Ready to enqueue**: the PR is not a draft, `reviewDecision` is `APPROVED`, and every check is terminal with no `FAILURE`. Nothing is wrong and nothing will happen until I act, so surface it with the enqueue command and set `ready_to_enqueue` to `true`. This outranks **Quiet**, which a PR waiting on me matches by definition — letting Quiet claim it would retire the row. Gating on approved-and-green keeps PRs still in review out of the summary.
 - **CI failing or pending-after-push**: head SHA differs from state, or `conclusions` contains `"FAILURE"` or does not yet contain a terminal value.
-- **New comments**: inline review comments newer than `last_comment_at` from anyone other than me, and review bodies and conversation comments from the third and fourth commands whose `at` is newer than `last_comment_at` and whose `user` is not me. A review whose body carries the asks may have no inline comment at all. Those two commands skip bots and blank bodies, because `address-pr-reviews` drops both. Bots post status, summaries, and CI reports in those places.
+- **New comments**: inline review comments newer than `last_comment_at` from anyone other than me, and items in `REVIEWS` and `CONVERSATION` whose `at` is newer than `last_comment_at` and whose `user` is not me. A review whose body carries the asks may have no inline comment at all. Those two reads skip bots and blank bodies, because `address-pr-reviews` drops both. Bots post status, summaries, and CI reports in those places.
 - **Quiet**: none of the above, and it matches the state file as defined above. Skip; no per-PR output beyond the summary table.
 
 Step 4 owns the list of states a push is safe on — don't re-derive it here.
