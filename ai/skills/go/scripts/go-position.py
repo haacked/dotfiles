@@ -68,8 +68,10 @@ The rules apply in this order. The first one that matches decides.
    Implement (implement)                  entry present
    Quality passes (simplify-commit)       entry present and the tree is clean, or the dirty
                                           tree is a reviewed review run's saved fixes
-   Open the PR (pr)                       the recorded PR, or an open PR on the branch, is open;
-                                          a closed or merged PR stops the run
+   Open the PR (pr)                       the recorded PR is open; with none recorded the
+                                          row reads missing and Open the PR looks it up
+                                          with git-pr-base.sh; a closed or merged PR stops
+                                          the run
    Request ReviewHog (reviewhog-requested) skipped, at HEAD, or (without skip-reviewhog) a
                                           ReviewHog round in flight
    Review (review-code)                   at HEAD
@@ -255,16 +257,16 @@ class Position:
                 return "stale", "the tree is dirty"
             return "done", ""
         if key == "pr":
+            # Open the PR looks an unrecorded PR up with git-pr-base.sh. It
+            # stops when the helper found the PR only through the upstream
+            # branch.
+            if not value:
+                return "missing", "not recorded"
             if not remote:
-                return ("done", "") if value else ("missing", "not recorded")
+                return "done", ""
             pr = self.github.pr(value)
-            if pr is None:
-                return "missing", "no open PR on the branch"
             if pr["state"] != "OPEN":
                 return "stop", f"PR #{pr['number']} is {pr['state'].lower()}; this branch is finished"
-            if not value:
-                self.actions.append(f"record - pr: {pr['number']}")
-                self.entries["pr"] = str(pr["number"])
             return "done", ""
         if key == "reviewhog-requested":
             state, why = self.by_head(key)
@@ -557,9 +559,8 @@ def fresh(status):
 
 
 class GitHub:
-    def __init__(self, root, branch):
+    def __init__(self, root):
         self.root = root
-        self.branch = branch
         self._pr = None
 
     def run(self, command, what):
@@ -573,14 +574,12 @@ class GitHub:
         except ValueError as error:
             raise InputError(f"could not parse {what}: {error}") from error
 
-    def pr(self, number=None):
+    def pr(self, number):
+        if not number:
+            return None
         if self._pr is None:
-            if number:
-                self._pr = self.run(["gh", "pr", "view", number, "--json", "number,state,url"], f"PR #{number}")
-            else:
-                found = self.run(["gh", "pr", "list", "--head", self.branch, "--state", "open", "--json", "number,state,url"], "the branch's open PRs")
-                self._pr = found[0] if found else {}
-        return self._pr or None
+            self._pr = self.run(["gh", "pr", "view", number, "--json", "number,state,url"], f"PR #{number}")
+        return self._pr
 
     def repo(self, number):
         pr = self.pr(number)
@@ -685,7 +684,7 @@ def main(argv=None):
     try:
         root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip()).resolve()
         facts = gather(root, args.after)
-        position = Position(facts, GitHub(root, facts["branch"]))
+        position = Position(facts, GitHub(root))
         print(json.dumps(position.decide(after=args.after), indent=2))
         return 0
     except (InputError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

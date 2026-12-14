@@ -85,20 +85,22 @@ def graphql(state, queued):
 
 
 def real_github(*replies, pr=OPEN_PR):
-    """A real GitHub whose gh and script calls return replies in order. pr=None makes it look the PR up too."""
-    github = go_position.GitHub(Path("."), "feature")
+    """A real GitHub whose gh and script calls return replies in order. pr=None makes it read the PR with gh too."""
+    github = go_position.GitHub(Path("."))
     if pr is not None:
-        github.pr = lambda number=None: pr
+        github.pr = lambda number: pr
     answers = iter(replies)
     github.commands = []
     github.run = lambda command, what: (github.commands.append(command), next(answers))[1]
     return github
 
 
-class FakeGitHub:
+class FakeGitHub(go_position.GitHub):
+    """The real adapter over a repository that holds PR number, or no PR when number is None."""
+
     def __init__(self, state="OPEN", number=7, in_flight=False, queued=False, error=None):
-        self.state = state
-        self.number = number
+        super().__init__(Path("."))
+        self.prs = {} if number is None else {str(number): dict(OPEN_PR, number=number, state=state)}
         self.in_flight = in_flight
         self.queued = queued
         self.error = error
@@ -110,9 +112,10 @@ class FakeGitHub:
             raise go_position.InputError(self.error)
         return value
 
-    def pr(self, number=None):
-        found = dict(OPEN_PR, number=self.number, state=self.state) if self.number else None
-        return self.call("pr", found)
+    def run(self, command, what):
+        if command[:3] != ["gh", "pr", "view"] or command[3] not in self.prs:
+            raise go_position.InputError(f"could not read {what}")
+        return self.call("pr", self.prs[command[3]])
 
     def reviewhog_in_flight(self, number):
         return self.call("reviewhog_in_flight", self.in_flight)
@@ -629,18 +632,26 @@ class PositionTest(unittest.TestCase):
         result, _ = self.assert_next(facts(done_entries(review_code=O), dirty=True), "Quality passes")
         self.assertIn("dirty", result["reason"])
 
-    def test_open_pr_found_records_it(self):
-        result, _ = self.assert_next(facts(entries_before("reviewhog-requested", pr=None)), "Request ReviewHog")
-        self.assertIn("record - pr: 7", result["actions"])
-
-    def test_open_pr_missing(self):
-        self.assert_next(facts(entries_before("pr")), "Open the PR", github=FakeGitHub(number=None))
-
-    def test_closed_or_merged_pr_stops(self):
-        for state in ("CLOSED", "MERGED"):
+    def test_recorded_pr_rows(self):
+        recorded = entries_before("reviewhog-requested")
+        for state, step in (("OPEN", "Request ReviewHog"), ("CLOSED", "stop"), ("MERGED", "stop")):
             with self.subTest(state=state):
-                result, _ = self.assert_next(facts(entries_before("reviewhog-requested")), "stop", github=FakeGitHub(state=state))
-                self.assertIn(state.lower(), result["reason"])
+                github = real_github(dict(OPEN_PR, state=state), {"pending": []}, pr=None)
+                result, _ = self.assert_next(facts(recorded), step, github=github)
+                self.assertEqual(github.commands[0][:4], ["gh", "pr", "view", "7"])
+                if step == "stop":
+                    self.assertIn(state.lower(), result["reason"])
+        with self.subTest(state="gh fails"):
+            github = real_github(pr=None)
+            github.run = lambda command, what: go_position.GitHub.run(github, ["false"], what)
+            with self.assertRaises(go_position.InputError):
+                decide(facts(recorded), github=github)
+        unreadable = [(state, 7, text) for state in ("OPEN", "CLOSED", "MERGED") for text in ("8", "None")]
+        unreadable += [("OPEN", None, text) for text in ("7", "8", "None")]
+        for state, number, text in unreadable:
+            with self.subTest(state=state, number=number, recorded=text):
+                with self.assertRaises(go_position.InputError):
+                    decide(facts(entries_before("reviewhog-requested", pr=text)), github=FakeGitHub(state=state, number=number))
 
     def test_reviewhog_rows(self):
         self.assert_next(facts(entries_before("review-code", reviewhog_requested="skipped")), "Review")
@@ -745,19 +756,17 @@ class PositionTest(unittest.TestCase):
                 self.assert_next(facts(entries_before("review-code", reviewhog_requested=O)), step, github=github)
                 self.assertEqual(github.commands[0][-2:], ["o/r", "7"])
 
-    def test_unrecorded_pr_is_found_on_the_branch(self):
-        github = real_github([OPEN_PR], {"pending": []}, pr=None)
-        result, _ = self.assert_next(facts(entries_before("pr")), "Request ReviewHog", github=github)
-        self.assertIn("record - pr: 7", result["actions"])
-        self.assertIn("✓ Open the PR: 7", result["steps"])
+    def test_unrecorded_pr_is_not_looked_up_by_branch(self):
+        github = real_github(pr=None)
+        result, _ = self.assert_next(facts(entries_before("pr")), "Open the PR", github=github)
+        self.assertEqual(github.commands, [])
+        self.assertEqual(result["actions"], [])
 
     def test_empty_github_output_raises(self):
-        for replies, entries in (([None], entries_before("pr")), ([None], entries_before("review-code", reviewhog_requested=O))):
-            with self.subTest(entries=sorted(entries)):
-                github = real_github(*replies, pr=None if "pr" not in entries else OPEN_PR)
-                github.run = lambda command, what: go_position.GitHub.run(github, ["true"], what)
-                with self.assertRaises(go_position.InputError):
-                    decide(facts(entries), github=github)
+        github = real_github(None)
+        github.run = lambda command, what: go_position.GitHub.run(github, ["true"], what)
+        with self.assertRaises(go_position.InputError):
+            decide(facts(entries_before("review-code", reviewhog_requested=O)), github=github)
 
     def test_malformed_queue_reply_raises_input_error(self):
         with self.assertRaises(go_position.InputError):
