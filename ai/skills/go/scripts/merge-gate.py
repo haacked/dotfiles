@@ -42,14 +42,18 @@ In every repository, the gate refuses when:
     body added between the two reads arrives blank. When GraphQL does not list a
     person's review with its edit time, the gate cannot tell whether the body
     changed after --addressed-at, so it refuses;
+  - GraphQL lists a submitted review that REST did not return, as when a reviewer
+    submits one between the two reads. The gate read nothing of that review, so
+    no rule above saw it;
   - Veria AI is still reviewing the head, as wait-for-pr-reviews' pending-reviews.jq
     decides from helpers/veria.graphql and the PR's conversation comments. The gate
     does not refuse when Veria did not start a review of the head within the jq's
     grace window, and it does not read the conclusion of Veria's check run.
 
 The verdict's address_again is true when a later address-pr-reviews pass could clear
-a refusal: feedback after --addressed-at, a ReviewHog round that finished late or
-not at all, or no --addressed-at. Veria AI's COMMENTED review and its inline
+a refusal: feedback after --addressed-at, a review submitted after --addressed-at
+that the gate did not read, a ReviewHog round that finished late or not at all, or
+no --addressed-at. Veria AI's COMMENTED review and its inline
 comments after --addressed-at count as feedback.
 
 The verdict's manual_merge is true when every reason is a person's conversation
@@ -137,7 +141,7 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
     pullRequest(number: $number) {
       reviews(first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { databaseId lastEditedAt }
+        nodes { databaseId lastEditedAt submittedAt }
       }
     }
   }
@@ -216,11 +220,9 @@ def normalize(raw):
         name = event.get("event")
         if name in ("review_requested", "review_request_removed") and event.get("requested_reviewer"):
             timeline.append({"event": name, "reviewer": actor(event["requested_reviewer"]), "created_at": event.get("created_at")})
-    edits = {
-        node.get("databaseId"): node.get("lastEditedAt")
-        for page in raw["review_edits"]
-        for node in page["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
-    }
+    graphql_reviews = [node for page in raw["review_edits"] for node in page["data"]["repository"]["pullRequest"]["reviews"]["nodes"]]
+    edits = {node.get("databaseId"): node.get("lastEditedAt") for node in graphql_reviews}
+    rest_review_ids = {r.get("id") for r in raw["reviews"]}
     threads = []
     for page in raw["threads"]:
         for node in page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
@@ -266,6 +268,8 @@ def normalize(raw):
             }
             for r in raw["reviews"]
         ],
+        # GraphQL is read after REST, so it can list a review that was submitted between the two reads.
+        "unread_reviews": [n["submittedAt"] for n in graphql_reviews if n.get("submittedAt") and n.get("databaseId") not in rest_review_ids],
         "review_comments": [{**actor(c.get("user")), "created_at": c.get("created_at")} for c in raw["review_comments"]],
         "issue_comments": [
             {**actor(c.get("user")), "body": c.get("body") or "", "created_at": c.get("created_at"), "updated_at": c.get("updated_at")}
@@ -468,6 +472,12 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
             reasons.append(f"{', '.join(people)} replied in a bot's review thread that was resolved: {thread['url']}")
 
     address_again_reasons = []
+    for submitted_at in data["unread_reviews"]:
+        unread = f"the gate did not read a review submitted at {submitted_at}"
+        if addressed_at is not None and submitted_at > addressed_at:
+            address_again_reasons.append(f"{unread}, after reviews were addressed")
+        else:
+            reasons.append(unread)
     if addressed_at is None:
         address_again_reasons.append("the state file does not record when reviews were addressed")
     else:

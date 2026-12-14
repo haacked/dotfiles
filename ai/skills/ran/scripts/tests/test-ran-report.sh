@@ -35,16 +35,38 @@ mkdir -p "$FAKE_HOME" "$LOG_DIR" "$SHIM_BIN"
 # its head commit. This shim answers from GH_API_JSON, where SELF stands in for
 # the sha under test, so the suite stays offline. The report's PR lookup is a
 # GraphQL call, which the shim answers from GH_GRAPHQL_JSON. An unset
-# GH_GRAPHQL_JSON fails the call the way an unreachable GitHub does. The shim
-# writes the GraphQL call's arguments to GH_ARGS_FILE, one per line, so a test
-# can check which head branch the report asked for.
+# GH_GRAPHQL_JSON fails the call the way an unreachable GitHub does. Of a PR's
+# author, reviews, and conversation comments, the shim answers only the fields
+# the query selects, as GitHub does. It reads the query by line, so it expects
+# each of those connections to open on a line of its own and to close on a line
+# that holds only a brace. The shim writes the GraphQL call's arguments to
+# GH_ARGS_FILE, one per line, so a test can check which head branch the report
+# asked for.
 cat > "${SHIM_BIN}/gh" <<'SHIM'
 #!/usr/bin/env bash
 [ "$1" = api ] || exit 1
 if [ "$2" = graphql ]; then
     printf '%s\n' "$@" > "$GH_ARGS_FILE"
     [ -n "${GH_GRAPHQL_JSON-}" ] || exit 1
-    printf '%s\n' "$GH_GRAPHQL_JSON"
+    printf '%s\n' "$GH_GRAPHQL_JSON" | jq -c --arg sent "$*" '
+        ($sent | split("\n")) as $lines
+        | def selection($name):
+              ($lines | map(test("^\\s*" + $name + "\\(")) | index(true)) as $start
+              | if $start == null then ""
+                else $lines[$start:]
+                     | (map(test("^\\s*\\}\\s*$")) | index(true)) as $end
+                     | .[:($end // length)] | join("\n")
+                end;
+          def only($selection):
+              walk(if type == "object"
+                   then with_entries(select(.key as $key | $selection | test("\\b" + $key + "\\b")))
+                   else . end);
+          if (.data.repository.pullRequests.nodes | type) == "array"
+          then .data.repository.pullRequests.nodes[] |= (
+                   (if ($lines | any(test("^\\s*author \\{ login \\}\\s*$"))) then . else del(.author) end)
+                   | if has("reviews") then .reviews |= only(selection("reviews")) else . end
+                   | if has("comments") then .comments |= only(selection("comments")) else . end)
+          else . end'
     exit 0
 fi
 printf '%s' "${GH_API_JSON-[]}" | sed "s/SELF/${GIT_PR_HEAD_SHA}/g" | jq -r "${4-.}"
@@ -942,6 +964,34 @@ feedback_run "[]" "[$(comment_node "$AFTER_PASS" reviewer)]"
 check_feedback_stale "a conversation comment posted while the pass ran makes the row stale" "$NEW_OUTSIDE"
 feedback_run "[$(review_node "$AFTER_PASS" reviewer)]" "[]"
 check_feedback_stale "a review body submitted while the pass ran makes the row stale" "$NEW_OUTSIDE"
+
+# The gh shim answers only what the query selects, as GitHub does. A fixture that
+# came back whole would keep the cases above passing after PR_QUERY dropped a
+# connection or a field.
+feedback_run "[$(review_node "$AFTER_PASS" reviewer)]" "[$(comment_node "$AFTER_PASS" reviewer)]"
+SENT_QUERY=$(sed -n '/^query=/,/^}$/p' "$GH_ARGS_FILE" | sed '1s/^query=//')
+FEEDBACK_NODE='.data.repository.pullRequests.nodes[0]'
+shim_answer() { # sed script that edits the query the report sent
+    GH_GRAPHQL_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS |
+        with_feedback "[$(review_node "$AFTER_PASS" reviewer)]" "[$(comment_node "$AFTER_PASS" reviewer)]") \
+        "${SHIM_BIN}/gh" api graphql -f "query=$(printf '%s\n' "$SENT_QUERY" | sed "$1")" | jq -c "$FEEDBACK_NODE"
+}
+check "the report's query reached the shim" contains "$SENT_QUERY" "pullRequests("
+check_eq "the shim answers everything the report's query selects" \
+    "$(shim_answer '' | jq -c '{author, reviews, comments}')" \
+    "$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS |
+        with_feedback "[$(review_node "$AFTER_PASS" reviewer)]" "[$(comment_node "$AFTER_PASS" reviewer)]" |
+        jq -c "$FEEDBACK_NODE | {author, reviews, comments}")"
+check_eq "the shim answers no reviews to a query that does not select them" \
+    "$(shim_answer '/^ *reviews(/,/^ *}$/d' | jq -c '[.reviews.nodes, .comments.nodes | length]')" "[0,1]"
+check_eq "the shim answers no conversation comments to a query that does not select them" \
+    "$(shim_answer '/^ *comments(/,/^ *}$/d' | jq -c '[.reviews.nodes, .comments.nodes | length]')" "[1,0]"
+check_eq "the shim answers no PR author to a query that does not select it" \
+    "$(shim_answer '/^ *author { login }$/d' | jq -c '[.author, .reviews.nodes[0].author.login]')" '[null,"reviewer"]'
+for field in submittedAt createdAt lastEditedAt body __typename hasPreviousPage; do
+    check_eq "the shim answers no ${field} to a query that does not select it" \
+        "$(shim_answer "s/ ${field}\\( \\)/\\1/" | jq -c "[.reviews, .comments | .. | objects | select(has(\"${field}\"))] | length")" "0"
+done
 
 # ran-report.sh keeps its own copy of the ReviewHog request pattern.
 trigger_pattern() { grep -o 'test("^\\\\s\*@posthog[^"]*")' "$1"; }

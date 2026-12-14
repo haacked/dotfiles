@@ -72,6 +72,7 @@ def base_data(owner="PostHog"):
             "code_owners_pending": [],
         },
         "reviews": [],
+        "unread_reviews": [],
         "review_comments": [],
         "issue_comments": [],
         "timeline": [],
@@ -1462,6 +1463,40 @@ class NormalizeTest(unittest.TestCase):
                 raw["review_edits"] = [{"data": {"repository": {"pullRequest": {"reviews": {"nodes": [{"databaseId": 1, "lastEditedAt": edited_at}]}}}}}]
                 verdict = merge_gate.decide(normalized(raw), HEAD, ADDRESSED, False)
                 self.assertEqual((verdict["merge"], verdict["address_again"]), (not address_again, address_again), verdict["reasons"])
+
+    def test_submitted_review_that_only_graphql_lists_refuses(self):
+        rest_only = {"databaseId": 1, "lastEditedAt": None, "submittedAt": LATER}
+        rows = [
+            ("GraphQL lists only the review REST returned", None, ADDRESSED, "merge"),
+            ("submitted after the pass", LATER, ADDRESSED, "address again"),
+            ("submitted before the pass", COMMENTED_AT, ADDRESSED, "refuse"),
+            ("submitted in the addressed second", ADDRESSED, ADDRESSED, "refuse"),
+            ("pending draft without a submission time", "pending", ADDRESSED, "merge"),
+            ("submitted after a pass that covers the listed review", LATER, AFTER_APPROVAL, "refuse"),
+        ]
+        for name, submitted_at, addressed, expected in rows:
+            with self.subTest(case=name):
+                raw = mergeable_raw()
+                nodes = [rest_only]
+                if submitted_at:
+                    nodes.append({"databaseId": 42, "lastEditedAt": None, "submittedAt": None if submitted_at == "pending" else submitted_at})
+                raw["review_edits"] = [{"data": {"repository": {"pullRequest": {"reviews": {"nodes": nodes}}}}}]
+                verdict = merge_gate.decide(normalized(raw), HEAD, addressed, False)
+                reasons = " | ".join(verdict["reasons"])
+                self.assertEqual((verdict["merge"], verdict["address_again"]), (expected == "merge", expected == "address again"), reasons)
+                self.assertFalse(verdict["manual_merge"], reasons)
+                if expected == "merge":
+                    self.assertEqual(verdict["reasons"], [])
+                else:
+                    suffix = ", after reviews were addressed" if expected == "address again" else ""
+                    self.assertEqual(verdict["reasons"], [f"the gate did not read a review submitted at {submitted_at}{suffix}"])
+
+    def test_submitted_review_that_only_graphql_lists_refuses_without_an_addressed_time(self):
+        raw = mergeable_raw()
+        raw["review_edits"][0]["data"]["repository"]["pullRequest"]["reviews"]["nodes"].append({"databaseId": 42, "lastEditedAt": None, "submittedAt": LATER})
+        verdict = merge_gate.decide(normalized(raw), HEAD, None, False)
+        self.assertFalse(verdict["merge"])
+        self.assertIn(f"the gate did not read a review submitted at {LATER}", verdict["reasons"])
 
     def test_code_owner_request_without_a_rule_requiring_it_is_not_a_code_owner(self):
         data = normalized(mergeable_raw())
