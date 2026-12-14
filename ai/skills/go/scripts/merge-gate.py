@@ -36,10 +36,12 @@ In every repository, the gate refuses when:
     review comment from anyone but the author, or a person's conversation comment
     other than an `@posthog review` request. A person's review body and
     conversation comment count from the time they last changed, so an edit after
-    --addressed-at counts too. An edited review counts whatever body the gate
-    read, because it reads the edit time after the body. When GraphQL does not list a person's review with
-    its edit time, the gate cannot tell whether the body changed after
-    --addressed-at, so it refuses;
+    --addressed-at counts too. A person's review that GraphQL shows as edited
+    after --addressed-at counts even when REST returned a blank body. The gate
+    reads bodies through REST before it reads edit times through GraphQL, so a
+    body added between the two reads arrives blank. When GraphQL does not list a
+    person's review with its edit time, the gate cannot tell whether the body
+    changed after --addressed-at, so it refuses;
   - Veria AI is still reviewing the head, as wait-for-pr-reviews' pending-reviews.jq
     decides from helpers/veria.graphql and the PR's conversation comments. The gate
     does not refuse when Veria did not start a review of the head within the jq's

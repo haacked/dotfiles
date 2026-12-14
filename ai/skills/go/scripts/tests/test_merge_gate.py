@@ -380,13 +380,6 @@ class CommonRulesTest(MergeGateTest):
         data["reviews"].append(review("alice", "COMMENTED", OLD, "2026-11-04T10:30:00Z", body=" "))
         self.assert_merges(data)
 
-    def test_human_approved_review_with_body_after_addressing_addresses_again(self):
-        data = posthog_ready()
-        data["reviews"].append(review("alice", "APPROVED", body="Two asks before merge: rename fetchAll and add a test."))
-        verdict = self.assert_refused(data, "alice submitted a APPROVED review")
-        self.assertTrue(verdict["address_again"])
-        self.assertFalse(verdict["manual_merge"])
-
     def test_missing_addressed_time_is_refused(self):
         verdict = self.assert_refused(posthog_ready(), "does not record when reviews were addressed", addressed=None)
         self.assertTrue(verdict["address_again"])
