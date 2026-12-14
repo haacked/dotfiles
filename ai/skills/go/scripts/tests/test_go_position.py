@@ -111,8 +111,11 @@ class FakeGitHub:
         return value
 
     def pr(self, number):
-        found = dict(OPEN_PR, number=self.number, state=self.state) if self.number else None
-        return self.call("pr", found)
+        if not number:
+            return None
+        if not self.number:
+            raise go_position.InputError(f"could not read PR #{number}")
+        return self.call("pr", dict(OPEN_PR, number=self.number, state=self.state))
 
     def reviewhog_in_flight(self, number):
         return self.call("reviewhog_in_flight", self.in_flight)
@@ -629,9 +632,19 @@ class PositionTest(unittest.TestCase):
         result, _ = self.assert_next(facts(done_entries(review_code=O), dirty=True), "Quality passes")
         self.assertIn("dirty", result["reason"])
 
-    def test_recorded_pr_without_open_pr_goes_to_open_the_pr(self):
-        result, _ = self.assert_next(facts(entries_before("reviewhog-requested")), "Open the PR", github=FakeGitHub(number=None))
-        self.assertIn("no open PR", result["reason"])
+    def test_recorded_pr_rows(self):
+        recorded = entries_before("reviewhog-requested")
+        for state, step in (("OPEN", "Request ReviewHog"), ("CLOSED", "stop"), ("MERGED", "stop")):
+            with self.subTest(state=state):
+                github = real_github(dict(OPEN_PR, state=state), {"pending": []}, pr=None)
+                self.assert_next(facts(recorded), step, github=github)
+                self.assertEqual(github.commands[0][:4], ["gh", "pr", "view", "7"])
+        for name, github in (("real", real_github(pr=None)), ("fake", FakeGitHub(number=None))):
+            with self.subTest(state="gh fails", github=name):
+                if name == "real":
+                    github.run = lambda command, what: go_position.GitHub.run(github, ["false"], what)
+                with self.assertRaises(go_position.InputError):
+                    decide(facts(recorded), github=github)
 
     def test_closed_or_merged_pr_stops(self):
         for state in ("CLOSED", "MERGED"):

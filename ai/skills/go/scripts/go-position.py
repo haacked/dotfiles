@@ -264,8 +264,6 @@ class Position:
             if not remote:
                 return "done", ""
             pr = self.github.pr(value)
-            if pr is None:
-                return "missing", "no open PR on the branch"
             if pr["state"] != "OPEN":
                 return "stop", f"PR #{pr['number']} is {pr['state'].lower()}; this branch is finished"
             return "done", ""
