@@ -2090,6 +2090,27 @@ class MainVeriaTest(FakeGhTest):
         feedback = min(position("pulls/7/reviews"), position("pulls/7/comments"), position("reviewThreads"))
         self.assertLess(completion, feedback, calls)
 
+    def test_rest_reviews_are_read_before_both_graphql_review_lists(self):
+        calls = []
+
+        def recording_gh_json(*args):
+            joined = " ".join(args)
+            calls.append(joined)
+            if args[:2] == ("pr", "view"):
+                return {"url": "https://github.com/PostHog/posthog/pull/7", "baseRefName": "master", "statusCheckRollup": []}
+            if "veriaSuites" in joined:
+                return {"data": {"repository": RUNNING}}
+            return []
+
+        def position(fragment):
+            return next(index for index, call in enumerate(calls) if fragment in call)
+
+        with mock.patch.object(merge_gate, "gh_json", recording_gh_json):
+            merge_gate.fetch(None)
+        rest = position("pulls/7/reviews")
+        self.assertLess(rest, position("lastEditedAt"), calls)
+        self.assertLess(rest, position("onBehalfOf"), calls)
+
     def test_pending_reviews_jq_runs_once_per_gate_run(self):
         world = gh_world(RUNNING, [veria_comment(veria_line("In progress"))], [CI_PASSED, VERIA_NODE])
         real_run = subprocess.run
