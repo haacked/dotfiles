@@ -176,6 +176,12 @@ def body_changed_at(review, edits):
     return max(review["submitted_at"], edits[review["id"]] or "")
 
 
+def body_edited(review, edits):
+    """Return whether GraphQL lists an edit to the review's body at or after its submission."""
+    edited_at = edits.get(review.get("id"))
+    return bool(edited_at and review.get("submitted_at") and edited_at >= review["submitted_at"])
+
+
 def normalize(raw):
     """Turn raw gh output into the shape decide() reads."""
     pr = raw["pr"]
@@ -252,6 +258,7 @@ def normalize(raw):
                 "commit_id": r.get("commit_id") or "",
                 "submitted_at": r.get("submitted_at"),
                 "body_changed_at": body_changed_at(r, edits),
+                "body_edited": body_edited(r, edits),
                 "body": r.get("body") or "",
                 "association": r.get("author_association") or "",
             }
@@ -469,7 +476,7 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
             person_body = person and review["body"].strip()
             changed_at = review.get("body_changed_at")
             # GraphQL is read after REST, so an edit time can belong to a body that REST returned blank.
-            edited = person and changed_at is not None and changed_at > review["submitted_at"]
+            edited = person and review.get("body_edited")
             login = review["login"] or "a deleted user"
             if review["submitted_at"] > addressed_at and (person_body or review["state"] != "APPROVED"):
                 address_again_reasons.append(f"{login} submitted a {review['state']} review at {review['submitted_at']}, after reviews were addressed")

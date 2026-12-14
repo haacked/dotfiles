@@ -25,7 +25,7 @@ LATER = "2026-11-04T12:00:00Z"
 
 
 def review(login, state, commit=HEAD, at=LATER, kind="User", body="", association="MEMBER", edited=None):
-    return {"login": login, "type": kind, "state": state, "commit_id": commit, "submitted_at": at, "body_changed_at": max(at, edited or "") if at else None, "body": body, "association": association}
+    return {"login": login, "type": kind, "state": state, "commit_id": commit, "submitted_at": at, "body_changed_at": max(at, edited or "") if at else None, "body_edited": bool(at and edited and edited >= at), "body": body, "association": association}
 
 
 def stamphog(state="APPROVED", commit=HEAD, at=LATER):
@@ -1020,6 +1020,14 @@ class FeedbackAfterAddressingTest(MergeGateTest):
             ("author's blank review edited after the pass", "haacked", "User", "COMMENTED", "", COMMENTED_AT, LATER, "merge"),
             ("bot's blank approval edited after the pass", "some-app[bot]", "Bot", "APPROVED", "", COMMENTED_AT, LATER, "merge"),
             ("stamphog's blank approval edited after the pass", "stamphog[bot]", "Bot", "APPROVED", "", COMMENTED_AT, LATER, "merge"),
+            ("blank approval edited in its submission second, after the pass", "alice", "User", "APPROVED", "", LATER, LATER, "edited"),
+            ("blank dismissed review edited in its submission second, after the pass", "alice", "User", "DISMISSED", "", LATER, LATER, "submitted"),
+            ("deleted user's blank approval edited in its submission second, after the pass", "", "", "APPROVED", " ", LATER, LATER, "edited"),
+            ("blank approval edited in its submission second, before the pass", "alice", "User", "APPROVED", "", COMMENTED_AT, COMMENTED_AT, "merge"),
+            ("blank approval submitted after the pass, edited before its submission", "alice", "User", "APPROVED", "", LATER, before, "merge"),
+            ("approval with a body edited in its submission second, after the pass", "alice", "User", "APPROVED", ASKS, LATER, LATER, "submitted"),
+            ("author's blank approval edited in its submission second, after the pass", "haacked", "User", "APPROVED", "", LATER, LATER, "merge"),
+            ("bot's blank approval edited in its submission second, after the pass", "some-app[bot]", "Bot", "APPROVED", "", LATER, LATER, "merge"),
         ]
         for name, login, kind, state, body, at, edited, expected in rows:
             with self.subTest(case=name):
@@ -1027,8 +1035,9 @@ class FeedbackAfterAddressingTest(MergeGateTest):
                 verdict = decide(data)
                 reasons = " | ".join(verdict["reasons"])
                 self.assertEqual(verdict["address_again"], expected != "merge", reasons)
+                self.assertEqual(verdict["merge"], expected == "merge", reasons)
                 if expected == "merge":
-                    self.assertNotIn("after reviews were addressed", reasons)
+                    self.assertEqual(verdict["reasons"], [])
                 else:
                     verb = "edited the body of" if expected == "edited" else "submitted"
                     self.assertIn(f"{login or 'a deleted user'} {verb} a {state} review at {max(at, edited or '')}, after reviews were addressed", reasons)
@@ -1424,8 +1433,9 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual(data["pr"]["code_owners"], ["PostHog/hogql"])
         self.assertEqual(data["pr"]["code_owners_pending"], ["PostHog/hogql"])
         self.assertEqual(data["review_comments"], [{"login": "", "type": "", "created_at": LATER}])
-        self.assertEqual(data["reviews"][0], {"login": "alice", "type": "User", "state": "APPROVED", "commit_id": HEAD, "submitted_at": LATER, "body_changed_at": LATER, "body": "", "association": "MEMBER"})
+        self.assertEqual(data["reviews"][0], {"login": "alice", "type": "User", "state": "APPROVED", "commit_id": HEAD, "submitted_at": LATER, "body_changed_at": LATER, "body_edited": False, "body": "", "association": "MEMBER"})
         self.assertEqual([r["body_changed_at"] for r in data["reviews"]], [LATER, AFTER_APPROVAL, None])
+        self.assertEqual([r["body_edited"] for r in data["reviews"]], [False, True, False])
         self.assertEqual(data["issue_comments"], [{"login": "posthog[bot]", "type": "Bot", "body": "x", "created_at": REQUESTED, "updated_at": LATER}])
         self.assertEqual([e["event"] for e in data["timeline"]], ["review_requested"])
         self.assertEqual(data["timeline"][0]["reviewer"], {"login": "alice", "type": "User"})
@@ -1436,6 +1446,29 @@ class NormalizeTest(unittest.TestCase):
                 {"resolved": True, "authors": [{"login": "", "type": ""}], "url": "u2"},
             ],
         )
+
+    def test_review_edit_at_or_after_submission_is_an_edit(self):
+        rows = [
+            ("never edited", None, False, LATER),
+            ("edited before submission", COMMENTED_AT, False, LATER),
+            ("edited in the submission second", LATER, True, LATER),
+            ("edited after submission", AFTER_APPROVAL, True, AFTER_APPROVAL),
+        ]
+        for name, edited_at, edited, changed_at in rows:
+            with self.subTest(case=name):
+                raw = raw_gh_output()
+                raw["review_edits"][0]["data"]["repository"]["pullRequest"]["reviews"]["nodes"][0]["lastEditedAt"] = edited_at
+                approval = normalized(raw)["reviews"][0]
+                self.assertEqual((approval["body_edited"], approval["body_changed_at"]), (edited, changed_at))
+
+    def test_blank_approval_edited_in_its_submission_second_addresses_again(self):
+        raw = mergeable_raw()
+        raw["reviews"] = [{"id": 1, "user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "state": "APPROVED", "commit_id": HEAD, "submitted_at": LATER, "body": ""}]
+        for edited_at, address_again in ((None, False), (LATER, True)):
+            with self.subTest(edited_at=edited_at):
+                raw["review_edits"] = [{"data": {"repository": {"pullRequest": {"reviews": {"nodes": [{"databaseId": 1, "lastEditedAt": edited_at}]}}}}}]
+                verdict = merge_gate.decide(normalized(raw), HEAD, ADDRESSED, False)
+                self.assertEqual((verdict["merge"], verdict["address_again"]), (not address_again, address_again), verdict["reasons"])
 
     def test_code_owner_request_without_a_rule_requiring_it_is_not_a_code_owner(self):
         data = normalized(mergeable_raw())
