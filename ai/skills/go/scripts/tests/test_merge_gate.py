@@ -1345,34 +1345,49 @@ def graphql_review(database_id, submitted=LATER, edited=None, login="alice"):
 
 
 def selected_review_fields(query):
-    """Return {field: its sub-selection or None} for each node of the query's paged reviews connection."""
+    """Return {field: its sub-selection or None} for each node of the query's paged reviews connection.
+
+    Raises ValueError for a selection that holds anything but field names, one argument list after a field, commas, and balanced braces, or that names a field twice in one selection set.
+    """
     selection = re.search(r"reviews\(first: 100, after: \$endCursor\) \{.*?\n\s*nodes \{ ([^\n]*) \}\n", query, re.S).group(1)
 
-    def fields_until_close(tokens):
-        fields = {}
+    def fields_until_close(tokens, nested):
+        # field is the field that the next argument list or selection set belongs to.
+        fields, field, takes_arguments = {}, None, False
         for token in tokens:
-            if token == "}":
-                break
-            if token == "{":
-                fields[field] = fields_until_close(tokens)
-            elif not token.startswith("("):
-                field = token
+            if token == "}" and nested:
+                return fields
+            if token == "{" and field:
+                fields[field], field = fields_until_close(tokens, True), None
+            elif re.fullmatch(r"\w+", token) and token not in fields:
+                field, takes_arguments = token, True
                 fields[field] = None
+            elif token.startswith("(") and token.endswith(")") and field and takes_arguments:
+                takes_arguments = False
+            else:
+                raise ValueError(f"the fixture cannot read {token} in the selection {selection}")
+        if nested:
+            raise ValueError(f"the fixture cannot read the unclosed selection {selection}")
         return fields
 
-    return fields_until_close(iter(re.findall(r"[{}]|\([^)]*\)|\w+", selection)))
+    # The four alternatives cover every character but whitespace and commas, so no part of the selection goes unread.
+    return fields_until_close(iter(re.findall(r"[{}]|\([^(){}]*\)|\w+|[^\s,{}\w]+", selection)), False)
 
 
 def answer_selected(value, fields):
     if isinstance(value, list):
         return [answer_selected(item, fields) for item in value]
     if isinstance(value, dict) != (fields is not None) and value is not None:
-        raise ValueError(f"GitHub rejects the selection {fields} of {value}")
+        raise ValueError(f"the fixture cannot answer the selection {fields} of {value}")
     return value if fields is None or value is None else {field: answer_selected(value[field], sub) for field, sub in fields.items()}
 
 
 def answered(query, reviews):
-    """Return the reviews with only the fields the query selects at each depth, as GitHub answers them."""
+    """Return the reviews with only the fields the query selects at each depth.
+
+    The fixture does not validate the query against GitHub's schema.
+    It tells an object from a scalar by the fixture value, so null, an empty list, and empty braces answer as they are.
+    """
     return answer_selected(list(reviews), selected_review_fields(query))
 
 
@@ -1622,28 +1637,55 @@ class NormalizeTest(unittest.TestCase):
                             normalized(raw)
 
     def test_fixture_answers_only_what_a_review_query_selects_at_each_depth(self):
-        review = {**graphql_review(7), "onBehalfOf": {"nodes": [{"__typename": "Team", "combinedSlug": "PostHog/hogql"}]}}
+        no_teams = graphql_review(7)
+        review = {**no_teams, "onBehalfOf": {"nodes": [{"__typename": "Team", "combinedSlug": "PostHog/hogql"}]}}
         author, teams = {"login": "alice"}, {"nodes": [{"combinedSlug": "PostHog/hogql"}]}
         owner_node = {"databaseId": 7, "submittedAt": LATER, "author": author, "onBehalfOf": teams}
+        edits_query, owners_query = merge_gate.REVIEW_EDITS_QUERY, merge_gate.code_owners.QUERY
         rows = [
-            # name, query, text to replace, its replacement, expected node or the error
-            ("review_edits as written", merge_gate.REVIEW_EDITS_QUERY, "", "", {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
-            ("the code-owner query as written", merge_gate.code_owners.QUERY, "", "", owner_node),
-            ("the author's login replaced", merge_gate.code_owners.QUERY, "author { login }", "author { __typename }", {**owner_node, "author": {"__typename": "User"}}),
-            ("the author's login beside its type", merge_gate.code_owners.QUERY, "author { login }", "author { __typename login }", {**owner_node, "author": {"__typename": "User", "login": "alice"}}),
-            ("the author dropped", merge_gate.code_owners.QUERY, "author { login } ", "", {key: value for key, value in owner_node.items() if key != "author"}),
-            ("the team slug dropped", merge_gate.code_owners.QUERY, "nodes { combinedSlug }", "nodes { __typename }", {**owner_node, "onBehalfOf": {"nodes": [{"__typename": "Team"}]}}),
-            ("the author without subfields", merge_gate.code_owners.QUERY, "author { login }", "author", ValueError),
-            ("a scalar with subfields", merge_gate.code_owners.QUERY, "submittedAt", "submittedAt { login }", ValueError),
+            # name, query, text to replace, its replacement, fixture review, expected node or ValueError
+            ("review_edits as written", edits_query, "", "", review, {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
+            ("the code-owner query as written", owners_query, "", "", review, owner_node),
+            ("the author's login replaced", owners_query, "author { login }", "author { __typename }", review, {**owner_node, "author": {"__typename": "User"}}),
+            ("the author's login beside its type", owners_query, "author { login }", "author { __typename login }", review, {**owner_node, "author": {"__typename": "User", "login": "alice"}}),
+            ("the author dropped", owners_query, "author { login } ", "", review, {key: value for key, value in owner_node.items() if key != "author"}),
+            ("the team slug dropped", owners_query, "nodes { combinedSlug }", "nodes { __typename }", review, {**owner_node, "onBehalfOf": {"nodes": [{"__typename": "Team"}]}}),
+            ("the author without subfields", owners_query, "author { login }", "author", review, ValueError),
+            ("the teams without subfields", owners_query, "nodes { combinedSlug }", "nodes", review, ValueError),
+            ("a scalar with subfields", owners_query, "submittedAt", "submittedAt { login }", review, ValueError),
+            ("an alias that names another fixture field", owners_query, "author { login }", "author { login: __typename }", review, ValueError),
+            ("an alias that names no fixture field", owners_query, "author { login }", "author { who: login }", review, ValueError),
+            ("an alias of a node field", edits_query, "lastEditedAt", "submittedAt: lastEditedAt", review, ValueError),
+            ("an object selected twice with different subfields", owners_query, "author { login }", "author { login } author { __typename }", review, ValueError),
+            ("a scalar selected twice", edits_query, "lastEditedAt", "lastEditedAt lastEditedAt", review, ValueError),
+            ("a field with two selection sets", owners_query, "author { login }", "author { login } { __typename }", review, ValueError),
+            ("a fragment spread", owners_query, "author { login }", "author { ...AuthorFields }", review, ValueError),
+            ("an inline fragment", owners_query, "author { login }", "author { ... on User { login } }", review, ValueError),
+            ("a directive on an object", owners_query, "author { login }", "author @skip(if: true) { login }", review, ValueError),
+            ("a directive on a scalar", edits_query, "lastEditedAt", "lastEditedAt @include(if: true)", review, ValueError),
+            ("a closing brace without its opening brace", owners_query, "author { login }", "author } login", review, ValueError),
+            ("a closing brace before a field", edits_query, "submittedAt", "} submittedAt", review, ValueError),
+            ("a stray closing parenthesis", edits_query, "lastEditedAt", "lastEditedAt )", review, ValueError),
+            ("a stray opening parenthesis", edits_query, "lastEditedAt", "lastEditedAt (", review, ValueError),
+            ("an unclosed argument list", owners_query, "author { login }", "author(x { login }", review, ValueError),
+            ("two argument lists", owners_query, "author { login }", "author(a: 1)(b: 2) { login }", review, ValueError),
+            ("an argument list before any field", edits_query, "databaseId", "(a: 1) databaseId", review, ValueError),
+            ("fields separated by commas", edits_query, "databaseId lastEditedAt submittedAt", "databaseId, lastEditedAt, submittedAt", review, {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
+            ("an opening brace without its closing brace", owners_query, "author { login }", "author { login", review, ValueError),
+            # These selections answer a value that holds no fixture data, so nothing unselected reaches the gate.
+            ("an empty team list without subfields", owners_query, "nodes { combinedSlug }", "nodes", no_teams, {**owner_node, "onBehalfOf": {"nodes": []}}),
+            ("a null author without subfields", owners_query, "author { login }", "author", {**review, "author": None}, {**owner_node, "author": None}),
+            ("a null scalar with subfields", edits_query, "lastEditedAt", "lastEditedAt { id }", review, {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
+            ("an author with empty braces", owners_query, "author { login }", "author {}", review, {**owner_node, "author": {}}),
         ]
-        for name, query, old, new, expected in rows:
+        for name, query, old, new, fixture, expected in rows:
             with self.subTest(case=name):
                 self.assertIn(old, query)
                 changed = query.replace(old, new)
                 if isinstance(expected, dict):
-                    self.assertEqual(answered(changed, [review]), [expected])
+                    self.assertEqual(answered(changed, [fixture]), [expected])
                 else:
-                    self.assertRaises(expected, answered, changed, [review])
+                    self.assertRaises(expected, answered, changed, [fixture])
 
     def test_code_owner_request_without_a_rule_requiring_it_is_not_a_code_owner(self):
         data = normalized(mergeable_raw())
