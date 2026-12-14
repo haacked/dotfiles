@@ -111,7 +111,7 @@ Otherwise, when the background wait exits:
 - Exit 2: timeout — its stdout names who's still pending; report the stragglers and proceed anyway, since other reviewers may have finished.
 - Exit 1: the check kept failing; report the error and proceed anyway.
 
-Overwrite `$pending_file` with the wait script's stdout (its final verdict), then invoke the `address-pr-reviews` skill again with the PR URL, `--no-push`, and `--fixed-file "$fixed_file"`, mentioning the updated `$pending_file`. Comments you already fixed, dismissed, or drafted replies for this session are handled — don't re-propose them, even though their threads may still show as unresolved (dismissed ones are also filtered out by the shared state file). Focus on comments from the newly landed reviews.
+Overwrite `$pending_file` with the wait script's stdout (its final verdict), then invoke the `address-pr-reviews` skill again with the PR URL, `--no-push`, and `--fixed-file "$fixed_file"`, mentioning the updated `$pending_file`. Comments you already fixed, dismissed, or drafted replies for this session are handled. Don't re-propose them, even though their threads may still show as unresolved (dismissed ones are also filtered out by the shared state file). A review body or conversation comment whose asks the first pass fixed comes back from the second fetch too, because `address-pr-reviews` records it only after a push. Don't re-propose it either. Focus on comments from the newly landed reviews.
 
 ### Step 6: Wrap up
 
@@ -131,7 +131,7 @@ Then report across both passes:
 
 - Comments fixed, dismissed, and replies drafted, per pass
 - Replies posted to fixed bot threads, from the script's output, or why none posted
-- Still open: unresolved human threads with drafted replies, fixes not pushed, and fixed bot threads whose reply failed or did not run
+- Still open: unresolved human threads with drafted replies, review bodies and conversation comments with drafted replies (each with its `url` and the `gh pr comment` command `address-pr-reviews` gave), fixes not pushed, and fixed bot threads whose reply failed or did not run
 - Reviewers that timed out or newly started
 - Each `Correctness review skipped` line an `address-pr-reviews` pass ended with, and the command it gave
 

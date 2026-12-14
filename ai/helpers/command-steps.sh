@@ -20,10 +20,11 @@
 # step:evidence:optionality. `evidence` is where the row's state comes from:
 # `log` for a step a command records, `commits` for one only the branch shows,
 # `completion` for one that counts only once the skill says it finished,
-# `threads` for a `completion` step that goes stale when a review comment
-# arrives after it, `tree` for one the working tree shows, `pr` for one the
-# branch's PR shows, `ci` for one the checks on the PR's head show, and `merge`
-# for one the PR's merged or queued state shows.
+# `threads` for a `completion` step that goes stale when a review comment,
+# review body, or conversation comment arrives after it, `tree` for one the
+# working tree shows, `pr` for one the branch's PR shows, `ci` for one the
+# checks on the PR's head show, and `merge` for one the PR's merged or queued
+# state shows.
 # `optional` marks a step whose absence is not worth flagging.
 #
 # The hook records a command when it is submitted, which is before it runs, so a

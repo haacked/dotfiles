@@ -32,7 +32,16 @@ In every repository, the gate refuses when:
   - a person other than the author commented in an unresolved review thread, or
     replied in a bot's thread that was resolved;
   - feedback arrived after --addressed-at: a review that is neither an approval nor
-    stamphog's verdict, or a review comment from anyone but the author;
+    stamphog's verdict, a person's review with a non-blank body in any state, a
+    review comment from anyone but the author, or a person's conversation comment
+    other than an `@posthog review` request. A person's review body and
+    conversation comment count from the time they last changed, so an edit after
+    --addressed-at counts too. A person's review that GraphQL shows as edited
+    after --addressed-at counts even when REST returned a blank body. The gate
+    reads bodies through REST before it reads edit times through GraphQL, so a
+    body added between the two reads arrives blank. When GraphQL does not list a
+    person's review with its edit time, the gate cannot tell whether the body
+    changed after --addressed-at, so it refuses;
   - Veria AI is still reviewing the head, as wait-for-pr-reviews' pending-reviews.jq
     decides from helpers/veria.graphql and the PR's conversation comments. The gate
     does not refuse when Veria did not start a review of the head within the jq's
@@ -169,6 +178,12 @@ def body_changed_at(review, edits):
     return max(review["submitted_at"], edits[review["id"]] or "")
 
 
+def body_edited(review, edits):
+    """Return whether GraphQL lists an edit to the review's body at or after its submission."""
+    edited_at = edits.get(review.get("id"))
+    return bool(edited_at and review.get("submitted_at") and edited_at >= review["submitted_at"])
+
+
 def normalize(raw):
     """Turn raw gh output into the shape decide() reads."""
     pr = raw["pr"]
@@ -245,6 +260,7 @@ def normalize(raw):
                 "commit_id": r.get("commit_id") or "",
                 "submitted_at": r.get("submitted_at"),
                 "body_changed_at": body_changed_at(r, edits),
+                "body_edited": body_edited(r, edits),
                 "body": r.get("body") or "",
                 "association": r.get("author_association") or "",
             }
@@ -259,6 +275,14 @@ def normalize(raw):
         "threads": threads,
         "veria_repo": raw["veria_repo"],
     }
+
+
+def person_conversation_comments(data, author, reviewhog_triggers):
+    """Yield each person's conversation comment other than a ReviewHog request, with when it last changed."""
+    for index, comment in enumerate(data["issue_comments"]):
+        if is_person(comment, author) and index not in reviewhog_triggers:
+            times = [t for t in (comment.get("created_at"), comment.get("updated_at")) if t]
+            yield comment, max(times) if times else None
 
 
 def by_time(items, key):
@@ -301,10 +325,8 @@ def unanswered_comment_reasons(data, author, head_sha, reviewhog_triggers):
     for review in data["reviews"]:
         if review["state"] == "COMMENTED" and review["body"].strip() and is_person(review, author):
             comments.append((review["login"], review.get("body_changed_at"), f"{review['login']} left a review comment that /go never answers"))
-    for index, comment in enumerate(data["issue_comments"]):
-        if is_person(comment, author) and index not in reviewhog_triggers:
-            times = [t for t in (comment.get("created_at"), comment.get("updated_at")) if t]
-            comments.append((comment["login"], max(times) if times else None, f"{comment['login'] or 'a deleted user'} commented on the PR at {comment['created_at']}"))
+    for comment, changed_at in person_conversation_comments(data, author, reviewhog_triggers):
+        comments.append((comment["login"], changed_at, f"{comment['login'] or 'a deleted user'} commented on the PR at {comment['created_at']}"))
 
     approved_at = {
         lower(review["login"]): review["submitted_at"]
@@ -435,7 +457,8 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
     reviewhog, veria = pending_reviews["reviewhog"], pending_reviews["veria"]
     if veria["state"] == "pending":
         reasons.append(f"Veria AI is still reviewing {veria['head_sha']}")
-    comment_reasons = unanswered_comment_reasons(data, author, head_sha, set(reviewhog["triggers"]))
+    triggers = set(reviewhog["triggers"])
+    comment_reasons = unanswered_comment_reasons(data, author, head_sha, triggers)
     reasons += comment_reasons
     for thread in data["threads"]:
         people = [a["login"] or "a deleted user" for a in thread["authors"] if is_person(a, author)]
@@ -449,16 +472,27 @@ def decide(data, head_sha, addressed_at, reviewhog_required, allow_pending_check
         address_again_reasons.append("the state file does not record when reviews were addressed")
     else:
         for review in data["reviews"]:
-            if (
-                review.get("submitted_at")
-                and review["submitted_at"] > addressed_at
-                and lower(review["login"]) not in (author, STAMPHOG_LOGIN)
-                and review["state"] != "APPROVED"
-            ):
-                address_again_reasons.append(f"{review['login']} submitted a {review['state']} review at {review['submitted_at']}, after reviews were addressed")
+            if not review.get("submitted_at") or lower(review["login"]) in (author, STAMPHOG_LOGIN):
+                continue
+            person = is_person(review, author)
+            person_body = person and review["body"].strip()
+            changed_at = review.get("body_changed_at")
+            # GraphQL is read after REST, so an edit time can belong to a body that REST returned blank.
+            edited = person and review.get("body_edited")
+            login = review["login"] or "a deleted user"
+            if review["submitted_at"] > addressed_at and (person_body or review["state"] != "APPROVED"):
+                address_again_reasons.append(f"{login} submitted a {review['state']} review at {review['submitted_at']}, after reviews were addressed")
+            elif person_body and changed_at is None:
+                reasons.append(f"could not read when {login}'s {review['state']} review body last changed")
+            elif (person_body or edited) and changed_at > addressed_at:
+                address_again_reasons.append(f"{login} edited the body of a {review['state']} review at {changed_at}, after reviews were addressed")
         for comment in data["review_comments"]:
             if comment.get("created_at") and comment["created_at"] > addressed_at and lower(comment["login"]) != author:
                 address_again_reasons.append(f"{comment['login']} left a review comment at {comment['created_at']}, after reviews were addressed")
+        for comment, changed_at in person_conversation_comments(data, author, triggers):
+            if changed_at and changed_at > addressed_at:
+                verb = "commented on" if changed_at == comment.get("created_at") else "edited a comment on"
+                address_again_reasons.append(f"{comment['login'] or 'a deleted user'} {verb} the PR at {changed_at}, after reviews were addressed")
 
     approved_by = []
     if policy == "posthog":

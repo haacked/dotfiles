@@ -14,7 +14,8 @@
 # the PR's head, and `merge` reads whether the PR merged or sits in GitHub's
 # merge queue, then the outcome /go recorded. The report keeps a `merge` step
 # only when $merge is not null. A `threads` step is a `completion` step that the
-# PR's review comments can also make stale. When GitHub did not answer, `pr` and
+# PR's review comments, review bodies, and conversation comments can also make
+# stale. When GitHub did not answer, `pr` and
 # `ci` read the log, `threads` reads only the completion records, and `merge`
 # reads only /go's recorded outcome.
 #
@@ -26,11 +27,17 @@
 #       $github (whether GitHub answered),
 #       $merge null | "<sha> <outcome>" | "", from /go's state file
 #       $pr null | {number, state, draft, head, ahead, ci, in_queue, more_threads,
-#                   unanswered [epoch]}
+#                   unanswered [epoch], feedback [epoch], more_reviews,
+#                   comments_floor}
 #           ahead is how many commits HEAD is past the PR head, or null when
 #           HEAD does not contain it. unanswered holds, per unresolved thread
 #           whose latest comment is someone else's, that comment's time.
 #           more_threads says the PR has threads past the first 100 read.
+#           feedback holds, per review body or conversation comment that
+#           address-pr-reviews would fetch, the time it last changed.
+#           more_reviews says the PR has reviews past the newest 100 read.
+#           comments_floor is the creation time of the oldest conversation
+#           comment read when older ones were not read, and null otherwise.
 # Out:  {branch, head, github,
 #        rows[{step,status,at,sha,gone,commits,detail,reasons}],
 #        outstanding[], fell_back[], extras[]}
@@ -183,9 +190,14 @@ include "text";
                   | ([$log[] | select(.step == $step and .status != "done"
                                       and .ets <= ($last.ets // 0)
                                       and .ets > ($previous_done // -1))] | last | .ets) as $started
-                  | [($pr.unanswered // [])[] | select(. > ($started // $last.ets // 0))] as $new
+                  | ($started // $last.ets // 0) as $since
+                  | [($pr.unanswered // [])[] | select(. > $since)] as $new
+                  | [($pr.feedback // [])[] | select(. > $since)] as $outside
                   | (if ($new | length) > 0 then [plural($new | length; "new review comment")] else [] end)
+                    + (if ($outside | length) > 0 then [plural($outside | length; "new comment") + " outside review threads"] else [] end)
                     + (if $pr.more_threads then ["over 100 review threads, not all read"] else [] end)
+                    + (if $pr.more_reviews then ["over 100 reviews, not all read"] else [] end)
+                    + (if ($pr.comments_floor // 0) > $since then ["over 100 conversation comments, not all read"] else [] end)
              else []
              end) as $open
           | if $last == null
