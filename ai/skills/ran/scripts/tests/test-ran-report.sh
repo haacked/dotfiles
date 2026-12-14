@@ -78,20 +78,22 @@ def answer(value, selected):
 
 
 query = next(arg[len("query="):] for arg in sys.argv[1:] if arg.startswith("query="))
-# The variable definitions end at the first closing parenthesis, and no argument in a selection nests parentheses.
+# The variable definitions end at the first closing parenthesis. No argument in a selection nests parentheses.
 tokens = re.findall(r"[{}():]|[^\s{}():,]+", query[query.index(")") + 1:] if query.lstrip().startswith("query(") else query)
 selected, _ = selection(tokens, tokens.index("{"))
 response = json.load(sys.stdin)
 response["data"] = answer(response["data"], selected)
 print(json.dumps(response))
 PY
+# The pyenv shim adds about 175 ms to each python3 start. The gh shim runs the interpreter directly.
+export SHIM_PYTHON=$(python3 -c 'import sys; print(sys.executable)')
 cat > "${SHIM_BIN}/gh" <<'SHIM'
 #!/usr/bin/env bash
 [ "$1" = api ] || exit 1
 if [ "$2" = graphql ]; then
     printf '%s\n' "$@" > "$GH_ARGS_FILE"
     [ -n "${GH_GRAPHQL_JSON-}" ] || exit 1
-    printf '%s\n' "$GH_GRAPHQL_JSON" | python3 "$(dirname "$0")/answer-selected.py" "$@"
+    printf '%s\n' "$GH_GRAPHQL_JSON" | "$SHIM_PYTHON" "${0%/*}/answer-selected.py" "$@"
     exit
 fi
 printf '%s' "${GH_API_JSON-[]}" | sed "s/SELF/${GIT_PR_HEAD_SHA}/g" | jq -r "${4-.}"
@@ -993,20 +995,20 @@ check_feedback_stale "a review body submitted while the pass ran makes the row s
 # The gh shim answers only what the query selects, as GitHub does. A fixture that
 # came back whole would keep the cases above passing after PR_QUERY dropped a
 # connection or a field.
-feedback_run "[$(review_node "$AFTER_PASS" reviewer)]" "[$(comment_node "$AFTER_PASS" reviewer)]"
+SHIM_REVIEWS="[$(review_node "$AFTER_PASS" reviewer)]"
+SHIM_COMMENTS="[$(comment_node "$AFTER_PASS" reviewer)]"
+SHIM_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS | with_feedback "$SHIM_REVIEWS" "$SHIM_COMMENTS")
+feedback_run "$SHIM_REVIEWS" "$SHIM_COMMENTS"
 SENT_QUERY=$(sed -n '/^query=/,/^}$/p' "$GH_ARGS_FILE" | sed '1s/^query=//')
 FEEDBACK_NODE='.data.repository.pullRequests.nodes[0]'
 shim_answer() { # sed script that edits the query the report sent
-    GH_GRAPHQL_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS |
-        with_feedback "[$(review_node "$AFTER_PASS" reviewer)]" "[$(comment_node "$AFTER_PASS" reviewer)]") \
+    GH_GRAPHQL_JSON="$SHIM_JSON" \
         "${SHIM_BIN}/gh" api graphql -f "query=$(printf '%s\n' "$SENT_QUERY" | sed "$1")" | jq -c "$FEEDBACK_NODE"
 }
 check "the report's query reached the shim" contains "$SENT_QUERY" "pullRequests("
 check_eq "the shim answers everything the report's query selects" \
     "$(shim_answer '' | jq -c '{author, reviews, comments}')" \
-    "$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS |
-        with_feedback "[$(review_node "$AFTER_PASS" reviewer)]" "[$(comment_node "$AFTER_PASS" reviewer)]" |
-        jq -c "$FEEDBACK_NODE | {author, reviews, comments}")"
+    "$(jq -c "$FEEDBACK_NODE | {author, reviews, comments}" <<<"$SHIM_JSON")"
 check_eq "the shim answers no reviews key to a query that does not select them" \
     "$(shim_answer '/^ *reviews(/,/^ *}$/d' | jq -c '[has("reviews"), (.comments.nodes | length)]')" "[false,1]"
 check_eq "the shim answers no comments key to a query that does not select them" \

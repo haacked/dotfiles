@@ -230,7 +230,7 @@ def normalize(raw):
     edits = {node["databaseId"]: node["lastEditedAt"] for node in edit_nodes}
     # fetch() pages the reviews again for code owners, after it reads the edit times.
     listed_reviews = edit_nodes + (graphql_review_nodes(raw["code_owners"][0]) if raw.get("code_owners") else [])
-    # REST returns the viewer's pending review without submitted_at, and decide() skips it.
+    # REST returns the viewer's pending review without submitted_at. decide() skips that review.
     read_review_ids = {r.get("id") for r in raw["reviews"] if r.get("submitted_at")}
     unread_reviews = {node["databaseId"]: node["submittedAt"] for node in listed_reviews if node["submittedAt"] and node["databaseId"] not in read_review_ids}
     threads = []
@@ -278,7 +278,7 @@ def normalize(raw):
             }
             for r in raw["reviews"]
         ],
-        # GraphQL is read after REST, so it can list a review that was submitted between the reads.
+        # fetch() reads GraphQL after REST. GraphQL can list a review that a reviewer submitted between the reads.
         "unread_reviews": list(unread_reviews.values()),
         "review_comments": [{**actor(c.get("user")), "created_at": c.get("created_at")} for c in raw["review_comments"]],
         "issue_comments": [

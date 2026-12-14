@@ -1523,8 +1523,8 @@ class NormalizeTest(unittest.TestCase):
                         copy.update(state="APPROVED", submitted_at=submitted_at)
                     raw["reviews"].append(copy)
                 listed = [graphql_review(1), graphql_review(42, submitted_at, login="bob")]
-                raw["review_edits"] = review_edit_pages(*listed[: 2 if edits in lists else 1])
-                list_in_code_owner_query(raw, *listed[: 2 if owners in lists else 1])
+                raw["review_edits"] = review_edit_pages(*(listed if edits in lists else listed[:1]))
+                list_in_code_owner_query(raw, *(listed if owners in lists else listed[:1]))
                 verdict = merge_gate.decide(normalized(raw), HEAD, addressed, False)
                 reasons = " | ".join(verdict["reasons"])
                 self.assertEqual((verdict["merge"], verdict["address_again"]), (expected == "merge", expected == "address again"), reasons)
@@ -1835,19 +1835,18 @@ class MainTest(unittest.TestCase):
 
     def test_review_query_that_drops_a_field_the_gate_reads_fails_the_read(self):
         rows = [
-            ("neither query drops a field", None, "", 3),
-            ("review_edits drops databaseId", "REVIEW_EDITS_QUERY", "databaseId", 1),
-            ("review_edits drops lastEditedAt", "REVIEW_EDITS_QUERY", "lastEditedAt", 1),
-            ("review_edits drops submittedAt", "REVIEW_EDITS_QUERY", "submittedAt", 1),
-            ("the code-owner query drops databaseId", "QUERY", "databaseId", 1),
-            ("the code-owner query drops submittedAt", "QUERY", "submittedAt", 1),
+            ("neither query drops a field", merge_gate, "REVIEW_EDITS_QUERY", "", 3),
+            ("review_edits drops databaseId", merge_gate, "REVIEW_EDITS_QUERY", "databaseId", 1),
+            ("review_edits drops lastEditedAt", merge_gate, "REVIEW_EDITS_QUERY", "lastEditedAt", 1),
+            ("review_edits drops submittedAt", merge_gate, "REVIEW_EDITS_QUERY", "submittedAt", 1),
+            ("the code-owner query drops databaseId", merge_gate.code_owners, "QUERY", "databaseId", 1),
+            ("the code-owner query drops submittedAt", merge_gate.code_owners, "QUERY", "submittedAt", 1),
         ]
-        for name, constant, field, exit_code in rows:
+        for name, module, constant, field, exit_code in rows:
             with self.subTest(case=name):
-                module = merge_gate.code_owners if constant == "QUERY" else merge_gate
-                query = getattr(module, constant or "REVIEW_EDITS_QUERY")
+                query = getattr(module, constant)
                 self.assertTrue(not field or re.search(rf"\b{field}\b", query), f"{constant} does not select {field}")
-                with mock.patch.object(module, constant or "REVIEW_EDITS_QUERY", re.sub(rf"\b{field} ", "", query) if field else query):
+                with mock.patch.object(module, constant, re.sub(rf"\b{field} ", "", query) if field else query):
                     raw = mergeable_raw()
                     listed = [graphql_review(1), graphql_review(42, login="bob")]
                     raw["review_edits"] = review_edit_pages(*listed)
