@@ -39,7 +39,9 @@ mkdir -p "$FAKE_HOME" "$LOG_DIR" "$SHIM_BIN"
 # answers only what the query selects, as GitHub does: answer-selected.py reads
 # the query's selection sets and keeps each fixture field the query names, under
 # its alias when it has one. It fails the call for a query it cannot read, such
-# as one with a fragment. The shim writes the GraphQL call's arguments to
+# as one with a fragment or one that selects a response key twice, and for a
+# query that GitHub rejects: an object without a selection of its fields, or a
+# scalar with one. The shim writes the GraphQL call's arguments to
 # GH_ARGS_FILE, one per line, so a test can check which head branch the report
 # asked for.
 cat > "${SHIM_BIN}/answer-selected.py" <<'PY'
@@ -58,7 +60,7 @@ def selection(tokens, at):
         if tokens[at] == ":":
             field = tokens[at + 1]
             at += 2
-        if not (re.fullmatch(r"\w+", key) and re.fullmatch(r"\w+", field)):
+        if not (re.fullmatch(r"\w+", key) and re.fullmatch(r"\w+", field)) or key in fields:
             raise ValueError(f"cannot read the selection {key}")
         if tokens[at] == "(":
             at = tokens.index(")", at) + 1
@@ -72,7 +74,9 @@ def selection(tokens, at):
 def answer(value, selected):
     if isinstance(value, list):
         return [answer(item, selected) for item in value]
-    if selected is None or not isinstance(value, dict):
+    if value is not None and isinstance(value, dict) != (selected is not None):
+        raise ValueError(f"GitHub rejects the selection {selected} of {value}")
+    if selected is None or value is None:
         return value
     return {key: answer(value[field], sub) for key, (field, sub) in selected.items() if field in value}
 
@@ -1006,9 +1010,26 @@ shim_answer() { # sed script that edits the query the report sent
         "${SHIM_BIN}/gh" api graphql -f "query=$(printf '%s\n' "$SENT_QUERY" | sed "$1")" | jq -c "$FEEDBACK_NODE"
 }
 check "the report's query reached the shim" contains "$SENT_QUERY" "pullRequests("
+# jq -S sorts the keys. The shim answers keys in query order, and the fixture holds them in its own order.
 check_eq "the shim answers everything the report's query selects" \
-    "$(shim_answer '' | jq -c '{author, reviews, comments}')" \
-    "$(jq -c "$FEEDBACK_NODE | {author, reviews, comments}" <<<"$SHIM_JSON")"
+    "$(shim_answer '' | jq -cS '{author, reviews, comments}')" \
+    "$(jq -cS "$FEEDBACK_NODE | {author, reviews, comments}" <<<"$SHIM_JSON")"
+check_eq "the shim answers the same fields to a query that selects them in another order" \
+    "$(shim_answer 's/author { login __typename }/author { __typename login }/' | jq -cS '{author, reviews, comments}')" \
+    "$(jq -cS "$FEEDBACK_NODE | {author, reviews, comments}" <<<"$SHIM_JSON")"
+check_eq "the shim answers null for a selected object that the fixture holds as null" \
+    "$(SHIM_JSON=$(jq -c "${FEEDBACK_NODE}.author = null" <<<"$SHIM_JSON") shim_answer '' | jq -c '[has("author"), .author]')" "[true,null]"
+while IFS='|' read -r name edit; do
+    check_eq "the shim fails the call for ${name}" "$(shim_answer "$edit" 2>/dev/null)" ""
+done <<'ROWS'
+a connection selected without subfields|s/commits(last: 1) {.*$/commits(last: 1)/
+an object selected without subfields|s/^\( *\)author { login }$/\1author/
+a nested object selected without subfields|s/author { login __typename }/author/
+a scalar selected with subfields|s/ number / number { id } /
+an object selected twice with different subfields|s/author { login __typename }/author { login } author { __typename }/
+a scalar selected twice|s/ body / body body /
+a query with a fragment|s/ number / ...Fields number /
+ROWS
 check_eq "the shim answers no reviews key to a query that does not select them" \
     "$(shim_answer '/^ *reviews(/,/^ *}$/d' | jq -c '[has("reviews"), (.comments.nodes | length)]')" "[false,1]"
 check_eq "the shim answers no comments key to a query that does not select them" \

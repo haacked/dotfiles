@@ -1341,25 +1341,39 @@ ROLLUP = [
 
 def graphql_review(database_id, submitted=LATER, edited=None, login="alice"):
     """Return a review with every field that the gate's GraphQL review queries can select."""
-    return {"databaseId": database_id, "submittedAt": submitted, "lastEditedAt": edited, "author": {"login": login}, "onBehalfOf": {"nodes": []}}
+    return {"databaseId": database_id, "submittedAt": submitted, "lastEditedAt": edited, "author": {"__typename": "User", "login": login}, "onBehalfOf": {"nodes": []}}
 
 
 def selected_review_fields(query):
-    """Return the fields a query selects on each node of its paged reviews connection."""
+    """Return {field: its sub-selection or None} for each node of the query's paged reviews connection."""
     selection = re.search(r"reviews\(first: 100, after: \$endCursor\) \{.*?\n\s*nodes \{ ([^\n]*) \}\n", query, re.S).group(1)
-    fields, depth = [], 0
-    for token in re.findall(r"[{}]|\([^)]*\)|\w+", selection):
-        if token in "{}":
-            depth += 1 if token == "{" else -1
-        elif depth == 0 and not token.startswith("("):
-            fields.append(token)
-    return fields
+
+    def fields_until_close(tokens):
+        fields = {}
+        for token in tokens:
+            if token == "}":
+                break
+            if token == "{":
+                fields[field] = fields_until_close(tokens)
+            elif not token.startswith("("):
+                field = token
+                fields[field] = None
+        return fields
+
+    return fields_until_close(iter(re.findall(r"[{}]|\([^)]*\)|\w+", selection)))
+
+
+def answer_selected(value, fields):
+    if isinstance(value, list):
+        return [answer_selected(item, fields) for item in value]
+    if isinstance(value, dict) != (fields is not None) and value is not None:
+        raise ValueError(f"GitHub rejects the selection {fields} of {value}")
+    return value if fields is None or value is None else {field: answer_selected(value[field], sub) for field, sub in fields.items()}
 
 
 def answered(query, reviews):
-    """Return the reviews with only the fields the query selects, as GitHub answers them."""
-    fields = selected_review_fields(query)
-    return [{field: node[field] for field in fields} for node in reviews]
+    """Return the reviews with only the fields the query selects at each depth, as GitHub answers them."""
+    return answer_selected(list(reviews), selected_review_fields(query))
 
 
 def review_edit_pages(*reviews):
@@ -1553,6 +1567,83 @@ class NormalizeTest(unittest.TestCase):
         raw["review_edits"] = review_edit_pages(graphql_review(1), graphql_review(None))
         verdict = merge_gate.decide(normalized(raw), HEAD, ADDRESSED, False)
         self.assertEqual((verdict["merge"], verdict["address_again"]), (False, True), verdict["reasons"])
+
+    def test_listed_review_is_read_only_when_rest_returned_its_id(self):
+        edits, owners = "review_edits", "code-owner query"
+        absent = object()
+        null_early, null_late = graphql_review(None, COMMENTED_AT, login="bob"), graphql_review(None, LATER, login="bob")
+        rows = [
+            # name, id of REST's submitted review, reviews listed beside review 1, the lists that name them, expected unread submission times, or KeyError when the read fails
+            ("REST and GraphQL both return a null id", None, [graphql_review(None)], (edits,), [LATER]),
+            ("REST returns no id, and GraphQL a null id", absent, [graphql_review(None)], (edits,), KeyError),
+            ("REST returns a null id, and GraphQL lists a second null id", None, [null_early, null_late], (edits,), [LATER, COMMENTED_AT]),
+            ("REST returns a null id, and the code-owner query lists a null id", None, [null_late], (owners,), [LATER]),
+            ("two null ids, the later one listed first", 1, [null_late, null_early], (edits,), [LATER, COMMENTED_AT]),
+            ("two null ids, the later one listed last", 1, [null_early, null_late], (edits,), [COMMENTED_AT, LATER]),
+            ("two null ids in the code-owner query, the later one listed first", 1, [null_late, null_early], (owners,), [LATER, COMMENTED_AT]),
+            ("one null id that both lists name", 1, [null_late], (edits, owners), [LATER]),
+            ("two unread ids, the later one listed first", 1, [graphql_review(42, login="bob"), graphql_review(43, COMMENTED_AT, login="bob")], (edits,), [LATER, COMMENTED_AT]),
+            ("two unread ids submitted in one second", 1, [graphql_review(42, login="bob"), graphql_review(43, login="bob")], (edits, owners), [LATER]),
+            ("a pending review with a null id", 1, [graphql_review(None, None, login="bob")], (edits, owners), []),
+        ]
+        for name, rest_id, extra, lists, expected in rows:
+            with self.subTest(case=name):
+                raw = mergeable_raw()
+                if rest_id is absent:
+                    del raw["reviews"][0]["id"]
+                else:
+                    raw["reviews"][0]["id"] = rest_id
+                first = graphql_review(1 if rest_id == 1 else None)
+                raw["review_edits"] = review_edit_pages(first, *(extra if edits in lists else ()))
+                list_in_code_owner_query(raw, first, *(extra if owners in lists else ()))
+                if expected is KeyError:
+                    self.assertRaises(KeyError, normalized, raw)
+                    continue
+                data = normalized(raw)
+                self.assertEqual(data["unread_reviews"], expected)
+                verdict = merge_gate.decide(data, HEAD, ADDRESSED, False)
+                self.assertEqual((verdict["merge"], verdict["address_again"]), (not expected, LATER in expected), verdict["reasons"])
+
+    def test_listed_review_without_a_field_the_gate_reads_fails_the_read(self):
+        for lists_it in ("review_edits", "code-owner query"):
+            for submitted_at, missing_from in ((None, 42), (LATER, 42), (LATER, 1)):
+                for field in ("databaseId", "submittedAt"):
+                    with self.subTest(lists_it=lists_it, submitted_at=submitted_at, missing_from=missing_from, field=field):
+                        raw = mergeable_raw()
+                        listed = [graphql_review(1), graphql_review(42, submitted_at, login="bob")]
+                        if lists_it == "review_edits":
+                            raw["review_edits"] = review_edit_pages(*listed)
+                            nodes = raw["review_edits"][0]["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
+                        else:
+                            list_in_code_owner_query(raw, *listed)
+                            nodes = raw["code_owners"][0][0]["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
+                        del nodes[0 if missing_from == 1 else -1][field]
+                        with self.assertRaises(KeyError):
+                            normalized(raw)
+
+    def test_fixture_answers_only_what_a_review_query_selects_at_each_depth(self):
+        review = {**graphql_review(7), "onBehalfOf": {"nodes": [{"__typename": "Team", "combinedSlug": "PostHog/hogql"}]}}
+        author, teams = {"login": "alice"}, {"nodes": [{"combinedSlug": "PostHog/hogql"}]}
+        owner_node = {"databaseId": 7, "submittedAt": LATER, "author": author, "onBehalfOf": teams}
+        rows = [
+            # name, query, text to replace, its replacement, expected node or the error
+            ("review_edits as written", merge_gate.REVIEW_EDITS_QUERY, "", "", {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
+            ("the code-owner query as written", merge_gate.code_owners.QUERY, "", "", owner_node),
+            ("the author's login replaced", merge_gate.code_owners.QUERY, "author { login }", "author { __typename }", {**owner_node, "author": {"__typename": "User"}}),
+            ("the author's login beside its type", merge_gate.code_owners.QUERY, "author { login }", "author { __typename login }", {**owner_node, "author": {"__typename": "User", "login": "alice"}}),
+            ("the author dropped", merge_gate.code_owners.QUERY, "author { login } ", "", {key: value for key, value in owner_node.items() if key != "author"}),
+            ("the team slug dropped", merge_gate.code_owners.QUERY, "nodes { combinedSlug }", "nodes { __typename }", {**owner_node, "onBehalfOf": {"nodes": [{"__typename": "Team"}]}}),
+            ("the author without subfields", merge_gate.code_owners.QUERY, "author { login }", "author", ValueError),
+            ("a scalar with subfields", merge_gate.code_owners.QUERY, "submittedAt", "submittedAt { login }", ValueError),
+        ]
+        for name, query, old, new, expected in rows:
+            with self.subTest(case=name):
+                self.assertIn(old, query)
+                changed = query.replace(old, new)
+                if isinstance(expected, dict):
+                    self.assertEqual(answered(changed, [review]), [expected])
+                else:
+                    self.assertRaises(expected, answered, changed, [review])
 
     def test_code_owner_request_without_a_rule_requiring_it_is_not_a_code_owner(self):
         data = normalized(mergeable_raw())
