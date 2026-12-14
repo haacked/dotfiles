@@ -85,10 +85,10 @@ def graphql(state, queued):
 
 
 def real_github(*replies, pr=OPEN_PR):
-    """A real GitHub whose gh and script calls return replies in order. pr=None makes it look the PR up too."""
-    github = go_position.GitHub(Path("."), "feature")
+    """A real GitHub whose gh and script calls return replies in order. pr=None makes it read the PR with gh too."""
+    github = go_position.GitHub(Path("."))
     if pr is not None:
-        github.pr = lambda number=None: pr
+        github.pr = lambda number: pr
     answers = iter(replies)
     github.commands = []
     github.run = lambda command, what: (github.commands.append(command), next(answers))[1]
@@ -110,7 +110,7 @@ class FakeGitHub:
             raise go_position.InputError(self.error)
         return value
 
-    def pr(self, number=None):
+    def pr(self, number):
         found = dict(OPEN_PR, number=self.number, state=self.state) if self.number else None
         return self.call("pr", found)
 
@@ -629,12 +629,9 @@ class PositionTest(unittest.TestCase):
         result, _ = self.assert_next(facts(done_entries(review_code=O), dirty=True), "Quality passes")
         self.assertIn("dirty", result["reason"])
 
-    def test_unrecorded_pr_goes_to_open_the_pr(self):
-        result, _ = self.assert_next(facts(entries_before("reviewhog-requested", pr=None)), "Open the PR")
-        self.assertEqual(result["actions"], [])
-
-    def test_open_pr_missing(self):
-        self.assert_next(facts(entries_before("pr")), "Open the PR", github=FakeGitHub(number=None))
+    def test_recorded_pr_without_open_pr_goes_to_open_the_pr(self):
+        result, _ = self.assert_next(facts(entries_before("reviewhog-requested")), "Open the PR", github=FakeGitHub(number=None))
+        self.assertIn("no open PR", result["reason"])
 
     def test_closed_or_merged_pr_stops(self):
         for state in ("CLOSED", "MERGED"):
@@ -752,12 +749,10 @@ class PositionTest(unittest.TestCase):
         self.assertEqual(result["actions"], [])
 
     def test_empty_github_output_raises(self):
-        for replies, entries in (([None], entries_before("review-code", reviewhog_requested=O)),):
-            with self.subTest(entries=sorted(entries)):
-                github = real_github(*replies, pr=None if "pr" not in entries else OPEN_PR)
-                github.run = lambda command, what: go_position.GitHub.run(github, ["true"], what)
-                with self.assertRaises(go_position.InputError):
-                    decide(facts(entries), github=github)
+        github = real_github(None)
+        github.run = lambda command, what: go_position.GitHub.run(github, ["true"], what)
+        with self.assertRaises(go_position.InputError):
+            decide(facts(entries_before("review-code", reviewhog_requested=O)), github=github)
 
     def test_malformed_queue_reply_raises_input_error(self):
         with self.assertRaises(go_position.InputError):

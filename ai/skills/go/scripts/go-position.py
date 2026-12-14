@@ -559,9 +559,8 @@ def fresh(status):
 
 
 class GitHub:
-    def __init__(self, root, branch):
+    def __init__(self, root):
         self.root = root
-        self.branch = branch
         self._pr = None
 
     def run(self, command, what):
@@ -575,14 +574,12 @@ class GitHub:
         except ValueError as error:
             raise InputError(f"could not parse {what}: {error}") from error
 
-    def pr(self, number=None):
+    def pr(self, number):
+        if not number:
+            return None
         if self._pr is None:
-            if number:
-                self._pr = self.run(["gh", "pr", "view", number, "--json", "number,state,url"], f"PR #{number}")
-            else:
-                found = self.run(["gh", "pr", "list", "--head", self.branch, "--state", "open", "--json", "number,state,url"], "the branch's open PRs")
-                self._pr = found[0] if found else {}
-        return self._pr or None
+            self._pr = self.run(["gh", "pr", "view", number, "--json", "number,state,url"], f"PR #{number}")
+        return self._pr
 
     def repo(self, number):
         pr = self.pr(number)
@@ -687,7 +684,7 @@ def main(argv=None):
     try:
         root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip()).resolve()
         facts = gather(root, args.after)
-        position = Position(facts, GitHub(root, facts["branch"]))
+        position = Position(facts, GitHub(root))
         print(json.dumps(position.decide(after=args.after), indent=2))
         return 0
     except (InputError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
