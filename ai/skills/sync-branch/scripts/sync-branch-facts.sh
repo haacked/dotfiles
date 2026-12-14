@@ -22,6 +22,16 @@
 #   COMMITS         non-merge commits on the branch over the base
 #   BEHIND          base commits the branch does not have
 #   REMOTE_SHA      sha of REMOTE_BRANCH on origin, empty when it has none
+#   STACKED_PRS     comma-separated open PRs stacked on REMOTE_BRANCH at any level, such as "#12, #15"
+#   STACKED         one tab-separated row per PR in STACKED_PRS, breadth first, with these columns:
+#                     level       1 for a PR whose base is REMOTE_BRANCH, 2 for a PR on top of that, and so on
+#                     pr          PR number
+#                     head        the PR's branch
+#                     parent      the branch the PR targets
+#                     parent_sha  the parent's tip on origin at the time of this read
+#                     author      the PR author's login
+#                     cross_repo  true when the PR's branch lives in a fork
+#                   A column with no value holds "-", because `read` collapses adjacent tabs.
 #   STRATEGY        merge | squash | rebase
 #   REASON          why STRATEGY was picked
 #   UNCLEAR         '; '-joined facts the script could not settle; empty when clean
@@ -34,6 +44,8 @@
 set -euo pipefail
 
 SQUASH_THRESHOLD=3
+MAX_STACK_DEPTH=5
+PR_LIST_LIMIT=100
 
 # shellcheck source=bin/lib/github-accounts.sh
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../../bin/lib/github-accounts.sh"
@@ -81,6 +93,39 @@ not_a_bot() {
 
 org=$(GH_PROMPT_DISABLED=1 gh repo view --json owner --jq .owner.login 2>/dev/null) || org=""
 [[ -n "$org" ]] || note "could not find the repo's owner on GitHub, so no reviewer or author can be classified"
+
+# repo_id <url> -> prints owner/name in lower case for an https, ssh, or
+# scp-like URL, with or without .git, and for an absolute local path. It fails
+# for any other URL. The host is left out, because an ssh config alias, a port,
+# or GitHub's ssh.github.com endpoint can name the same host in another way.
+repo_id() {
+    local url="${1%/}"
+    url="${url%.git}"
+    [[ "$url" =~ ^(https|ssh|git\+ssh|ssh\+git)://[^/]+/([^/]+/[^/]+)$ ||
+        "$url" =~ ^([^/:]+):/?([^/]+/[^/]+)$ ||
+        "$url" =~ ^/(.*/)?([^/]+/[^/]+)$ ]] || return 1
+    echo "${BASH_REMATCH[2],,}"
+}
+
+# gh lists the PRs of the repository it resolves, which is not always the one
+# that origin fetches from and pushes to. Git fetches from origin's first URL
+# and pushes to every push URL.
+repo_problem=""
+if ! gh_repo=$(GH_PROMPT_DISABLED=1 gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) ||
+    [[ ! "$gh_repo" =~ ^[^/]+/[^/]+$ ]] ||
+    ! origin_urls=$(git remote get-url origin 2>/dev/null && git remote get-url --push --all origin 2>/dev/null); then
+    repo_problem="could not confirm that gh and origin name the same repository"
+else
+    gh_repo="${gh_repo,,}"
+    while IFS= read -r origin_url; do
+        if ! origin_id=$(repo_id "$origin_url"); then
+            repo_problem="could not confirm that gh and origin name the same repository"
+        elif [[ "$origin_id" != "$gh_repo" ]]; then
+            repo_problem="gh lists the PRs of $gh_repo, but origin is $origin_id"
+        fi
+    done <<<"$origin_urls"
+fi
+[[ -z "$repo_problem" ]] || note "$repo_problem, so the PRs it found for this branch may be wrong"
 
 # A branch created from a stacked parent with --track has the parent as its
 # upstream. That looks the same in git as a local branch that pushes to its
@@ -139,19 +184,28 @@ unknown=$(printf '%s' "$unknown" | join_lines)
 commits=$(git rev-list --count --no-merges "$ref..HEAD")
 behind=$(git rev-list --count "HEAD..$ref")
 
-remote_sha=""
-if remote_line=$(git ls-remote origin "refs/heads/$remote_branch" 2>/dev/null); then
-    remote_sha="${remote_line%%[[:space:]]*}"
-else
-    note "could not read origin/$remote_branch from the remote"
-fi
+# fetch_if_missing <sha> <branch> -> fetches origin's <branch> when <sha> is not
+# in the local repo. It fails when <sha> is still missing afterward.
+fetch_if_missing() {
+    git cat-file -e "$1^{commit}" 2>/dev/null ||
+        git fetch --quiet origin "refs/heads/$2" 2>/dev/null || true
+    git cat-file -e "$1^{commit}" 2>/dev/null
+}
+
+# origin_tip <branch> -> prints the sha of origin's <branch>, and nothing when
+# origin has no such branch. It fails when origin can't be read. The ref name
+# is compared because ls-remote also lists refs that end with the same path.
+origin_tip() {
+    local lines
+    lines=$(git ls-remote origin "refs/heads/$1" 2>/dev/null) || return 1
+    awk -v ref="refs/heads/$1" '$2 == ref { print $1 }' <<<"$lines"
+}
+
+remote_sha=$(origin_tip "$remote_branch") || note "could not read origin/$remote_branch from the remote"
 if [[ -n "$remote_sha" ]]; then
-    if ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
-        git fetch --quiet origin "refs/heads/$remote_branch" 2>/dev/null || true
-    fi
     # The push leases on remote_sha. A remote commit that HEAD lacks would pass
     # that lease, and the push would delete it.
-    git cat-file -e "$remote_sha^{commit}" 2>/dev/null ||
+    fetch_if_missing "$remote_sha" "$remote_branch" ||
         refuse "could not fetch origin/$remote_branch to check it for commits HEAD lacks"
     if ! git merge-base --is-ancestor "$remote_sha" HEAD; then
         missing=$(git rev-list --count "HEAD..$remote_sha")
@@ -159,12 +213,79 @@ if [[ -n "$remote_sha" ]]; then
     fi
 fi
 
+# Lists open PRs stacked on REMOTE_BRANCH, breadth first, one row per PR. The
+# columns are documented at the top of this file.
+stacked="" stacked_prs=""
+# A parent tip read from origin says nothing about a PR that gh lists from
+# another repository, so no row gets one then.
+first_parent_sha="${remote_sha:--}"
+[[ -z "$repo_problem" ]] || first_parent_sha="-"
+# The walk runs in the C locale, because macOS tr and a bash array key fail on
+# UTF-8 bytes in another multibyte locale, such as ja_JP.eucJP. The locale is
+# local to the function, because printf %q escapes every non-ASCII byte in the
+# C locale. -x exports it to gh, tr, and jq when the caller did not export
+# LC_ALL.
+walk_stack() {
+    local -x LC_ALL=C
+    local -A visited
+    visited[$remote_branch]=1
+    queue=("1"$'\t'"$remote_branch"$'\t'"$first_parent_sha")
+    while ((${#queue[@]})); do
+        IFS=$'\t' read -r level parent parent_sha <<<"${queue[0]}"
+        queue=("${queue[@]:1}")
+        # Only output that is one JSON array of PRs with a number, a head, and a
+        # fork flag says which PRs exist. jq's .[] prints no rows for no input and
+        # for an empty object, which would read as "no PRs". A command substitution
+        # drops NUL bytes, and jq 1.7 accepts some. tr turns each one into a byte
+        # that every jq rejects. jq accepts numbers such as NaN, which @tsv prints
+        # as an empty column, and @tsv rewrites characters that no branch name
+        # or login holds, such as a tab. So each column is checked as the text
+        # that the loop below reads.
+        if ! children=$(GH_PROMPT_DISABLED=1 gh pr list --base "$parent" --state open --limit "$PR_LIST_LIMIT" \
+            --json number,headRefName,author,isCrossRepository 2>/dev/null | tr '\0' '\1' |
+            jq -rs 'if length == 1 and (.[0] | type) == "array" then .[0][] else error("not one list") end
+                | if (.number | type) == "number" and (.headRefName | type) == "string" and (.isCrossRepository | type) == "boolean" then . else error("incomplete PR") end
+                | [(.number | tostring), .headRefName, (.author.login // "" | if . == "" then "-" else . end), (.isCrossRepository | tostring)]
+                | if (.[0] | test("^[1-9][0-9]*$")) and all(.[]; type == "string" and . != "" and ([.] | @tsv) == .) then @tsv else error("incomplete PR") end'); then
+            note "could not list the PRs stacked on $parent"
+            continue
+        fi
+        [[ -n "$children" ]] || continue
+        if ((level > MAX_STACK_DEPTH)); then
+            note "PRs are stacked more than $MAX_STACK_DEPTH levels above $remote_branch; those above $parent were not checked"
+            continue
+        fi
+        [[ "$parent_sha" != - || "$level" == 1 || -n "$repo_problem" ]] ||
+            note "could not read the tip of $parent on origin, so the PRs stacked on it have no old parent tip"
+        (($(wc -l <<<"$children") < PR_LIST_LIMIT)) || note "$parent has $PR_LIST_LIMIT or more stacked PRs; only the first $PR_LIST_LIMIT were checked"
+        while IFS=$'\t' read -r number head author cross_repo; do
+            [[ "$cross_repo" != false || "$head" != "$remote_branch" ]] || continue
+            stacked+="$level"$'\t'"$number"$'\t'"$head"$'\t'"$parent"$'\t'"$parent_sha"$'\t'"$author"$'\t'"$cross_repo"$'\n'
+            stacked_prs+="${stacked_prs:+, }#$number"
+            # A fork's branch name means nothing on origin. A PR from the default
+            # branch would list every PR in the repo as its child. A head that
+            # was searched once is not searched again, which also stops a cycle.
+            if [[ "$cross_repo" == false && "$head" != "$base" && "$head" != "$default" && -z "${visited[$head]:-}" ]]; then
+                visited[$head]=1
+                head_sha=""
+                [[ -n "$repo_problem" ]] || head_sha=$(origin_tip "$head") || head_sha=""
+                queue+=("$((level + 1))"$'\t'"$head"$'\t'"${head_sha:--}")
+            fi
+        done <<<"$children"
+    done
+}
+walk_stack
+stacked="${stacked%$'\n'}"
+
 if [[ -n "$reviewers" ]]; then
     strategy="merge"
     reason="PR #$pr has reviews from $reviewers"
 elif [[ -n "$other_authors" ]]; then
     strategy="merge"
     reason="the branch has commits from $other_authors"
+elif [[ -n "$stacked_prs" ]]; then
+    strategy="merge"
+    reason="PRs $stacked_prs are stacked on this branch, and a merge does not rewrite the commits they are built on"
 elif (( commits > SQUASH_THRESHOLD )); then
     strategy="squash"
     reason="no other humans reviewed or committed, and the branch has $commits commits (more than $SQUASH_THRESHOLD)"
@@ -184,6 +305,8 @@ printf 'UNKNOWN=%q\n' "$unknown"
 printf 'COMMITS=%q\n' "$commits"
 printf 'BEHIND=%q\n' "$behind"
 printf 'REMOTE_SHA=%q\n' "$remote_sha"
+printf 'STACKED_PRS=%q\n' "$stacked_prs"
+printf 'STACKED=%q\n' "$stacked"
 printf 'STRATEGY=%q\n' "$strategy"
 printf 'REASON=%q\n' "$reason"
 printf 'UNCLEAR=%q\n' "$unclear"
