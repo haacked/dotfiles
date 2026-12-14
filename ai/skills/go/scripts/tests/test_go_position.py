@@ -288,7 +288,7 @@ class PositionTest(unittest.TestCase):
 
     def test_fix_review_commit_at_the_cap_starts_the_step_over(self):
         stale = {"phase": "reviewed", "stale": True, "run_id": OTHER_RUN, "input_sha": PARENT, "fixes_run": RUN}
-        for rounds in ("3", "4", "abc", "-1", "", "3.0"):
+        for rounds in ("5", "6", "abc", "-1", "", "5.0"):
             with self.subTest(rounds=rounds):
                 result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, rounds=rounds, correctness=stale, subject="Address findings in correctness fixes"), "Correctness fix review")
                 self.assertEqual(result["actions"], [])
@@ -347,7 +347,7 @@ class PositionTest(unittest.TestCase):
 
     def test_fix_review_at_the_cap_hands_back_the_cap(self):
         reviewed = {"phase": "reviewed", "stale": False, "run_id": OTHER_RUN, "fixes_run": RUN}
-        for rounds, capped in (("3", True), ("4", True), ("abc", True), ("", True), ("2", False), (None, False)):
+        for rounds, capped in (("5", True), ("6", True), ("abc", True), ("", True), ("4", False), (None, False)):
             with self.subTest(rounds=rounds):
                 result, _ = self.assert_next(self.correctness("correctness-fix-review", run=RUN, rounds=rounds, correctness=reviewed), "Correctness fix review", "verify-and-fix")
                 self.assertEqual(any("unresolved" in item for item in result["handback"]), capped, result["handback"])

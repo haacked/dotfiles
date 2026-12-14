@@ -26,7 +26,7 @@ Comment processing also requires the installed `address-pr-reviews` skill and it
 - `--check-only`: report which reviews are in flight and stop — no waiting, no comment processing
 - `--timeout <sec>`: how long the wait may run (default 1800)
 - `--no-correctness-review`: pass `--no-correctness-review` to every `address-pr-reviews` call below, so none runs its correctness review. `go` passes it, because its own correctness review reads these commits later.
-- `--max-fix-rounds <n>`: pass `--max-fix-rounds <n>` to every `address-pr-reviews` call below. That skill describes it.
+- `--max-fix-rounds <n>`: pass `--max-fix-rounds <n>` to every `address-pr-reviews` call below. That skill describes it, with its default of 5 and the checkpoint that a third fix commit needs.
 - `--unattended`: nobody is watching this run, as when `go --unattended` invokes this skill. Every `address-pr-reviews` call below passes `--unattended`, so it applies every legit fix and posts and resolves bot replies without asking. Replies to human reviewers still stay drafts. Without this flag, no call passes `--unattended`.
 
 ## Your Task

@@ -12,6 +12,8 @@ import uuid
 
 
 PATHSPEC = ["--", ".", ":(exclude).notes"]
+# The most fix commits that a correctness review pass makes when the caller names no cap.
+DEFAULT_MAX_FIX_ROUNDS = 5
 # A review child must start its own session, not join the parent harness's.
 PARENT_SESSION_VARIABLES = [
     "CLAUDECODE",
