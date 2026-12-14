@@ -42,9 +42,11 @@ In every repository, the gate refuses when:
     body added between the two reads arrives blank. When GraphQL does not list a
     person's review with its edit time, the gate cannot tell whether the body
     changed after --addressed-at, so it refuses;
-  - GraphQL lists a submitted review that REST did not return, as when a reviewer
-    submits one between the two reads. The gate read nothing of that review, so
-    no rule above saw it;
+  - a GraphQL query lists a submitted review that REST did not return as
+    submitted, as when a reviewer submits one, or submits a pending draft, between
+    the reads. The gate read nothing of that review, so no rule above saw it. The
+    edit-time query and code-owners.py's query both list the PR's reviews, and
+    the gate reads both after REST;
   - Veria AI is still reviewing the head, as wait-for-pr-reviews' pending-reviews.jq
     decides from helpers/veria.graphql and the PR's conversation comments. The gate
     does not refuse when Veria did not start a review of the head within the jq's
@@ -188,6 +190,10 @@ def body_edited(review, edits):
     return bool(edited_at and review.get("submitted_at") and edited_at >= review["submitted_at"])
 
 
+def graphql_review_nodes(pages):
+    return [node for page in pages for node in page["data"]["repository"]["pullRequest"]["reviews"]["nodes"]]
+
+
 def normalize(raw):
     """Turn raw gh output into the shape decide() reads."""
     pr = raw["pr"]
@@ -220,9 +226,13 @@ def normalize(raw):
         name = event.get("event")
         if name in ("review_requested", "review_request_removed") and event.get("requested_reviewer"):
             timeline.append({"event": name, "reviewer": actor(event["requested_reviewer"]), "created_at": event.get("created_at")})
-    graphql_reviews = [node for page in raw["review_edits"] for node in page["data"]["repository"]["pullRequest"]["reviews"]["nodes"]]
-    edits = {node.get("databaseId"): node.get("lastEditedAt") for node in graphql_reviews}
-    rest_review_ids = {r.get("id") for r in raw["reviews"]}
+    edit_nodes = graphql_review_nodes(raw["review_edits"])
+    edits = {node["databaseId"]: node["lastEditedAt"] for node in edit_nodes}
+    # fetch() pages the reviews again for code owners, after it reads the edit times.
+    listed_reviews = edit_nodes + (graphql_review_nodes(raw["code_owners"][0]) if raw.get("code_owners") else [])
+    # REST returns the viewer's pending review without submitted_at, and decide() skips it.
+    read_review_ids = {r.get("id") for r in raw["reviews"] if r.get("submitted_at")}
+    unread_reviews = {node["databaseId"]: node["submittedAt"] for node in listed_reviews if node["submittedAt"] and node["databaseId"] not in read_review_ids}
     threads = []
     for page in raw["threads"]:
         for node in page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
@@ -268,8 +278,8 @@ def normalize(raw):
             }
             for r in raw["reviews"]
         ],
-        # GraphQL is read after REST, so it can list a review that was submitted between the two reads.
-        "unread_reviews": [n["submittedAt"] for n in graphql_reviews if n.get("submittedAt") and n.get("databaseId") not in rest_review_ids],
+        # GraphQL is read after REST, so it can list a review that was submitted between the reads.
+        "unread_reviews": list(unread_reviews.values()),
         "review_comments": [{**actor(c.get("user")), "created_at": c.get("created_at")} for c in raw["review_comments"]],
         "issue_comments": [
             {**actor(c.get("user")), "body": c.get("body") or "", "created_at": c.get("created_at"), "updated_at": c.get("updated_at")}

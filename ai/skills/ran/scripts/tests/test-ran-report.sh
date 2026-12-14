@@ -35,39 +35,64 @@ mkdir -p "$FAKE_HOME" "$LOG_DIR" "$SHIM_BIN"
 # its head commit. This shim answers from GH_API_JSON, where SELF stands in for
 # the sha under test, so the suite stays offline. The report's PR lookup is a
 # GraphQL call, which the shim answers from GH_GRAPHQL_JSON. An unset
-# GH_GRAPHQL_JSON fails the call the way an unreachable GitHub does. Of a PR's
-# author, reviews, and conversation comments, the shim answers only the fields
-# the query selects, as GitHub does. It reads the query by line, so it expects
-# each of those connections to open on a line of its own and to close on a line
-# that holds only a brace. The shim writes the GraphQL call's arguments to
+# GH_GRAPHQL_JSON fails the call the way an unreachable GitHub does. The shim
+# answers only what the query selects, as GitHub does: answer-selected.py reads
+# the query's selection sets and keeps each fixture field the query names, under
+# its alias when it has one. It fails the call for a query it cannot read, such
+# as one with a fragment. The shim writes the GraphQL call's arguments to
 # GH_ARGS_FILE, one per line, so a test can check which head branch the report
 # asked for.
+cat > "${SHIM_BIN}/answer-selected.py" <<'PY'
+import json
+import re
+import sys
+
+
+def selection(tokens, at):
+    """Return {response key: (field, sub-selection or None)} for the braces that open at tokens[at], and the index after them."""
+    fields = {}
+    at += 1
+    while tokens[at] != "}":
+        key = field = tokens[at]
+        at += 1
+        if tokens[at] == ":":
+            field = tokens[at + 1]
+            at += 2
+        if not (re.fullmatch(r"\w+", key) and re.fullmatch(r"\w+", field)):
+            raise ValueError(f"cannot read the selection {key}")
+        if tokens[at] == "(":
+            at = tokens.index(")", at) + 1
+        sub = None
+        if tokens[at] == "{":
+            sub, at = selection(tokens, at)
+        fields[key] = (field, sub)
+    return fields, at + 1
+
+
+def answer(value, selected):
+    if isinstance(value, list):
+        return [answer(item, selected) for item in value]
+    if selected is None or not isinstance(value, dict):
+        return value
+    return {key: answer(value[field], sub) for key, (field, sub) in selected.items() if field in value}
+
+
+query = next(arg[len("query="):] for arg in sys.argv[1:] if arg.startswith("query="))
+# The variable definitions end at the first closing parenthesis, and no argument in a selection nests parentheses.
+tokens = re.findall(r"[{}():]|[^\s{}():,]+", query[query.index(")") + 1:] if query.lstrip().startswith("query(") else query)
+selected, _ = selection(tokens, tokens.index("{"))
+response = json.load(sys.stdin)
+response["data"] = answer(response["data"], selected)
+print(json.dumps(response))
+PY
 cat > "${SHIM_BIN}/gh" <<'SHIM'
 #!/usr/bin/env bash
 [ "$1" = api ] || exit 1
 if [ "$2" = graphql ]; then
     printf '%s\n' "$@" > "$GH_ARGS_FILE"
     [ -n "${GH_GRAPHQL_JSON-}" ] || exit 1
-    printf '%s\n' "$GH_GRAPHQL_JSON" | jq -c --arg sent "$*" '
-        ($sent | split("\n")) as $lines
-        | def selection($name):
-              ($lines | map(test("^\\s*" + $name + "\\(")) | index(true)) as $start
-              | if $start == null then ""
-                else $lines[$start:]
-                     | (map(test("^\\s*\\}\\s*$")) | index(true)) as $end
-                     | .[:($end // length)] | join("\n")
-                end;
-          def only($selection):
-              walk(if type == "object"
-                   then with_entries(select(.key as $key | $selection | test("\\b" + $key + "\\b")))
-                   else . end);
-          if (.data.repository.pullRequests.nodes | type) == "array"
-          then .data.repository.pullRequests.nodes[] |= (
-                   (if ($lines | any(test("^\\s*author \\{ login \\}\\s*$"))) then . else del(.author) end)
-                   | if has("reviews") then .reviews |= only(selection("reviews")) else . end
-                   | if has("comments") then .comments |= only(selection("comments")) else . end)
-          else . end'
-    exit 0
+    printf '%s\n' "$GH_GRAPHQL_JSON" | python3 "$(dirname "$0")/answer-selected.py" "$@"
+    exit
 fi
 printf '%s' "${GH_API_JSON-[]}" | sed "s/SELF/${GIT_PR_HEAD_SHA}/g" | jq -r "${4-.}"
 SHIM
@@ -982,12 +1007,20 @@ check_eq "the shim answers everything the report's query selects" \
     "$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS |
         with_feedback "[$(review_node "$AFTER_PASS" reviewer)]" "[$(comment_node "$AFTER_PASS" reviewer)]" |
         jq -c "$FEEDBACK_NODE | {author, reviews, comments}")"
-check_eq "the shim answers no reviews to a query that does not select them" \
-    "$(shim_answer '/^ *reviews(/,/^ *}$/d' | jq -c '[.reviews.nodes, .comments.nodes | length]')" "[0,1]"
-check_eq "the shim answers no conversation comments to a query that does not select them" \
-    "$(shim_answer '/^ *comments(/,/^ *}$/d' | jq -c '[.reviews.nodes, .comments.nodes | length]')" "[1,0]"
+check_eq "the shim answers no reviews key to a query that does not select them" \
+    "$(shim_answer '/^ *reviews(/,/^ *}$/d' | jq -c '[has("reviews"), (.comments.nodes | length)]')" "[false,1]"
+check_eq "the shim answers no comments key to a query that does not select them" \
+    "$(shim_answer '/^ *comments(/,/^ *}$/d' | jq -c '[(.reviews.nodes | length), has("comments")]')" "[1,false]"
 check_eq "the shim answers no PR author to a query that does not select it" \
-    "$(shim_answer '/^ *author { login }$/d' | jq -c '[.author, .reviews.nodes[0].author.login]')" '[null,"reviewer"]'
+    "$(shim_answer '/^ *author { login }$/d' | jq -c '[has("author"), .reviews.nodes[0].author.login]')" '[false,"reviewer"]'
+# The second command puts a review's author selection on a line of its own.
+check_eq "the shim answers no PR author to a query that selects only a review's author" \
+    "$(shim_answer '/^ *author { login }$/d
+s/ author { login __typename } }$/\
+author { login }\
+}/' | jq -c '[has("author"), .reviews.nodes[0].author]')" '[false,{"login":"reviewer"}]'
+check_eq "the shim answers an aliased field under its alias" \
+    "$(shim_answer 's/ body / reviewText: body /' | jq -c '[.reviews.nodes[0], .comments.nodes[0] | has("reviewText"), has("body")]')" "[true,false,true,false]"
 for field in submittedAt createdAt lastEditedAt body __typename hasPreviousPage; do
     check_eq "the shim answers no ${field} to a query that does not select it" \
         "$(shim_answer "s/ ${field}\\( \\)/\\1/" | jq -c "[.reviews, .comments | .. | objects | select(has(\"${field}\"))] | length")" "0"
