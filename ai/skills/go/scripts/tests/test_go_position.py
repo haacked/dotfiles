@@ -95,10 +95,12 @@ def real_github(*replies, pr=OPEN_PR):
     return github
 
 
-class FakeGitHub:
+class FakeGitHub(go_position.GitHub):
+    """The real adapter over a repository that holds PR number, or no PR when number is None."""
+
     def __init__(self, state="OPEN", number=7, in_flight=False, queued=False, error=None):
-        self.state = state
-        self.number = number
+        super().__init__(Path("."))
+        self.prs = {} if number is None else {str(number): dict(OPEN_PR, number=number, state=state)}
         self.in_flight = in_flight
         self.queued = queued
         self.error = error
@@ -110,12 +112,10 @@ class FakeGitHub:
             raise go_position.InputError(self.error)
         return value
 
-    def pr(self, number):
-        if not number:
-            return None
-        if str(number) != str(self.number):
-            raise go_position.InputError(f"could not read PR #{number}")
-        return self.call("pr", dict(OPEN_PR, number=self.number, state=self.state))
+    def run(self, command, what):
+        if command[:3] != ["gh", "pr", "view"] or command[3] not in self.prs:
+            raise go_position.InputError(f"could not read {what}")
+        return self.call("pr", self.prs[command[3]])
 
     def reviewhog_in_flight(self, number):
         return self.call("reviewhog_in_flight", self.in_flight)
@@ -645,10 +645,12 @@ class PositionTest(unittest.TestCase):
                     github.run = lambda command, what: go_position.GitHub.run(github, ["false"], what)
                 with self.assertRaises(go_position.InputError):
                     decide(facts(recorded), github=github)
-        for state in ("OPEN", "CLOSED", "MERGED"):
-            with self.subTest(state=state, recorded="a number the fake does not hold"):
+        unreadable = [(state, 7, text) for state in ("OPEN", "CLOSED", "MERGED") for text in ("8", "None")]
+        unreadable += [("OPEN", None, text) for text in ("7", "8", "None")]
+        for state, number, text in unreadable:
+            with self.subTest(state=state, number=number, recorded=text):
                 with self.assertRaises(go_position.InputError):
-                    decide(facts(entries_before("reviewhog-requested", pr="8")), github=FakeGitHub(state=state))
+                    decide(facts(entries_before("reviewhog-requested", pr=text)), github=FakeGitHub(state=state, number=number))
 
     def test_closed_or_merged_pr_stops(self):
         for state in ("CLOSED", "MERGED"):
