@@ -1351,7 +1351,7 @@ def selected_review_fields(query):
     """Return {field: its sub-selection or None} for each node under the response keys repository > pullRequest > reviews > nodes.
 
     The helper tokenizes the whole query and parses every selection set from the operation's root.
-    At each level of that path, every entry is a field with an optional alias and at most one argument list, and the path key appears once, with no alias and with a sub-selection.
+    At each level of that path, every entry is a field with an optional alias and at most one argument list, and the path key appears once, with no alias, with the arguments that the real queries pass, and with a sub-selection.
     Inside nodes, no entry has an alias, a fragment, a directive, or a repeated field.
     Raises ValueError for any other query, including one that holds a comment, a block string, or anything before the query keyword or after the root selection set.
     """
@@ -1378,27 +1378,26 @@ def selected_review_fields(query):
         return None
 
     def selection_set():
-        """Return the (response key, aliased, readable, sub-selection) entries up to the closing brace."""
+        """Return the (response key, aliased, readable, arguments, sub-selection) entries up to the closing brace."""
         entries = []
         while (key := take_if(lambda token: True)) is not None:
             if key == "}":
                 return entries
             if key == "{":
-                entries.append((key, False, False, selection_set()))
+                entries.append((key, False, False, None, selection_set()))
                 continue
             readable = is_name(key)
             aliased = readable and tokens[position : position + 1] == [":"] and take_if(is_name, ahead=1) is not None
-            if readable:
-                take_if(is_arguments)
-            entries.append((key, aliased, readable, selection_set() if take_if("{".__eq__) else None))
+            arguments = take_if(is_arguments) if readable else None
+            entries.append((key, aliased, readable, arguments, selection_set() if take_if("{".__eq__) else None))
         raise ValueError("the fixture cannot read a query with an unclosed selection set")
 
     def unread(entries):
-        return [key for key, _, readable, _ in entries if not readable]
+        return [key for key, _, readable, _, _ in entries if not readable]
 
     def node_fields(entries):
         fields = {}
-        for key, aliased, readable, sub in entries:
+        for key, aliased, readable, _, sub in entries:
             if not readable or aliased or key in fields:
                 raise ValueError(f"the fixture cannot read {key} in the selection of a review node")
             fields[key] = None if sub is None else node_fields(sub)
@@ -1410,8 +1409,10 @@ def selected_review_fields(query):
     entries = selection_set()
     if position != len(tokens):
         raise ValueError(f"the fixture cannot read {tokens[position]} after the query's selection set")
-    for path_key in ("repository", "pullRequest", "reviews", "nodes"):
-        found = [sub for key, aliased, _, sub in entries if key == path_key and not aliased and sub is not None]
+    # An argument such as a state filter or another PR number changes which reviews the query returns.
+    path = {"repository": "(owner: $owner, name: $name)", "pullRequest": "(number: $number)", "reviews": "(first: 100, after: $endCursor)", "nodes": None}
+    for path_key, path_arguments in path.items():
+        found = [sub for key, aliased, _, arguments, sub in entries if key == path_key and not aliased and arguments == path_arguments and sub is not None]
         if unread(entries) or len(found) != 1 or sum(key == path_key for key, *_ in entries) != 1:
             raise ValueError(f"the fixture cannot read {unread(entries) or path_key} beside the one unaliased {path_key} selection")
         entries = found[0]
@@ -1727,6 +1728,10 @@ class NormalizeTest(unittest.TestCase):
             ("a string argument that holds a brace, a quote, and a parenthesis", owners_query, "onBehalfOf(first: 20)", 'onBehalfOf(first: 20, query: "a{\\")b")', review, owner_node),
             ("a comment that hides a closing parenthesis", edits_query, "nodes { databaseId lastEditedAt submittedAt }", "nodes { databaseId(x: 1 # ) lastEditedAt submittedAt (\n) }", review, ValueError),
             ("a comment in a sibling that hides a brace", edits_query, "nodes { databaseId lastEditedAt submittedAt }", "nodes { databaseId lastEditedAt submittedAt } # {\n}", review, ValueError),
+            ("a state filter on the reviews connection", edits_query, "reviews(first: 100,", "reviews(states: [PENDING], first: 100,", review, ValueError),
+            ("a state filter on the code-owner reviews connection", owners_query, "reviews(first: 100,", "reviews(states: [PENDING], first: 100,", review, ValueError),
+            ("another pull request", edits_query, "pullRequest(number: $number)", "pullRequest(number: 1)", review, ValueError),
+            ("the reviews connection without arguments", edits_query, "reviews(first: 100, after: $endCursor)", "reviews", review, ValueError),
             ("a block string argument", edits_query, "nodes { databaseId lastEditedAt submittedAt }", 'nodes { databaseId(q: """a"b) lastEditedAt submittedAt (c"d""") }', review, ValueError),
             # These selections answer a value that holds no fixture data, so nothing unselected reaches the gate.
             ("an empty team list without subfields", owners_query, "nodes { combinedSlug }", "nodes", no_teams, {**owner_node, "onBehalfOf": {"nodes": []}}),
