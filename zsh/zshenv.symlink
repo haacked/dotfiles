@@ -28,7 +28,7 @@ export GH_DEBUG="${GH_DEBUG-}"
 if [ -f "$HOME/.cargo/env" ]; then
   . "$HOME/.cargo/env"
 fi
-# sccache gives content-addressed caching across worktrees without the
-# lock contention of a shared CARGO_TARGET_DIR.
-export RUSTC_WRAPPER="sccache"
+# PostHog's flox environment sets RUSTC_WRAPPER=sccache with its own sccache build.
+# Setting it here would make shells outside flox need a second sccache, and two
+# sccache versions cannot share the single server on port 4226.
 export SCCACHE_CACHE_SIZE="20G"
