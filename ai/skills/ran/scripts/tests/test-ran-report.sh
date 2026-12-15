@@ -36,16 +36,79 @@ mkdir -p "$FAKE_HOME" "$LOG_DIR" "$SHIM_BIN"
 # the sha under test, so the suite stays offline. The report's PR lookup is a
 # GraphQL call, which the shim answers from GH_GRAPHQL_JSON. An unset
 # GH_GRAPHQL_JSON fails the call the way an unreachable GitHub does. The shim
-# writes the GraphQL call's arguments to GH_ARGS_FILE, one per line, so a test
-# can check which head branch the report asked for.
+# answers no fixture data that the query does not select, so a test cannot keep
+# passing after the query drops a field. answer-selected.py reads the query's
+# selection sets and keeps each fixture field the query names, under its alias
+# when it has one. It fails the call for a query it cannot read: one with a
+# fragment or a directive, one that selects a response key twice, or one with
+# anything but the query keyword, a name, and one variable list before its
+# selection set, or with anything after it. It also fails the call for a fixture
+# object selected without subfields and for a fixture scalar selected with
+# them. The shim does not validate the query against GitHub's schema. It tells
+# an object from a scalar by the fixture value, so null, an empty list, and
+# empty braces answer as they are. The shim writes the GraphQL call's arguments
+# to GH_ARGS_FILE, one per line, so a test can check which head branch the
+# report asked for.
+cat > "${SHIM_BIN}/answer-selected.py" <<'PY'
+import json
+import re
+import sys
+
+
+def selection(tokens, at):
+    """Return {response key: (field, sub-selection or None)} for the braces that open at tokens[at], and the index after them."""
+    fields = {}
+    at += 1
+    while tokens[at] != "}":
+        key = field = tokens[at]
+        at += 1
+        if tokens[at] == ":":
+            field = tokens[at + 1]
+            at += 2
+        if not (re.fullmatch(r"\w+", key) and re.fullmatch(r"\w+", field)) or key in fields:
+            raise ValueError(f"cannot read the selection {key}")
+        if tokens[at] == "(":
+            at = tokens.index(")", at) + 1
+        sub = None
+        if tokens[at] == "{":
+            sub, at = selection(tokens, at)
+        fields[key] = (field, sub)
+    return fields, at + 1
+
+
+def answer(value, selected):
+    if isinstance(value, list):
+        return [answer(item, selected) for item in value]
+    if value is not None and isinstance(value, dict) != (selected is not None):
+        raise ValueError(f"cannot answer the selection {selected} of {value}")
+    if selected is None or value is None:
+        return value
+    return {key: answer(value[field], sub) for key, (field, sub) in selected.items() if field in value}
+
+
+query = next(arg[len("query="):] for arg in sys.argv[1:] if arg.startswith("query="))
+# No variable definition holds a brace or a parenthesis, and no argument in a selection nests parentheses.
+before, brace, selections = query.partition("{")
+if not re.fullmatch(r"\s*(query\b\s*\w*\s*(\([^()]*\))?)?\s*", before):
+    raise ValueError(f"cannot read {before} before the query's selection set")
+tokens = re.findall(r"[{}():]|[^\s{}():,]+", brace + selections)
+selected, end = selection(tokens, 0)
+if end != len(tokens):
+    raise ValueError(f"cannot read {tokens[end]} after the query's selection set")
+response = json.load(sys.stdin)
+response["data"] = answer(response["data"], selected)
+print(json.dumps(response))
+PY
+# The pyenv shim adds about 175 ms to each python3 start. The gh shim runs the interpreter directly.
+export SHIM_PYTHON=$(python3 -c 'import sys; print(sys.executable)')
 cat > "${SHIM_BIN}/gh" <<'SHIM'
 #!/usr/bin/env bash
 [ "$1" = api ] || exit 1
 if [ "$2" = graphql ]; then
     printf '%s\n' "$@" > "$GH_ARGS_FILE"
     [ -n "${GH_GRAPHQL_JSON-}" ] || exit 1
-    printf '%s\n' "$GH_GRAPHQL_JSON"
-    exit 0
+    printf '%s\n' "$GH_GRAPHQL_JSON" | "$SHIM_PYTHON" "${0%/*}/answer-selected.py" "$@"
+    exit
 fi
 printf '%s' "${GH_API_JSON-[]}" | sed "s/SELF/${GIT_PR_HEAD_SHA}/g" | jq -r "${4-.}"
 SHIM
@@ -942,6 +1005,84 @@ feedback_run "[]" "[$(comment_node "$AFTER_PASS" reviewer)]"
 check_feedback_stale "a conversation comment posted while the pass ran makes the row stale" "$NEW_OUTSIDE"
 feedback_run "[$(review_node "$AFTER_PASS" reviewer)]" "[]"
 check_feedback_stale "a review body submitted while the pass ran makes the row stale" "$NEW_OUTSIDE"
+
+# The gh shim answers only what the query selects. A fixture that
+# came back whole would keep the cases above passing after PR_QUERY dropped a
+# connection or a field.
+SHIM_REVIEWS="[$(review_node "$AFTER_PASS" reviewer)]"
+SHIM_COMMENTS="[$(comment_node "$AFTER_PASS" reviewer)]"
+SHIM_JSON=$(pr_json 42 OPEN "$WORLD_HEAD_FULL" SUCCESS | with_feedback "$SHIM_REVIEWS" "$SHIM_COMMENTS")
+feedback_run "$SHIM_REVIEWS" "$SHIM_COMMENTS"
+SENT_QUERY=$(sed -n '/^query=/,/^}$/p' "$GH_ARGS_FILE" | sed '1s/^query=//')
+FEEDBACK_NODE='.data.repository.pullRequests.nodes[0]'
+shim_call() { # sed script that edits the query the report sent
+    GH_GRAPHQL_JSON="$SHIM_JSON" \
+        "${SHIM_BIN}/gh" api graphql -f "query=$(printf '%s\n' "$SENT_QUERY" | sed "$1")"
+}
+shim_answer() { # sed script that edits the query the report sent
+    shim_call "$1" | jq -c "$FEEDBACK_NODE"
+}
+check "the report's query reached the shim" contains "$SENT_QUERY" "pullRequests("
+# jq -S sorts the keys. The shim answers keys in query order, and the fixture holds them in its own order.
+check_eq "the shim answers everything the report's query selects" \
+    "$(shim_answer '' | jq -cS '{author, reviews, comments}')" \
+    "$(jq -cS "$FEEDBACK_NODE | {author, reviews, comments}" <<<"$SHIM_JSON")"
+check_eq "the shim answers the same fields to a query that selects them in another order" \
+    "$(shim_answer 's/author { login __typename }/author { __typename login }/' | jq -cS '{author, reviews, comments}')" \
+    "$(jq -cS "$FEEDBACK_NODE | {author, reviews, comments}" <<<"$SHIM_JSON")"
+check_eq "the shim answers null for a selected object that the fixture holds as null" \
+    "$(SHIM_JSON=$(jq -c "${FEEDBACK_NODE}.author = null" <<<"$SHIM_JSON") shim_answer '' | jq -c '[has("author"), .author]')" "[true,null]"
+# A null value and empty braces hold no fixture data. The shim answers them as they are.
+check_eq "the shim answers null for a null object selected without subfields" \
+    "$(SHIM_JSON=$(jq -c "${FEEDBACK_NODE}.author = null" <<<"$SHIM_JSON") shim_answer 's/^\( *\)author { login }$/\1author/' | jq -c '[has("author"), .author]')" "[true,null]"
+check_eq "the shim answers null for a null scalar selected with subfields" \
+    "$(shim_answer 's/ lastEditedAt / lastEditedAt { id } /' | jq -c '[.reviews.nodes[0], .comments.nodes[0] | has("lastEditedAt"), .lastEditedAt]')" "[true,null,true,null]"
+check_eq "the shim answers an empty object for an object selected with empty braces" \
+    "$(shim_answer 's/^\( *\)author { login }$/\1author {}/' | jq -c '.author')" "{}"
+# The row passes only when the shim exits nonzero and prints nothing.
+while IFS='|' read -r name edit; do
+    check_eq "the shim fails the call for ${name}" "$(shim_call "$edit" 2>/dev/null || echo failed)" "failed"
+done <<'ROWS'
+a connection selected without subfields|s/commits(last: 1) {.*$/commits(last: 1)/
+an object selected without subfields|s/^\( *\)author { login }$/\1author/
+a nested object selected without subfields|s/author { login __typename }/author/
+a scalar selected with subfields|s/ number / number { id } /
+an object selected twice with different subfields|s/author { login __typename }/author { login } author { __typename }/
+a scalar selected twice|s/ body / body body /
+a query with a fragment|s/ number / ...Fields number /
+a query with a directive|s/ number / number @include(if: true) /
+a fragment definition before the query|1s/^/fragment Fields on PullRequest { number } /
+a fragment definition after the query|$s/$/ fragment Fields on PullRequest { number }/
+a second selection set after the query|$s/$/ { viewer { login } }/
+a stray word after the query|$s/$/ viewer/
+a closing brace after the query|$s/$/ }/
+a document that starts with a fragment definition|1s/^.*$/fragment Fields on PullRequest {/
+a directive on the operation|1s/) {$/) @include(if: true) {/
+a fragment keyword before the selection set|1s/^.*$/query Report fragment Fields on Query {/
+a comment before the query keyword|1s/^/# comment /
+ROWS
+check_eq "the shim answers a named query as it answers the report's query" \
+    "$(shim_answer '1s/^query(/query Report(/' | jq -cS .)" "$(shim_answer '' | jq -cS .)"
+check_eq "the shim answers a query without variables as it answers the report's query" \
+    "$(shim_answer '1s/^.*$/query {/' | jq -cS .)" "$(shim_answer '' | jq -cS .)"
+check_eq "the shim answers no reviews key to a query that does not select them" \
+    "$(shim_answer '/^ *reviews(/,/^ *}$/d' | jq -c '[has("reviews"), (.comments.nodes | length)]')" "[false,1]"
+check_eq "the shim answers no comments key to a query that does not select them" \
+    "$(shim_answer '/^ *comments(/,/^ *}$/d' | jq -c '[(.reviews.nodes | length), has("comments")]')" "[1,false]"
+check_eq "the shim answers no PR author to a query that does not select it" \
+    "$(shim_answer '/^ *author { login }$/d' | jq -c '[has("author"), .reviews.nodes[0].author.login]')" '[false,"reviewer"]'
+# The second command puts a review's author selection on a line of its own.
+check_eq "the shim answers no PR author to a query that selects only a review's author" \
+    "$(shim_answer '/^ *author { login }$/d
+s/ author { login __typename } }$/\
+author { login }\
+}/' | jq -c '[has("author"), .reviews.nodes[0].author]')" '[false,{"login":"reviewer"}]'
+check_eq "the shim answers an aliased field under its alias" \
+    "$(shim_answer 's/ body / reviewText: body /' | jq -c '[.reviews.nodes[0], .comments.nodes[0] | has("reviewText"), has("body")]')" "[true,false,true,false]"
+for field in submittedAt createdAt lastEditedAt body __typename hasPreviousPage; do
+    check_eq "the shim answers no ${field} to a query that does not select it" \
+        "$(shim_answer "s/ ${field}\\( \\)/\\1/" | jq -c "[.reviews, .comments | .. | objects | select(has(\"${field}\"))] | length")" "0"
+done
 
 # ran-report.sh keeps its own copy of the ReviewHog request pattern.
 trigger_pattern() { grep -o 'test("^\\\\s\*@posthog[^"]*")' "$1"; }

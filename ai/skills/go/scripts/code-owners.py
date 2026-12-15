@@ -34,6 +34,7 @@ import sys
 
 # GitHub reads the first of these that exists, from the PR's base branch.
 # HEAD is the default branch, which is the base of every PR the merge gate merges.
+# merge-gate.py reads each review's databaseId and submittedAt from these pages.
 QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -48,7 +49,7 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
       }
       reviews(first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { author { login } onBehalfOf(first: 20) { nodes { combinedSlug } } }
+        nodes { databaseId submittedAt author { login } onBehalfOf(first: 20) { nodes { combinedSlug } } }
       }
     }
   }

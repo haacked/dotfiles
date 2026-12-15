@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,7 @@ def base_data(owner="PostHog"):
             "code_owners_pending": [],
         },
         "reviews": [],
+        "unread_reviews": [],
         "review_comments": [],
         "issue_comments": [],
         "timeline": [],
@@ -1337,6 +1339,111 @@ ROLLUP = [
 ]
 
 
+def graphql_review(database_id, submitted=LATER, edited=None, login="alice"):
+    """Return a review with every field that the gate's GraphQL review queries can select."""
+    return {"databaseId": database_id, "submittedAt": submitted, "lastEditedAt": edited, "author": {"__typename": "User", "login": login}, "onBehalfOf": {"nodes": []}}
+
+
+ARGUMENT_LIST = r'\((?:"(?:[^"\\\n]|\\.)*"|[^(){}"])*\)'
+
+
+def selected_review_fields(query):
+    """Return {field: its sub-selection or None} for each node under the response keys repository > pullRequest > reviews > nodes.
+
+    The helper tokenizes the whole query and parses every selection set from the operation's root.
+    At each level of that path, every entry is a field with an optional alias and at most one argument list, and the path key appears once, with no alias, with the arguments that the real queries pass, and with a sub-selection.
+    Inside nodes, no entry has an alias, a fragment, a directive, or a repeated field.
+    Raises ValueError for any other query, including one that holds a comment, a block string, or anything before the query keyword or after the root selection set.
+    """
+    # The tokenizer does not read comments or block strings, which can hide a brace or a parenthesis.
+    if "#" in query or '"""' in query:
+        raise ValueError("cannot answer a query that holds a comment or a block string")
+    # The four alternatives cover every character but whitespace and commas, so no part of the query goes unread.
+    tokens = re.findall(rf"[{{}}]|{ARGUMENT_LIST}|\w+|[^\s,{{}}\w]+", query)
+
+    position = 0
+
+    def is_name(token):
+        return re.fullmatch(r"\w+", token) is not None
+
+    def is_arguments(token):
+        return re.fullmatch(ARGUMENT_LIST, token) is not None
+
+    def take_if(matches, ahead=0):
+        """Return the token `ahead` places after the next one and move past it, or None when it does not match."""
+        nonlocal position
+        if position + ahead < len(tokens) and matches(tokens[position + ahead]):
+            position += ahead + 1
+            return tokens[position - 1]
+        return None
+
+    def selection_set():
+        """Return the (response key, aliased, readable, arguments, sub-selection) entries up to the closing brace."""
+        entries = []
+        while (key := take_if(lambda token: True)) is not None:
+            if key == "}":
+                return entries
+            if key == "{":
+                entries.append((key, False, False, None, selection_set()))
+                continue
+            readable = is_name(key)
+            aliased = readable and tokens[position : position + 1] == [":"] and take_if(is_name, ahead=1) is not None
+            arguments = take_if(is_arguments) if readable else None
+            entries.append((key, aliased, readable, arguments, selection_set() if take_if("{".__eq__) else None))
+        raise ValueError("the fixture cannot read a query with an unclosed selection set")
+
+    def unread(entries):
+        return [key for key, _, readable, _, _ in entries if not readable]
+
+    def node_fields(entries):
+        fields = {}
+        for key, aliased, readable, _, sub in entries:
+            if not readable or aliased or key in fields:
+                raise ValueError(f"the fixture cannot read {key} in the selection of a review node")
+            fields[key] = None if sub is None else node_fields(sub)
+        return fields
+
+    opens = take_if("query".__eq__) and (take_if(is_name), take_if(is_arguments), take_if("{".__eq__))[-1]
+    if not opens:
+        raise ValueError("the fixture reads only a query keyword, an optional name, and one optional argument list before the first brace")
+    entries = selection_set()
+    if position != len(tokens):
+        raise ValueError(f"the fixture cannot read {tokens[position]} after the query's selection set")
+    # An argument such as a state filter or another PR number changes which reviews the query returns.
+    path = {"repository": "(owner: $owner, name: $name)", "pullRequest": "(number: $number)", "reviews": "(first: 100, after: $endCursor)", "nodes": None}
+    for path_key, path_arguments in path.items():
+        found = [sub for key, aliased, _, arguments, sub in entries if key == path_key and not aliased and arguments == path_arguments and sub is not None]
+        if unread(entries) or len(found) != 1 or sum(key == path_key for key, *_ in entries) != 1:
+            raise ValueError(f"the fixture cannot read {unread(entries) or path_key} beside the one unaliased {path_key} selection")
+        entries = found[0]
+    return node_fields(entries)
+
+
+def answer_selected(value, fields):
+    if isinstance(value, list):
+        return [answer_selected(item, fields) for item in value]
+    if isinstance(value, dict) != (fields is not None) and value is not None:
+        raise ValueError(f"the fixture cannot answer the selection {fields} of {value}")
+    return value if fields is None or value is None else {field: answer_selected(value[field], sub) for field, sub in fields.items()}
+
+
+def answered(query, reviews):
+    """Return the reviews with only the fields the query selects at each depth.
+
+    The fixture does not validate the query against GitHub's schema.
+    It tells an object from a scalar by the fixture value, so null, an empty list, and empty braces answer as they are.
+    """
+    return answer_selected(list(reviews), selected_review_fields(query))
+
+
+def review_edit_pages(*reviews):
+    return [{"data": {"repository": {"pullRequest": {"reviews": {"nodes": answered(merge_gate.REVIEW_EDITS_QUERY, reviews)}}}}}]
+
+
+def list_in_code_owner_query(raw, *reviews):
+    raw["code_owners"][0][0]["data"]["repository"]["pullRequest"]["reviews"]["nodes"] = answered(merge_gate.code_owners.QUERY, reviews)
+
+
 def raw_gh_output(rollup=ROLLUP):
     return {
         "pr": {
@@ -1359,10 +1466,7 @@ def raw_gh_output(rollup=ROLLUP):
             {"id": 2, "user": {"login": "bob", "type": "User"}, "author_association": "MEMBER", "state": "COMMENTED", "commit_id": OLD, "submitted_at": COMMENTED_AT, "body": "x"},
             {"id": 3, "user": {"login": "carol", "type": "User"}, "author_association": "MEMBER", "state": "COMMENTED", "commit_id": OLD, "submitted_at": COMMENTED_AT, "body": "x"},
         ],
-        "review_edits": [{"data": {"repository": {"pullRequest": {"reviews": {"nodes": [
-            {"databaseId": 1, "lastEditedAt": None},
-            {"databaseId": 2, "lastEditedAt": AFTER_APPROVAL},
-        ]}}}}}],
+        "review_edits": review_edit_pages(graphql_review(1), graphql_review(2, COMMENTED_AT, AFTER_APPROVAL, "bob")),
         "review_comments": [{"user": None, "created_at": LATER}],
         "issue_comments": [{"user": {"login": "posthog[bot]", "type": "Bot"}, "body": "x", "created_at": REQUESTED, "updated_at": LATER}],
         "timeline": [
@@ -1450,7 +1554,7 @@ class NormalizeTest(unittest.TestCase):
         for name, edited_at, edited, changed_at in rows:
             with self.subTest(case=name):
                 raw = raw_gh_output()
-                raw["review_edits"][0]["data"]["repository"]["pullRequest"]["reviews"]["nodes"][0]["lastEditedAt"] = edited_at
+                raw["review_edits"] = review_edit_pages(graphql_review(1, edited=edited_at))
                 approval = normalized(raw)["reviews"][0]
                 self.assertEqual((approval["body_edited"], approval["body_changed_at"]), (edited, changed_at))
 
@@ -1459,9 +1563,190 @@ class NormalizeTest(unittest.TestCase):
         raw["reviews"] = [{"id": 1, "user": {"login": "alice", "type": "User"}, "author_association": "MEMBER", "state": "APPROVED", "commit_id": HEAD, "submitted_at": LATER, "body": ""}]
         for edited_at, address_again in ((None, False), (LATER, True)):
             with self.subTest(edited_at=edited_at):
-                raw["review_edits"] = [{"data": {"repository": {"pullRequest": {"reviews": {"nodes": [{"databaseId": 1, "lastEditedAt": edited_at}]}}}}}]
+                raw["review_edits"] = review_edit_pages(graphql_review(1, edited=edited_at))
                 verdict = merge_gate.decide(normalized(raw), HEAD, ADDRESSED, False)
                 self.assertEqual((verdict["merge"], verdict["address_again"]), (not address_again, address_again), verdict["reasons"])
+
+    def test_gate_merges_only_when_rest_returned_every_submitted_review_graphql_lists(self):
+        edits, owners = "review_edits", "code-owner query"
+        rows = [
+            # name, REST's copy of review 42, the GraphQL lists that name it, its GraphQL submission time, --addressed-at, expected
+            ("GraphQL lists only the review REST returned", None, (), None, ADDRESSED, "merge"),
+            ("submitted after the pass", None, (edits,), LATER, ADDRESSED, "address again"),
+            ("submitted before the pass", None, (edits,), COMMENTED_AT, ADDRESSED, "refuse"),
+            ("submitted in the addressed second", None, (edits,), ADDRESSED, ADDRESSED, "refuse"),
+            ("pending draft without a submission time", None, (edits,), None, ADDRESSED, "merge"),
+            ("submitted after a pass that covers the listed review", None, (edits,), LATER, AFTER_APPROVAL, "refuse"),
+            ("REST returned it pending, submitted after the pass", "pending", (edits,), LATER, ADDRESSED, "address again"),
+            ("REST returned it pending, submitted before the pass", "pending", (edits,), COMMENTED_AT, ADDRESSED, "refuse"),
+            ("REST returned it pending, and only the code-owner query lists it submitted", "pending", (owners,), LATER, ADDRESSED, "address again"),
+            ("REST and both lists hold it pending", "pending", (edits, owners), None, ADDRESSED, "merge"),
+            ("only the code-owner query lists it, submitted after the pass", None, (owners,), LATER, ADDRESSED, "address again"),
+            ("only the code-owner query lists it, submitted before the pass", None, (owners,), COMMENTED_AT, ADDRESSED, "refuse"),
+            ("only the code-owner query lists it, pending", None, (owners,), None, ADDRESSED, "merge"),
+            ("both lists name it, submitted after the pass", None, (edits, owners), LATER, ADDRESSED, "address again"),
+            ("REST returned it submitted, and both lists name it", "submitted", (edits, owners), LATER, ADDRESSED, "merge"),
+            ("REST returned it submitted, and only the code-owner query lists it", "submitted", (owners,), LATER, ADDRESSED, "merge"),
+        ]
+        for name, rest_copy, lists, submitted_at, addressed, expected in rows:
+            with self.subTest(case=name):
+                raw = mergeable_raw()
+                if rest_copy:
+                    copy = {"id": 42, "user": {"login": "bob", "type": "User"}, "author_association": "MEMBER", "state": "PENDING", "commit_id": HEAD, "body": ""}
+                    if rest_copy == "submitted":
+                        copy.update(state="APPROVED", submitted_at=submitted_at)
+                    raw["reviews"].append(copy)
+                listed = [graphql_review(1), graphql_review(42, submitted_at, login="bob")]
+                raw["review_edits"] = review_edit_pages(*(listed if edits in lists else listed[:1]))
+                list_in_code_owner_query(raw, *(listed if owners in lists else listed[:1]))
+                verdict = merge_gate.decide(normalized(raw), HEAD, addressed, False)
+                reasons = " | ".join(verdict["reasons"])
+                self.assertEqual((verdict["merge"], verdict["address_again"]), (expected == "merge", expected == "address again"), reasons)
+                self.assertFalse(verdict["manual_merge"], reasons)
+                if expected == "merge":
+                    self.assertEqual(verdict["reasons"], [])
+                else:
+                    suffix = ", after reviews were addressed" if expected == "address again" else ""
+                    self.assertEqual(verdict["reasons"], [f"the gate did not read a review submitted at {submitted_at}{suffix}"])
+
+    def test_submitted_review_that_only_graphql_lists_refuses_without_an_addressed_time(self):
+        for lists_it in ("review_edits", "code-owner query"):
+            with self.subTest(lists_it=lists_it):
+                raw = mergeable_raw()
+                listed = [graphql_review(1), graphql_review(42, login="bob")]
+                if lists_it == "review_edits":
+                    raw["review_edits"] = review_edit_pages(*listed)
+                else:
+                    list_in_code_owner_query(raw, *listed)
+                verdict = merge_gate.decide(normalized(raw), HEAD, None, False)
+                self.assertFalse(verdict["merge"])
+                self.assertIn(f"the gate did not read a review submitted at {LATER}", verdict["reasons"])
+
+    def test_review_without_a_graphql_id_counts_as_unread(self):
+        raw = mergeable_raw()
+        raw["review_edits"] = review_edit_pages(graphql_review(1), graphql_review(None))
+        verdict = merge_gate.decide(normalized(raw), HEAD, ADDRESSED, False)
+        self.assertEqual((verdict["merge"], verdict["address_again"]), (False, True), verdict["reasons"])
+
+    def test_listed_review_is_read_only_when_rest_returned_its_id(self):
+        edits, owners = "review_edits", "code-owner query"
+        absent = object()
+        null_early, null_late = graphql_review(None, COMMENTED_AT, login="bob"), graphql_review(None, LATER, login="bob")
+        rows = [
+            # name, id of REST's submitted review, reviews listed beside review 1, the lists that name them, expected unread submission times, or KeyError when the read fails
+            ("REST and GraphQL both return a null id", None, [graphql_review(None)], (edits,), [LATER]),
+            ("REST returns no id, and GraphQL a null id", absent, [graphql_review(None)], (edits,), KeyError),
+            ("REST returns a null id, and GraphQL lists a second null id", None, [null_early, null_late], (edits,), [LATER, COMMENTED_AT]),
+            ("REST returns a null id, and the code-owner query lists a null id", None, [null_late], (owners,), [LATER]),
+            ("two null ids, the later one listed first", 1, [null_late, null_early], (edits,), [LATER, COMMENTED_AT]),
+            ("two null ids, the later one listed last", 1, [null_early, null_late], (edits,), [COMMENTED_AT, LATER]),
+            ("two null ids in the code-owner query, the later one listed first", 1, [null_late, null_early], (owners,), [LATER, COMMENTED_AT]),
+            ("one null id that both lists name", 1, [null_late], (edits, owners), [LATER]),
+            ("two unread ids, the later one listed first", 1, [graphql_review(42, login="bob"), graphql_review(43, COMMENTED_AT, login="bob")], (edits,), [LATER, COMMENTED_AT]),
+            ("two unread ids submitted in one second", 1, [graphql_review(42, login="bob"), graphql_review(43, login="bob")], (edits, owners), [LATER]),
+            ("a pending review with a null id", 1, [graphql_review(None, None, login="bob")], (edits, owners), []),
+        ]
+        for name, rest_id, extra, lists, expected in rows:
+            with self.subTest(case=name):
+                raw = mergeable_raw()
+                if rest_id is absent:
+                    del raw["reviews"][0]["id"]
+                else:
+                    raw["reviews"][0]["id"] = rest_id
+                first = graphql_review(1 if rest_id == 1 else None)
+                raw["review_edits"] = review_edit_pages(first, *(extra if edits in lists else ()))
+                list_in_code_owner_query(raw, first, *(extra if owners in lists else ()))
+                if expected is KeyError:
+                    self.assertRaises(KeyError, normalized, raw)
+                    continue
+                data = normalized(raw)
+                self.assertEqual(data["unread_reviews"], expected)
+                verdict = merge_gate.decide(data, HEAD, ADDRESSED, False)
+                self.assertEqual((verdict["merge"], verdict["address_again"]), (not expected, LATER in expected), verdict["reasons"])
+
+    def test_listed_review_without_a_field_the_gate_reads_fails_the_read(self):
+        for lists_it in ("review_edits", "code-owner query"):
+            for submitted_at, missing_from in ((None, 42), (LATER, 42), (LATER, 1)):
+                for field in ("databaseId", "submittedAt"):
+                    with self.subTest(lists_it=lists_it, submitted_at=submitted_at, missing_from=missing_from, field=field):
+                        raw = mergeable_raw()
+                        listed = [graphql_review(1), graphql_review(42, submitted_at, login="bob")]
+                        if lists_it == "review_edits":
+                            raw["review_edits"] = review_edit_pages(*listed)
+                            nodes = raw["review_edits"][0]["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
+                        else:
+                            list_in_code_owner_query(raw, *listed)
+                            nodes = raw["code_owners"][0][0]["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
+                        del nodes[0 if missing_from == 1 else -1][field]
+                        with self.assertRaises(KeyError):
+                            normalized(raw)
+
+    def test_fixture_answers_only_what_a_review_query_selects_at_each_depth(self):
+        no_teams = graphql_review(7)
+        review = {**no_teams, "onBehalfOf": {"nodes": [{"__typename": "Team", "combinedSlug": "PostHog/hogql"}]}}
+        author, teams = {"login": "alice"}, {"nodes": [{"combinedSlug": "PostHog/hogql"}]}
+        owner_node = {"databaseId": 7, "submittedAt": LATER, "author": author, "onBehalfOf": teams}
+        edits_query, owners_query = merge_gate.REVIEW_EDITS_QUERY, merge_gate.code_owners.QUERY
+        rows = [
+            # name, query, text to replace, its replacement, fixture review, expected node or ValueError
+            ("review_edits as written", edits_query, "", "", review, {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
+            ("the code-owner query as written", owners_query, "", "", review, owner_node),
+            ("the author's login replaced", owners_query, "author { login }", "author { __typename }", review, {**owner_node, "author": {"__typename": "User"}}),
+            ("the author's login beside its type", owners_query, "author { login }", "author { __typename login }", review, {**owner_node, "author": {"__typename": "User", "login": "alice"}}),
+            ("the author dropped", owners_query, "author { login } ", "", review, {key: value for key, value in owner_node.items() if key != "author"}),
+            ("the team slug dropped", owners_query, "nodes { combinedSlug }", "nodes { __typename }", review, {**owner_node, "onBehalfOf": {"nodes": [{"__typename": "Team"}]}}),
+            ("the author without subfields", owners_query, "author { login }", "author", review, ValueError),
+            ("the teams without subfields", owners_query, "nodes { combinedSlug }", "nodes", review, ValueError),
+            ("a scalar with subfields", owners_query, "submittedAt", "submittedAt { login }", review, ValueError),
+            ("an alias that names another fixture field", owners_query, "author { login }", "author { login: __typename }", review, ValueError),
+            ("an alias that names no fixture field", owners_query, "author { login }", "author { who: login }", review, ValueError),
+            ("an alias of a node field", edits_query, "lastEditedAt", "submittedAt: lastEditedAt", review, ValueError),
+            ("an object selected twice with different subfields", owners_query, "author { login }", "author { login } author { __typename }", review, ValueError),
+            ("a scalar selected twice", edits_query, "lastEditedAt", "lastEditedAt lastEditedAt", review, ValueError),
+            ("a field with two selection sets", owners_query, "author { login }", "author { login } { __typename }", review, ValueError),
+            ("a fragment spread", owners_query, "author { login }", "author { ...AuthorFields }", review, ValueError),
+            ("an inline fragment", owners_query, "author { login }", "author { ... on User { login } }", review, ValueError),
+            ("a directive on an object", owners_query, "author { login }", "author @skip(if: true) { login }", review, ValueError),
+            ("a directive on a scalar", edits_query, "lastEditedAt", "lastEditedAt @include(if: true)", review, ValueError),
+            ("a closing brace without its opening brace", owners_query, "author { login }", "author } login", review, ValueError),
+            ("a closing brace before a field", edits_query, "submittedAt", "} submittedAt", review, ValueError),
+            ("a stray closing parenthesis", edits_query, "lastEditedAt", "lastEditedAt )", review, ValueError),
+            ("a stray opening parenthesis", edits_query, "lastEditedAt", "lastEditedAt (", review, ValueError),
+            ("an unclosed argument list", owners_query, "author { login }", "author(x { login }", review, ValueError),
+            ("two argument lists", owners_query, "author { login }", "author(a: 1)(b: 2) { login }", review, ValueError),
+            ("an argument list before any field", edits_query, "databaseId", "(a: 1) databaseId", review, ValueError),
+            ("fields separated by commas", edits_query, "databaseId lastEditedAt submittedAt", "databaseId, lastEditedAt, submittedAt", review, {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
+            ("an opening brace without its closing brace", owners_query, "author { login }", "author { login", review, ValueError),
+            # The fixture answers only what the query selects under the response keys repository > pullRequest > reviews > nodes.
+            ("an aliased larger connection before the reviews", edits_query, "      reviews(", "      other: reviews(first: 100, after: $endCursor) {\n        nodes { databaseId lastEditedAt submittedAt author { login } }\n      }\n      reviews(", review, {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
+            ("an aliased larger nodes before the nodes", edits_query, "nodes { databaseId lastEditedAt submittedAt }", "other:\n          nodes { databaseId lastEditedAt submittedAt }\n        nodes { databaseId }", review, {"databaseId": 7}),
+            ("an alias of the pull request", edits_query, "pullRequest(", "pr: pullRequest(", review, ValueError),
+            ("a fragment before the operation", edits_query, "\nquery(", "\nfragment F on PullRequestReview { databaseId }\nquery(", review, ValueError),
+            ("a second operation after the query", edits_query, "  }\n}\n", "  }\n}\nquery Other { viewer { login } }\n", review, ValueError),
+            ("a directive on a path field", edits_query, "after: $endCursor) {", "after: $endCursor) @include(if: true) {", review, ValueError),
+            ("unbalanced arguments", edits_query, "databaseId", "databaseId(()", review, ValueError),
+            ("a string argument that holds a brace, a quote, and a parenthesis", owners_query, "onBehalfOf(first: 20)", 'onBehalfOf(first: 20, query: "a{\\")b")', review, owner_node),
+            ("a comment that hides a closing parenthesis", edits_query, "nodes { databaseId lastEditedAt submittedAt }", "nodes { databaseId(x: 1 # ) lastEditedAt submittedAt (\n) }", review, ValueError),
+            ("a comment in a sibling that hides a brace", edits_query, "nodes { databaseId lastEditedAt submittedAt }", "nodes { databaseId lastEditedAt submittedAt } # {\n}", review, ValueError),
+            ("a state filter on the reviews connection", edits_query, "reviews(first: 100,", "reviews(states: [PENDING], first: 100,", review, ValueError),
+            ("a state filter on the code-owner reviews connection", owners_query, "reviews(first: 100,", "reviews(states: [PENDING], first: 100,", review, ValueError),
+            ("another pull request", edits_query, "pullRequest(number: $number)", "pullRequest(number: 1)", review, ValueError),
+            ("the reviews connection without arguments", edits_query, "reviews(first: 100, after: $endCursor)", "reviews", review, ValueError),
+            ("a block string argument", edits_query, "nodes { databaseId lastEditedAt submittedAt }", 'nodes { databaseId(q: """a"b) lastEditedAt submittedAt (c"d""") }', review, ValueError),
+            # These selections answer a value that holds no fixture data, so nothing unselected reaches the gate.
+            ("an empty team list without subfields", owners_query, "nodes { combinedSlug }", "nodes", no_teams, {**owner_node, "onBehalfOf": {"nodes": []}}),
+            ("a null author without subfields", owners_query, "author { login }", "author", {**review, "author": None}, {**owner_node, "author": None}),
+            ("a null scalar with subfields", edits_query, "lastEditedAt", "lastEditedAt { id }", review, {"databaseId": 7, "lastEditedAt": None, "submittedAt": LATER}),
+            ("an author with empty braces", owners_query, "author { login }", "author {}", review, {**owner_node, "author": {}}),
+        ]
+        for name, query, old, new, fixture, expected in rows:
+            with self.subTest(case=name):
+                self.assertIn(old, query)
+                changed = query.replace(old, new)
+                if isinstance(expected, dict):
+                    self.assertEqual(answered(changed, [fixture]), [expected])
+                else:
+                    self.assertRaises(expected, answered, changed, [fixture])
 
     def test_code_owner_request_without_a_rule_requiring_it_is_not_a_code_owner(self):
         data = normalized(mergeable_raw())
@@ -1654,6 +1939,7 @@ class NormalizeTest(unittest.TestCase):
 def mergeable_raw(rollup=ROLLUP[:2]):
     raw = raw_gh_output(rollup)
     raw["reviews"] = raw["reviews"][:1]
+    raw["review_edits"] = review_edit_pages(graphql_review(1))
     raw["threads"] = []
     raw["timeline"] = []
     raw["review_comments"] = []
@@ -1740,6 +2026,31 @@ class MainTest(unittest.TestCase):
         verdict = json.loads(out.getvalue())
         self.assertEqual(code, 3, verdict)
         self.assertTrue(any(VERIA_REASON in reason for reason in verdict["reasons"]), verdict["reasons"])
+
+    def test_review_query_that_drops_a_field_the_gate_reads_fails_the_read(self):
+        rows = [
+            ("neither query drops a field", merge_gate, "REVIEW_EDITS_QUERY", "", 3),
+            ("review_edits drops databaseId", merge_gate, "REVIEW_EDITS_QUERY", "databaseId", 1),
+            ("review_edits drops lastEditedAt", merge_gate, "REVIEW_EDITS_QUERY", "lastEditedAt", 1),
+            ("review_edits drops submittedAt", merge_gate, "REVIEW_EDITS_QUERY", "submittedAt", 1),
+            ("the code-owner query drops databaseId", merge_gate.code_owners, "QUERY", "databaseId", 1),
+            ("the code-owner query drops submittedAt", merge_gate.code_owners, "QUERY", "submittedAt", 1),
+        ]
+        for name, module, constant, field, exit_code in rows:
+            with self.subTest(case=name):
+                query = getattr(module, constant)
+                self.assertTrue(not field or re.search(rf"\b{field}\b", query), f"{constant} does not select {field}")
+                with mock.patch.object(module, constant, re.sub(rf"\b{field} ", "", query) if field else query):
+                    raw = mergeable_raw()
+                    listed = [graphql_review(1), graphql_review(42, login="bob")]
+                    raw["review_edits"] = review_edit_pages(*listed)
+                    list_in_code_owner_query(raw, *listed)
+                code, verdict = self.run_main(["--head", HEAD], [raw])
+                self.assertEqual(code, exit_code, verdict)
+                if exit_code == 1:
+                    self.assertEqual(verdict, {"merge": False, "error": repr(field)})
+                else:
+                    self.assertIn(f"the gate did not read a review submitted at {LATER}", verdict["reasons"])
 
     def test_fetch_failure_exits_1(self):
         code, verdict = self.run_main(["--head", HEAD], error="gh pr view failed")
@@ -1952,26 +2263,34 @@ class MainVeriaTest(FakeGhTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["veria"]["state"], "pending")
 
-    def test_veria_completion_is_read_before_the_reviews_and_review_comments(self):
+    def fetch_calls(self, pr_view):
+        """Run fetch() and return the gh calls it made, in order, and a lookup of the first call holding a fragment."""
         calls = []
 
         def recording_gh_json(*args):
             joined = " ".join(args)
             calls.append(joined)
             if args[:2] == ("pr", "view"):
-                return {"url": "https://github.com/haacked/dotfiles/pull/7", "statusCheckRollup": []}
+                return pr_view
             if "veriaSuites" in joined:
                 return {"data": {"repository": RUNNING}}
             return []
 
-        def position(fragment):
-            return next(index for index, call in enumerate(calls) if fragment in call)
-
         with mock.patch.object(merge_gate, "gh_json", recording_gh_json):
             merge_gate.fetch(None)
+        return calls, lambda fragment: next(index for index, call in enumerate(calls) if fragment in call)
+
+    def test_veria_completion_is_read_before_the_reviews_and_review_comments(self):
+        calls, position = self.fetch_calls({"url": "https://github.com/haacked/dotfiles/pull/7", "statusCheckRollup": []})
         completion = max(position("veriaSuites"), position("issues/7/comments"))
         feedback = min(position("pulls/7/reviews"), position("pulls/7/comments"), position("reviewThreads"))
         self.assertLess(completion, feedback, calls)
+
+    def test_rest_reviews_are_read_before_both_graphql_review_lists(self):
+        calls, position = self.fetch_calls({"url": "https://github.com/PostHog/posthog/pull/7", "baseRefName": "master", "statusCheckRollup": []})
+        rest = position("pulls/7/reviews")
+        self.assertLess(rest, position("lastEditedAt"), calls)
+        self.assertLess(rest, position("onBehalfOf"), calls)
 
     def test_pending_reviews_jq_runs_once_per_gate_run(self):
         world = gh_world(RUNNING, [veria_comment(veria_line("In progress"))], [CI_PASSED, VERIA_NODE])

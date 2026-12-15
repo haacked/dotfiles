@@ -35,6 +35,7 @@ State lives in `~/.local/state/babysit-prs/state.json`, keyed by PR URL:
 ```json
 {
   "https://github.com/PostHog/posthog/pull/123": {
+    "state_version": 2,
     "updated_at": "2026-06-09T17:05:00Z",
     "head_sha": "abc123",
     "ci_conclusion": "success",
@@ -48,6 +49,8 @@ State lives in `~/.local/state/babysit-prs/state.json`, keyed by PR URL:
 A PR is **quiet** (skip it) when its current head SHA matches `head_sha`, its CI conclusion is unchanged and not failing, its queue state is unchanged and settled, and it has no new comments as Step 2's **New comments** rule defines them. Anything else makes it **active**.
 
 `updated_at` is a cheap pre-filter, but only when both stored verdicts are settled: `ci_conclusion` is terminal-good (`success` or `skipped`), and `queue_state` is `no_queue` or `not_enqueued`. Everything else can change without the PR changing. Completing check runs don't bump `updatedAt`, so a pending or failing `ci_conclusion` still needs the per-PR fetch. Neither does the queue, which tests on a branch of its own: an attempt can start, fail, and drop the PR without touching it, so `testing` and `blocked` always fetch until the queue lets go. An absent key is never settled — a state file written before this skill tracked the queue has no `queue_state`, so each of its PRs fetches once and backfills.
+
+The pre-filter also needs the entry's `state_version` to be `2`. A sweep that writes `state_version` `2` read inline comments, review bodies, and conversation comments before it stored `updated_at`. An entry with no `state_version` comes from a sweep that read only inline comments, so its `updated_at` can match a PR whose review body or conversation comment no sweep has read. Its PR fetches once, whatever its `updated_at` and verdicts say, and Step 5 writes `state_version` `2` with the other keys.
 
 For a PR this sweep fetched, Step 5 writes the search's `updatedAt` as `updated_at` only when every read in Step 2's fetch block succeeded and `last_comment_at` is at or after every comment Step 2 counted as new. Otherwise it writes `updated_at` as `null`. An absent `last_comment_at` is behind every comment. A `null` never matches the search's `updatedAt`, so the next sweep fetches the PR. Keeping the old `updated_at` does not force that fetch: whatever made this sweep fetch the PR, such as a pending check, a held queue, or a sibling PR's queue, may have left a stored `updated_at` that already matches. A PR the pre-filter marked quiet keeps its stored `updated_at`, which matches the search's.
 
@@ -70,7 +73,7 @@ If `--owner` was given, add `--owner <org>` to the search. Sort by `updatedAt` d
 
 ### Step 2: Classify Each PR
 
-If a PR's `updatedAt` from Step 1 matches the state file's `updated_at` AND both its stored verdicts are settled (see **State**), mark it quiet without any further calls; on an all-quiet sweep, the search query is the only API call made. One exception to the silence, not to the skipped fetch: a PR whose stored `ready_to_enqueue` is `true` still gets its summary row, rebuilt from the state file.
+If a PR's `updatedAt` from Step 1 matches the state file's `updated_at` AND both its stored verdicts are settled AND its stored `state_version` is `2` (see **State**), mark it quiet without any further calls; on an all-quiet sweep, the search query is the only API call made. One exception to the silence, not to the skipped fetch: a PR whose stored `ready_to_enqueue` is `true` still gets its summary row, rebuilt from the state file.
 
 For the remaining PRs, fetch the facts needed to compare against state:
 
@@ -163,7 +166,7 @@ If a dispatch fails twice for the same PR, record the failure in the summary and
 
 ### Step 5: Update State and Summarize
 
-After handling (or skipping) each PR, write its `updated_at` as **State** defines it. For a PR Step 2 reported as unread, write nothing else. For any other PR, also write its current `head_sha`, `ci_conclusion`, `queue_state`, `ready_to_enqueue`, and `last_comment_at` back to the state file. Also write `last_auto_requeue` when this sweep posted a re-enqueue, and `last_conflict_fix` when it dispatched a conflict fix (carrying an existing value forward when it didn't: dropping it re-arms the dispatch guard). Then drop any state keys not present in the Step 1 search results so closed and merged PRs don't accumulate (skip this entirely under `--dry-run`).
+After handling (or skipping) each PR, write its `updated_at` as **State** defines it. For a PR Step 2 reported as unread, write nothing else. For any other PR, also write `state_version` as `2` and its current `head_sha`, `ci_conclusion`, `queue_state`, `ready_to_enqueue`, and `last_comment_at` back to the state file. Also write `last_auto_requeue` when this sweep posted a re-enqueue, and `last_conflict_fix` when it dispatched a conflict fix (carrying an existing value forward when it didn't: dropping it re-arms the dispatch guard). Then drop any state keys not present in the Step 1 search results so closed and merged PRs don't accumulate (skip this entirely under `--dry-run`).
 
 Only values you actually fetched this sweep overwrite state, apart from a `null` `updated_at` that **State** requires. A PR the pre-filter marked quiet had no fetch, so its stored verdicts carry over verbatim. Writing a null or a fresh `false` over one you didn't re-derive is how a ready-to-enqueue row goes silent a sweep later. On a PR you fetched and read, every verdict is re-derived, `ready_to_enqueue` included: set it to `false` the moment the PR stops qualifying, or a withdrawn approval leaves the summary recommending `/trunk merge` forever. Store `queue_state` as the literal `QUEUE.state`, or `unknown` when there was none to read, so the next sweep re-fetches rather than treating an unread queue as settled.
 
