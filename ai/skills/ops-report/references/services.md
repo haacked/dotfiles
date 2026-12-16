@@ -1,14 +1,15 @@
 # Service Registry
 
-The ops-report skill reports only on a service with a `## <service>` heading here, and `bin/ops-report-run` refuses to start for a slug without one. Every query, metric selector, log label, and dashboard link the report uses comes from the service's entry. A service slug does not always match its Grafana dashboard titles, its Envoy cluster, or its Loki labels, so the skill never searches for them. Names and UIDs are the same in US and EU.
+The ops-report skill reports only on a service with a `## <service>` heading here, and `bin/ops-report-run` refuses to start for a slug without one. Every query, metric selector, log label, and dashboard link the report uses comes from the service's entry. A service slug does not always match its Grafana dashboard titles, its Envoy cluster, or its logs service name, so the skill never searches for them. Names and UIDs are the same in US and EU.
 
 ## Fields
 
 - **Dashboards:** UIDs that Step 7 links to from the report. The report reads no queries from them.
-- **Envoy cluster:** the `envoy_cluster_name` label on `envoy_cluster_upstream_rq` and `envoy_cluster_upstream_rq_time_bucket`. The same string is the `upstream_cluster` label on `{app="contour"}` access logs.
+- **Envoy cluster:** the `envoy_cluster_name` label on `envoy_cluster_upstream_rq` and `envoy_cluster_upstream_rq_time_bucket`. The same string is the `upstream_cluster` resource attribute on the `contour` service's access logs in PostHog Logs.
 - **Namespace / container:** the Kubernetes labels for restarts, CPU, memory, and HPA queries.
-- **Loki app:** the `app` label for application logs.
-- **Worker keyword:** the `|= "..."` line filter for `{app="posthog-worker-django"}` logs in Step 8.
+- **Logs service:** the `service_name` of the application's logs in PostHog Logs.
+- **Log message key:** the log attribute that holds the message text. Step 8 groups warnings and errors by it.
+- **Worker keyword:** the text that Step 8 requires in the body of a `posthog-worker-django` log line.
 - **Liveness series:** one query per metric source, such as Envoy, the application, Kubernetes, or Celery. An empty result means that source, or its scrape, is down. Step 6 reads these before it reports a counter from that source as 0.
 - **Capacity checks:** the sections of `capacity-checks.md` that Step 5b runs.
 - **Key queries:** the Step 5 queries for each metric category. Each was checked to return a series in both regions on a healthy day, except a sparse error counter, which returns nothing until its first increment. The `[5m]` ranges match the day step. For a week report, change them to `[30m]`, and for a month report to `[2h]`, the same values Step 5 uses for `$__rate_interval`. A query with a `[{window_hours}h]` range is a window total: run it as an instant query at `{window_end}`. A range query would evaluate the full lookback at every step, so its early points would read the previous window.
@@ -20,7 +21,8 @@ The Rust `/flags` evaluation service.
 - **Dashboards:** `feature-flags-general` (Feature Flags - General), `feature-flags-performance`, `feature-flags-cache`, `feature-flags-pods`
 - **Envoy cluster:** `feature-flags_feature-flags_3001`
 - **Namespace / container:** `feature-flags` / `feature-flags`. The HPAs are `keda-hpa-feature-flags-1a`, `-1b`, and `-1c`, one per zone.
-- **Loki app:** `feature-flags`
+- **Logs service:** `feature-flags`
+- **Log message key:** `fields.message`
 - **Worker keyword:** `feature_flags`
 - **Liveness series:**
   - Envoy and Kubernetes: `sum(rate(envoy_cluster_upstream_rq{envoy_cluster_name="feature-flags_feature-flags_3001"}[5m]))`
@@ -128,7 +130,8 @@ The Rust service behind `/flags/definitions` and `/api/feature_flag/local_evalua
 - **Dashboards:** `dcfcxexi6vn4zkf` (Feature Flags - Definitions), `feature-flags-self-heal` (Feature Flags - Definitions Self-Heal)
 - **Envoy cluster:** `feature-flags-definitions_feature-flags-definitions_3001`
 - **Namespace / container:** `feature-flags-definitions` / `feature-flags-definitions`. The HPAs are `keda-hpa-feature-flags-definitions-1a`, `-1b`, and `-1c`, one per zone, with 8 max replicas each.
-- **Loki app:** `feature-flags-definitions`. The `level` field is in the JSON body, not a stream label. The app logs about 114M lines a day in the US, so a week or month scan runs one query per day.
+- **Logs service:** `feature-flags-definitions`
+- **Log message key:** `fields.message`
 - **Worker keyword:** `flag_definitions`. It matches the `drain_flag_definitions_rebuild_requests` Celery task.
 - **Liveness series:**
   - Envoy: `sum(rate(envoy_cluster_upstream_rq{envoy_cluster_name="feature-flags-definitions_feature-flags-definitions_3001"}[5m]))`

@@ -94,7 +94,7 @@ Subagents live in [`ai/agents/`](ai/agents). Claude uses the Markdown definition
 | [`bug-root-cause-analyzer`](ai/agents/bug-root-cause-analyzer.md) | Failing tests, intermittent bugs, or environment-specific defects that need a systematic investigation. |
 | [`code-reviewer`](ai/agents/code-reviewer.md) | Pre-commit correctness, security, and guideline review (use the `simplify` skill for readability). |
 | [`implementation-planner`](ai/agents/implementation-planner.md) | Break down complex features into staged technical plans before writing code. |
-| [`investigator`](ai/agents/investigator.md) | Investigate a single operational hypothesis using Grafana, Prometheus, Loki, and PostHog data. Spawn in parallel for multi-hypothesis incident reviews. |
+| [`investigator`](ai/agents/investigator.md) | Investigate a single operational hypothesis using Grafana, Prometheus, PostHog Logs, and PostHog data. Spawn in parallel for multi-hypothesis incident reviews. |
 | [`ops-reporter`](ai/agents/ops-reporter.md) | Runs the `ops-report` skill, which forks into it. It and `investigator` start the Grafana MCP servers for their own run, so other sessions don't start them. |
 | [`prompt-optimizer`](ai/agents/prompt-optimizer.md) | Refine system prompts that aren't producing the output you want. |
 | [`test-plan-runner`](ai/agents/test-plan-runner.md) | Runs a saved test plan in a visible Chrome against a PostHog dev stack and returns a verdict and screenshot per item. The `go` skill's Test plan step dispatches it, and its Chrome DevTools MCP server starts only for that run. |
