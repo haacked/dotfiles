@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# remote-control-server - Keep the Claude Code Remote Control server running in a tmux session.
+#
+# Usage: remote-control-server [install|uninstall]
+#
+# With no command, it starts the server in a detached tmux session unless that session already exists.
+# It then waits until the session ends, so launchd sees the job running for as long as the server runs.
+# The com.haacked.remote-control LaunchAgent runs it at login and runs it again when it exits.
+#
+# install links the agent's plist into ~/Library/LaunchAgents and loads it, unloading an already loaded copy first.
+# uninstall unloads the agent and removes the link.
+
+set -euo pipefail
+
+PROG=$(basename "$0")
+SESSION=${REMOTE_CONTROL_SESSION:-rc}
+# launchd starts jobs with a minimal PATH, so the executables have absolute paths.
+TMUX_BIN=${REMOTE_CONTROL_TMUX:-/opt/homebrew/bin/tmux}
+CAFFEINATE=${REMOTE_CONTROL_CAFFEINATE:-/usr/bin/caffeinate}
+CLAUDE=${REMOTE_CONTROL_CLAUDE:-$HOME/.local/bin/claude}
+POLL_SECONDS=${REMOTE_CONTROL_POLL_SECONDS:-30}
+WORKDIR="$HOME/.dotfiles"
+
+LAUNCHCTL=${LAUNCHCTL:-launchctl}
+LAUNCH_AGENTS=${LAUNCH_AGENTS:-$HOME/Library/LaunchAgents}
+LABEL=com.haacked.remote-control
+PLIST_SOURCE="$HOME/.dotfiles/macos/LaunchAgents/$LABEL.plist"
+PLIST_DEST="$LAUNCH_AGENTS/$LABEL.plist"
+DOMAIN="gui/$(id -u)"
+
+# The = prefix makes tmux match the session name exactly. Without it, rc would also match a session named rc-test.
+has_session() {
+  "$TMUX_BIN" has-session -t "=$SESSION" 2>/dev/null
+}
+
+cmd_run() {
+  if has_session; then
+    echo "$(date '+%F %T') tmux session $SESSION is already running."
+  else
+    echo "$(date '+%F %T') Starting Remote Control in tmux session $SESSION."
+    "$TMUX_BIN" new-session -d -s "$SESSION" -c "$WORKDIR" \
+      "$CAFFEINATE" -i "$CLAUDE" remote-control --name dotfiles --spawn=same-dir
+  fi
+  while has_session; do
+    sleep "$POLL_SECONDS"
+  done
+  echo "$(date '+%F %T') tmux session $SESSION ended."
+}
+
+unload_agent() {
+  if "$LAUNCHCTL" print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+    "$LAUNCHCTL" bootout "$DOMAIN/$LABEL"
+  fi
+}
+
+cmd_install() {
+  if [[ ! -f "$PLIST_SOURCE" ]]; then
+    echo "error: $PLIST_SOURCE does not exist" >&2
+    exit 1
+  fi
+  mkdir -p "$LAUNCH_AGENTS"
+  if [[ -e "$PLIST_DEST" && ! -L "$PLIST_DEST" ]]; then
+    echo "error: $PLIST_DEST is a regular file. Remove it first." >&2
+    exit 1
+  fi
+  ln -sfn "$PLIST_SOURCE" "$PLIST_DEST"
+  unload_agent
+  "$LAUNCHCTL" bootstrap "$DOMAIN" "$PLIST_DEST"
+  echo "Loaded $LABEL. It keeps tmux session $SESSION running Remote Control."
+}
+
+cmd_uninstall() {
+  unload_agent
+  if [[ -L "$PLIST_DEST" ]]; then
+    rm "$PLIST_DEST"
+  fi
+  echo "Unloaded $LABEL."
+}
+
+case "${1:-}" in
+  "") cmd_run ;;
+  install) cmd_install ;;
+  uninstall) cmd_uninstall ;;
+  -h|--help|help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)
+    echo "Usage: $PROG [install|uninstall]" >&2
+    exit 64
+    ;;
+esac

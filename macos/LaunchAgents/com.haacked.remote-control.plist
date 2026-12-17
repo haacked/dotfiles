@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.haacked.remote-control</string>
+
+    <!--
+        Install with `remote-control-server install`, which script/bootstrap runs.
+        The zsh login shell gives the job the PATH that .zshenv sets. A tmux
+        server that this job starts keeps that environment, so the sessions
+        Remote Control spawns can find Homebrew's tools. StandardOutPath does
+        not expand $HOME, so the shell redirects the output to the log.
+    -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-lc</string>
+        <string><![CDATA[
+exec "$HOME/.dotfiles/bin/remote-control-server" >> "$HOME/Library/Logs/remote-control.log" 2>&1
+]]></string>
+    </array>
+
+    <!--
+        The job runs for as long as the tmux session does. The server exits
+        after about 10 minutes offline, which ends the session and the job,
+        and launchd then runs the job again. ThrottleInterval keeps a server
+        that fails at startup from restarting more than once every 60 seconds.
+    -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

@@ -156,6 +156,7 @@ These scripts run pull request reviews through Claude Code or Codex. The `review
 | [`claude-sessions`](bin/claude-sessions) | List live Claude sessions and background agents with status, waiting prompt, branch, PR status, the PRs each one waits on, and signing state. `--json` adds each transcript's tail. `--plan` and `--render` group the sessions and print the markdown for `/sessions`. |
 | [`claude-session-tokens`](bin/claude-session-tokens) | Read token usage from the current Claude Code session JSONL. |
 | [`claude-memory-history`](bin/claude-memory-history) | Keep a local Git history, with no remote, of the memory folders under `~/.claude/projects`. `install` creates the repository and loads a LaunchAgent that commits changed memory every hour. See [`ai/README.md`](ai/README.md#memory-history). |
+| [`remote-control-server`](bin/remote-control-server) | Keep the Claude Code Remote Control server running in the tmux session `rc` in `~/.dotfiles`. The `com.haacked.remote-control` LaunchAgent runs it at login and again when it exits. `script/bootstrap` runs `remote-control-server install` to load the agent. Logs go to `~/Library/Logs/remote-control.log`. |
 | [`token-count`](bin/token-count) | Count tokens in a text file using `tiktoken` (cl100k_base) via uv's inline script deps. |
 
 ### Shell, git, and OS configuration
