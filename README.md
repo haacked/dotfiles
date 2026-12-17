@@ -158,6 +158,15 @@ These scripts run pull request reviews through Claude Code or Codex. The `review
 | [`claude-memory-history`](bin/claude-memory-history) | Keep a local Git history, with no remote, of the memory folders under `~/.claude/projects`. `install` creates the repository and loads a LaunchAgent that commits changed memory every hour. See [`ai/README.md`](ai/README.md#memory-history). |
 | [`token-count`](bin/token-count) | Count tokens in a text file using `tiktoken` (cl100k_base) via uv's inline script deps. |
 
+#### Daily email brief
+
+The `daily-brief` LaunchAgent runs at 05:30. It reads Gmail through the claude.ai Gmail connector, which only the `~/.claude-max` login has, and writes `life-admin/Daily Brief YYYY-MM-DD.md` in the Personal vault. The session can call only the Gmail read tools. When the Mac sleeps through 05:30, launchd runs the job on wake, and the job exits without running if that wake falls between 08:00 and 17:59.
+
+| Script | Purpose |
+| ------ | ------- |
+| [`daily-brief-run`](bin/daily-brief-run) | Write today's brief. A failed run keeps any earlier note for the day, and a second good run replaces it. `--scheduled` skips work hours. |
+| [`daily-brief-service.sh`](bin/daily-brief-service.sh) | Manage the `daily-brief` macOS LaunchAgent (install, start, stop, logs, run). |
+
 ### Shell, git, and OS configuration
 
 | Path | What's in it |
