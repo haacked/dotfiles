@@ -1,19 +1,19 @@
 ---
 name: ops-report
-description: Generate a 24-hour operational health report for a PostHog service listed in references/services.md by running its Prometheus and Loki queries through Grafana. Produces a formatted markdown report with key metrics, anomalies, and recommendations.
+description: Generate a 24-hour operational health report for a PostHog service listed in references/services.md by running its Prometheus queries through Grafana and its log queries through PostHog Logs. Produces a formatted markdown report with key metrics, anomalies, and recommendations.
 model: sonnet
 metadata:
   execution-tier: balanced
 color: green
 context: fork
 agent: ops-reporter
-allowed-tools: Bash, Read, Grep, Glob, Write, Edit, mcp__grafana__query_prometheus, mcp__grafana__query_prometheus_histogram, mcp__grafana__list_datasources, mcp__grafana__generate_deeplink, mcp__grafana__query_loki_logs, mcp__grafana__query_loki_stats, mcp__grafana__list_loki_label_names, mcp__grafana__list_loki_label_values, mcp__grafana-eu__query_prometheus, mcp__grafana-eu__query_prometheus_histogram, mcp__grafana-eu__list_datasources, mcp__grafana-eu__generate_deeplink, mcp__grafana-eu__query_loki_logs, mcp__grafana-eu__query_loki_stats, mcp__grafana-eu__list_loki_label_names, mcp__grafana-eu__list_loki_label_values
+allowed-tools: Bash, Read, Grep, Glob, Write, Edit, mcp__grafana__query_prometheus, mcp__grafana__query_prometheus_histogram, mcp__grafana__list_datasources, mcp__grafana__generate_deeplink, mcp__grafana-eu__query_prometheus, mcp__grafana-eu__query_prometheus_histogram, mcp__grafana-eu__list_datasources, mcp__grafana-eu__generate_deeplink
 argument-hint: "[service] [--window day|week|month] [--region us|eu|both]"
 ---
 
 # Ops Report
 
-Generate a 24-hour operational health report for a PostHog service by running the Prometheus/VictoriaMetrics and Loki queries that `references/services.md` lists for it. The report reads no queries from Grafana dashboards. It uses dashboards only for links.
+Generate a 24-hour operational health report for a PostHog service by running the Prometheus/VictoriaMetrics queries and PostHog Logs queries that `references/services.md` lists for it. The report reads no queries from Grafana dashboards. It uses dashboards only for links.
 
 ## Arguments (parsed from user input)
 
@@ -37,6 +37,8 @@ Example invocations:
 
 **Regional parallelism:** wherever a step says "for each active region", fire the region-specific MCP calls in parallel. Query examples in this skill show the US form only; for EU, use the `mcp__grafana-eu__*` equivalent with the EU datasource UID. Tag every metric, anomaly, and dashboard link with its region (`[US]` / `[EU]`) throughout.
 
+**Logs are US only.** Step 8 reads logs through `posthog-cli`, which reaches one US PostHog project. Never run a log query for EU, and never tag a US log result `[EU]`. When EU is an active region, the report says that EU logs are not available, in the Warning and Error Logs section and in the Data Sources section.
+
 ## Your Task
 
 Follow these steps in order.
@@ -57,13 +59,15 @@ Determine which MCP servers to use:
 
 Map the window to query parameters:
 
-| Window | Hours | PromQL Step | Loki query range per anomaly |
-| ------ | ----- | ----------- | ---------------------------- |
-| day | 24 | 300s (5min) | narrow (spike +/- 15min) |
-| week | 168 | 1800s (30min) | wider (spike +/- 1h) |
-| month | 720 | 7200s (2h) | widest (spike +/- 4h) |
+| Window | Hours | PromQL Step |
+| ------ | ----- | ----------- |
+| day | 24 | 300s (5min) |
+| week | 168 | 1800s (30min) |
+| month | 720 | 7200s (2h) |
 
-Compute absolute UTC timestamps for the report window. All Prometheus and Loki queries must use these absolute timestamps; never use relative expressions like `now-24h`. Absolute timestamps ensure that spike times read from Prometheus responses correspond exactly to the report window, so Loki follow-up queries target the correct time.
+Step 8 sets the log query range around each anomaly from the window.
+
+Compute absolute UTC timestamps for the report window. All Prometheus and log queries must use these absolute timestamps; never use relative expressions like `now-24h`. Absolute timestamps ensure that spike times read from Prometheus responses correspond exactly to the report window, so log follow-up queries target the correct time.
 
 For a `day` report generated on date D, the window is:
 
@@ -98,22 +102,19 @@ Store the output plus one as `{token_baseline_line}` (i.e., `line_count + 1`) so
 
 Read `references/services.md` and find the `## {service}` heading that matches the service exactly. If there is none, tell the user and stop. Name the registered services and say that the service needs an entry there. Do not search Grafana for dashboards: a slug such as `flag-definitions` matches no dashboard title, and the report reads its queries from the entry.
 
-Record the entry's fields and use them in every later step. Later steps write the entry's Envoy cluster as `{envoy_cluster}`, its Loki app as `{loki_app}`, and its worker keyword as `{service_keyword}`.
+Record the entry's fields and use them in every later step. Later steps write the entry's Envoy cluster as `{envoy_cluster}`, its logs service as `{log_service}`, its log message key as `{log_message_key}`, and its worker keyword as `{service_keyword}`.
 
 ### Step 3: Discover Datasources
 
-For each active region, discover the Prometheus datasources and the Loki datasources (needed for log queries in Step 8):
+For each active region, discover the Prometheus datasources:
 
 ```text
 mcp__grafana__list_datasources(type="prometheus")
-mcp__grafana__list_datasources(type="loki")
 ```
 
-For each region, use the datasource named "VictoriaMetrics" (or the default Prometheus datasource). Record each region's Prometheus UID and Loki UID separately. Do not hardcode UIDs; discover them here.
+For each region, use the datasource named "VictoriaMetrics" (or the default Prometheus datasource). Record each region's Prometheus UID. Do not hardcode UIDs; discover them here.
 
 If discovery fails in every active region, because the Grafana tools are missing or every call errors, tell the user why and stop without writing a report. A DNS error such as `no such host` usually means Tailscale is down.
-
-The US Loki datasource is typically named `Loki-logs` (uid `P44D702D3E93867EC`), but always verify via discovery rather than assuming.
 
 ### Step 4: Collect the Key Queries
 
@@ -288,109 +289,155 @@ mcp__grafana__generate_deeplink(
 )
 ```
 
-### Step 8: Investigate Anomalies via Loki Logs
+### Step 8: Investigate Anomalies via PostHog Logs
 
-When anomalies are detected in Step 6 (e.g., 5xx error spikes, latency spikes), query Loki access logs to investigate root causes before writing the report. This transforms "check the logs" from a next step into an already-completed investigation.
+When anomalies are detected in Step 6 (e.g., 5xx error spikes, latency spikes), query the access logs and application logs to investigate root causes before writing the report. This transforms "check the logs" from a next step into an already-completed investigation.
 
-Query each region where an anomaly was detected using that region's Loki datasource UID (discovered in Step 3, not hardcoded).
+Logs come from the PostHog Logs product, queried with SQL over its `logs` table. Run every query through `scripts/logs-sql.sh`, which reads the SQL from a quoted heredoc so its quotes and backslashes reach the server unchanged:
 
-**Use `{spike_peak_utc}` from Step 6 (the actual Prometheus data point timestamp) as the centre of the Loki query window.** Never substitute a time from a log message or a guess. The goal is to look at logs *at the moment the metric spike occurred*, not at the moment of a correlated (but possibly unrelated) log entry. Set `{spike_start}` = `{spike_peak_utc}` − 15 min and `{spike_end}` = `{spike_peak_utc}` + 15 min (or wider for week/month windows).
+```bash
+scripts/logs-sql.sh <<'SQL'
+SELECT …
+FROM logs
+WHERE …
+SQL
+```
 
-**When Step 6b found a prior occurrence, query the most recent one too.** Run the same log queries a second time over that occurrence's hour, from the hour start to one hour later. Step 6b's timestamps are hour-granular, so there is no `{spike_peak_utc}` to centre on and the full hour is the correct window; this is the one exception to the peak-anchored rule above. Compare the two signatures: the same `response_code_details`, the same `upstream_cluster`, and the same application error across both occurrences turns a correlation into a pattern, and a difference narrows what the occurrences actually share. Report what matched and what did not. One extra pair of queries, only for anomalies whose recurrence count is above 1.
+The skill uses SQL rather than the `query-logs`, `logs-count`, and `logs-attribute-values-list` tools. `logs-attribute-values-list` ignores its `filterGroup`, so it cannot count messages by severity. The `logs-count` and `query-logs` filters on contour logs exceed the server's read limit.
 
-#### Discover log structure
+Run independent log queries in one message: the logs check, the application scan, and the worker scan together, and every 5xx slice and application spike query for every spike and prior occurrence together.
 
-The Contour/Envoy access logs are in each region's `Loki-logs` datasource (use the UID discovered in Step 3). Key labels:
+Follow these rules in every log query. Each one prevents a wrong number that the server would return without an error:
 
-- `app="contour"` - Envoy access logs (NOT `app="envoy"`, which is sparse internal logs)
-- `upstream_cluster` - The backend service, `{envoy_cluster}`, e.g., `feature-flags_feature-flags_3001`
-- `response_code` - HTTP status code as a label (e.g., `"503"`, `"500"`)
+- **Time bounds in UTC.** Write bounds as `toDateTime('{rfc3339}', 'UTC')`. The project's time zone is US Pacific, so a bare string such as `'2026-03-17 00:00:00'` reads as Pacific time and shifts the window by 8 hours. Format a log time for the report with `formatDateTime(..., '{log_time_format}', 'UTC')`, because a bare `timestamp` also renders in Pacific time. `{log_time_format}` is `%H:%i` for a `day` report and `%m-%d %H:%i` for a `week` or `month` report, so a time in a multi-day window carries its date.
+- **US only.** Run log queries only when US is an active region. See the region note above. When US is not an active region, the Errors, Warnings, and Worker Task Logs sections each say that no logs were read because the report covers EU only. They never say that nothing was logged.
+- **About 30 days of retention.** A window that starts more than about 30 days ago returns no logs for its oldest part. The logs check below returns the earliest and latest log times it found, and the report states the covered range when the logs cover only part of the window.
+- **Sizes that fit.** The `contour` service logs hundreds of millions of lines an hour. A contour query fits in a 15-minute slice and exceeds the server's byte limit at 30 minutes during US peak traffic. Split a longer contour range into 15-minute slices, and run the slices in one message. Application queries fit in a single query over a 30-day window. The worker scan reads each line's `body`, so it fits over 14 days but exceeds the byte limit over 30 days. Split a `month` worker scan into 7-day slices.
 
-Application logs use `app="{loki_app}"`, e.g., `app="feature-flags"`.
+#### Check that logs exist
+
+Before reporting zero errors, count every log line for the service and for the worker in the window:
+
+```sql
+SELECT service_name,
+       count() AS n,
+       formatDateTime(min(timestamp), '%Y-%m-%d %H:%i', 'UTC') AS earliest_utc,
+       formatDateTime(max(timestamp), '%Y-%m-%d %H:%i', 'UTC') AS latest_utc
+FROM logs
+WHERE service_name IN ('{log_service}', 'posthog-worker-django')
+  AND timestamp >= toDateTime('{window_start}', 'UTC')
+  AND timestamp < toDateTime('{window_end}', 'UTC')
+GROUP BY service_name
+```
+
+A service with no row has no logs in the window. That means the CLI reads the wrong project, the CLI is logged out, or ingestion stopped. Report every log finding that depends on that service as NO DATA, and name the likely cause in the Data Sources section. When the CLI itself fails, report the error text the same way. In either case, do not write that the service logged no errors.
+
+When `earliest_utc` is more than an hour after `{window_start}`, or `latest_utc` is more than an hour before `{window_end}`, the logs cover only part of the window. State the covered range in the Warning and Error Logs section and the Data Sources section, and phrase every zero-count claim as covering only that range.
+
+#### Choose the spike window
+
+**Use `{spike_peak_utc}` from Step 6 (the actual Prometheus data point timestamp) to place the log query window.** Never substitute a time from a log message or a guess. The goal is to look at logs *at the moment the metric spike occurred*, not at the moment of a correlated (but possibly unrelated) log entry. Set `{spike_start}` and `{spike_end}` from the report window:
+
+- `day`: `{spike_peak_utc}` − 15 min to `{spike_peak_utc}` + 15 min, as two 15-minute slices.
+- `week`: `{spike_peak_utc}` − 30 min to `{spike_peak_utc}`, as two slices. A week report's `increase(...[30m])` sample at `{spike_peak_utc}` counts the requests in those 30 minutes.
+- `month`: `{spike_peak_utc}` − 2 h to `{spike_peak_utc}`, as eight slices, for the same reason with the `[2h]` range.
+
+Each contour slice runs from `{slice_start}` to `{slice_end}`, consecutive 15-minute RFC3339 UTC bounds that together cover `{spike_start}` to `{spike_end}`.
+
+**When Step 6b found a prior occurrence, query the most recent one too.** Run the same log queries a second time over that occurrence's bucket, from the bucket start that Step 6b reported to one `{bucket}` later: four contour slices for a 1h bucket and eight for a 2h bucket. Step 6b's timestamps are bucket-granular, so there is no `{spike_peak_utc}` to centre on and the full bucket is the correct window; this is the one exception to the peak-anchored rule above. Compare the two signatures: the same `response_code_details`, the same `x_forwarded_host`, and the same application error across both occurrences turns a correlation into a pattern, and a difference narrows what the occurrences actually share. Report what matched and what did not. Run these extra queries only for anomalies whose recurrence count is above 1. An occurrence more than about 30 days old has no logs left: say so instead of comparing.
 
 #### Query 5xx errors
 
-For each error spike, query the access logs in the affected region:
+The Contour/Envoy access logs have `service_name = 'contour'`. Filter them on the `upstream_cluster` resource attribute, `{envoy_cluster}`. The `response_code` is a log attribute that holds a string, so match it with `LIKE '5%'`. For each error spike, run one query per slice:
 
-```text
-mcp__grafana__query_loki_logs(
-  datasourceUid="{loki_uid}",
-  logql='{app="contour", response_code=~"5..", upstream_cluster="{envoy_cluster}"}',
-  startRfc3339="{spike_start}",
-  endRfc3339="{spike_end}",
-  limit=20
-)
+```sql
+SELECT attributes['response_code'] AS code,
+       attributes['response_code_details'] AS details,
+       count() AS n,
+       topK(3)(attributes['x_forwarded_host']) AS top_forwarded_hosts
+FROM logs
+WHERE service_name = 'contour'
+  AND resource_attributes['upstream_cluster'] = '{envoy_cluster}'
+  AND attributes['response_code'] LIKE '5%'
+  AND timestamp >= toDateTime('{slice_start}', 'UTC')
+  AND timestamp < toDateTime('{slice_end}', 'UTC')
+GROUP BY code, details
+ORDER BY n DESC
 ```
 
-Analyze the `response_code_details` field to classify errors:
+Sum the slices. When any slice fails, the sum is a lower bound: report it as "at least N", and name the failed slice. When every slice succeeds and the sum is 0, run the same query once over the first slice without the `response_code` filter. A count of 0 there means the log side is missing data: report the 5xx logs as NO DATA, never as zero 5xx. A count above 0 means the access logs recorded no 5xx sent to clients. Prometheus counts upstream attempts, so Envoy may have retried the failed attempts and the retries succeeded. Report it that way.
+
+Use `details` to classify errors:
 
 - `upstream_reset_before_response_started{connection_termination}` - Pod scaling / connection drops
 - `via_upstream` - Application-level error (check the app logs)
 - `response_timeout` - Upstream took too long
 
-Also check `x_forwarded_host` to identify if errors are concentrated on a single customer proxy.
+`top_forwarded_hosts` lists the most frequent `x_forwarded_host` values for each row. A host that recurs across rows and slices points to a single customer proxy.
+
+#### Group log messages
+
+The application and worker queries group messages with this expression, written `{message_pattern}` in the queries below:
+
+```sql
+substring(replaceRegexpAll(attributes['{log_message_key}'], '''[^'']*''|\\b[0-9a-f-]{8,}\\b|\\b\\d+\\b', '<v>'), 1, 200)
+```
+
+The `replaceRegexpAll` call replaces quoted values, hex IDs, and numbers with `<v>`. Without it, a message that embeds a token, team ID, or distinct ID splits into thousands of rows, and the top rows stop being the top patterns. The `substring` call keeps the first 200 characters, because some worker errors carry stack traces of 20KB.
 
 #### Query application logs
 
-Check whether the application itself is logging errors for each affected region:
+Check whether the application itself logged errors during the spike:
 
-```text
-mcp__grafana__query_loki_logs(
-  datasourceUid="{loki_uid}",
-  logql='{app="{loki_app}"} |~ "(?i)error" | json | level=~"(?i)error"',
-  startRfc3339="{spike_start}",
-  endRfc3339="{spike_end}",
-  limit=20
-)
+```sql
+SELECT {message_pattern} AS pattern,
+       count() AS n,
+       formatDateTime(min(timestamp), '{log_time_format}', 'UTC') AS first_seen_utc
+FROM logs
+WHERE service_name = '{log_service}'
+  AND severity_text = 'error'
+  AND timestamp >= toDateTime('{spike_start}', 'UTC')
+  AND timestamp < toDateTime('{spike_end}', 'UTC')
+GROUP BY pattern
+ORDER BY n DESC
+LIMIT 10
 ```
 
 #### Broad log scan for warnings and errors (full window)
 
-Regardless of whether anomalies were detected in Step 6, scan the application logs across the **entire reporting window** for warnings and errors, for each active region:
+Regardless of whether anomalies were detected in Step 6, find the top warning and error patterns across the **entire reporting window**:
 
-```text
-# errors
-mcp__grafana__query_loki_logs(
-  datasourceUid="{loki_uid}",
-  logql='{app="{loki_app}"} |~ "(?i)err" | json | level =~ "(?i)(error|err)"',
-  startRfc3339="{window_start}",
-  endRfc3339="{window_end}",
-  limit=50
-)
-
-# warnings
-mcp__grafana__query_loki_logs(
-  datasourceUid="{loki_uid}",
-  logql='{app="{loki_app}"} |~ "(?i)warn" | json | level =~ "(?i)(warn|warning)"',
-  startRfc3339="{window_start}",
-  endRfc3339="{window_end}",
-  limit=50
-)
+```sql
+SELECT severity_text,
+       {message_pattern} AS pattern,
+       count() AS n,
+       formatDateTime(min(timestamp), '{log_time_format}', 'UTC') AS first_seen_utc,
+       formatDateTime(max(timestamp), '{log_time_format}', 'UTC') AS last_seen_utc
+FROM logs
+WHERE service_name = '{log_service}'
+  AND severity_text IN ('warn', 'error')
+  AND timestamp >= toDateTime('{window_start}', 'UTC')
+  AND timestamp < toDateTime('{window_end}', 'UTC')
+GROUP BY severity_text, pattern
+ORDER BY severity_text, n DESC
+LIMIT 5 BY severity_text
 ```
 
-If the `json` parser doesn't match (service uses unstructured logs), fall back to pattern matching:
-
-```text
-logql='{app="{loki_app}"} |~ "(?i)(error|err[^o])"'
-logql='{app="{loki_app}"} |~ "(?i)(warn|warning)"'
-```
-
-For each region, group the results by message pattern (strip timestamps, request IDs, and other variable fields) and count occurrences. Identify the **top 5 most frequent** warning patterns and **top 5 most frequent** error patterns. Note whether any patterns are new compared to what would be expected background noise.
+`LIMIT 5 BY severity_text` returns the **top 5** patterns for each severity, so the much more numerous warnings do not crowd out the errors. Note whether any patterns are new compared to what would be expected background noise.
 
 **Deduplication:** If a log pattern from a spike-anchored query is already covered in the Anomalies section, do not repeat it in Warning and Error Logs. Cross-reference instead.
 
-**Sub-threshold errors:** If the broad log scan finds 5xx errors but no Prometheus spike crossed the warning threshold (50 per data point), report the log errors under Warning and Error Logs but do not create an error spike anomaly or action item.
-
 #### Worker task logs
 
-Regardless of whether anomalies were detected, scan the worker logs across the **entire reporting window** for errors and warnings related to the service being reported on. Use the same query pattern as the broad log scan above, but with two changes:
+Regardless of whether anomalies were detected, scan the worker logs across the **entire reporting window** for errors and warnings related to the service being reported on. Use the broad scan query above with three changes:
 
-- **App label:** `{app="posthog-worker-django"}` instead of `{app="{loki_app}"}`
-- **Line filter:** Add `|= "{service_keyword}"` to scope results to the service
+- `service_name = 'posthog-worker-django'` in place of `'{log_service}'`
+- `event` as `{log_message_key}` in `{message_pattern}`, because the Django worker logs its message under `event`
+- `AND position(body, '{service_keyword}') > 0` added to the `WHERE` clause, to scope results to the service
 
-Run errors and warnings for each active region, with `limit=50`, using the same `{window_start}`/`{window_end}` range. Apply the same `json` parser with level filter, and the same unstructured-log fallback pattern if `json` doesn't match.
+For a `month` report, run the worker scan as consecutive 7-day slices in one message, with `LIMIT 20 BY severity_text` in each slice. Merge the slices by `severity_text` and `pattern`: sum `n`, take the earliest `first_seen_utc` and the latest `last_seen_utc`, and keep the top 5 per severity.
 
-Group results by message pattern and identify the **top 5 most frequent** error and warning patterns, same as the broad scan. Deduplicate against the `{app="{loki_app}"}` scan: if a pattern already appeared there, do not repeat it. Cross-reference worker error patterns with the `sync_feature_flag_last_called` success rate from Step 5b; if error logs correlate with a low success rate, note the correlation.
+Deduplicate against the application scan: if a pattern already appeared there, do not repeat it. Cross-reference worker error patterns with the `sync_feature_flag_last_called` success rate from Step 5b; if error logs correlate with a low success rate, note the correlation.
 
 ### Step 9: Write the Report
 
@@ -418,7 +465,7 @@ claude-session-tokens --sum-from {token_baseline_line}
 
 Parse the JSON output. Store `{report_tokens}` (the `total_tokens` value) and `{report_output_tokens}` (the `output_tokens` value) for use in the Data Sources section and Slack summary. The count is approximate (excludes the final message that writes the report).
 
-The Step 6b recurrence check adds a batched round of instant count queries, one per distinct anomaly predicate per region, then range queries only for the predicates that matched 24 buckets or fewer. Those metric rounds cost a few hundred tokens each. The expensive part is Step 8's extra pair of log queries per repeat anomaly: a Contour access-log entry runs about 1.4KB with its labels, so at `limit=20` a pair costs roughly 14k tokens. Budget on the repeat count, around 15k tokens per repeat anomaly and near zero for a clean report.
+The Step 6b recurrence check adds a batched round of instant count queries, one per distinct anomaly predicate per region, then range queries only for the predicates that matched 24 buckets or fewer. Those metric rounds cost a few hundred tokens each. Step 8's log queries return grouped counts rather than log lines, so each costs a few hundred tokens, and the extra queries for a repeat anomaly add little.
 
 Append the following line to the Data Sources section of the report:
 

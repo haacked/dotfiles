@@ -114,21 +114,21 @@ Summary of warning and error log messages observed across the full reporting win
 
 ### Errors
 
-{When reporting on both regions, use sub-sections per region. For each region, list the top recurring error patterns. If no errors were logged, write: "No error-level log messages observed in this window."}
+{Logs cover US only. When US is not an active region, write "No logs read: this report covers EU only, and EU logs are not available." and nothing else. Otherwise list the top recurring error patterns. When EU is also active, add the line "EU logs are not available." If the logs check in Step 8 found no logs for the service, write NO DATA and the likely cause. Only when the logs check found logs and the scan found no errors, write: "No error-level log messages observed in this window." When the logs check shows that the logs cover only part of the window, state the covered range.}
 
 | Count | Message Pattern | First Seen | Last Seen |
 | --- | --- | --- | --- |
-| {N} | `{short description of the error pattern}` | {HH:MM} UTC | {HH:MM} UTC |
+| {N} | `{short description of the error pattern}` | {HH:MM, or MM-DD HH:MM for week and month} UTC | {same format} UTC |
 
 ### Warnings
 
-{Same table shape as Errors. If no warnings were logged, write: "No warning-level log messages observed in this window."}
+{Same table shape and the same no-data rules as Errors. Only when the logs check found logs and the scan found no warnings, write: "No warning-level log messages observed in this window."}
 
 {Cross-reference any log patterns against the anomalies identified during analysis. If a log pattern correlates with a metric spike, note it here and link to the relevant anomaly section. Promote recurring or high-volume error patterns to the Action Items section if they warrant investigation.}
 
 ### Worker Task Logs
 
-{Summary of service-related error and warning messages from `posthog-worker-django` across the full reporting window, same table shape as Errors, with sub-sections per region for dual-region reports. If no worker task errors or warnings were logged, write: "No service-related worker task log messages observed in this window." Only omit this sub-section if worker log queries could not be run or no worker log datasource is available for both regions.}
+{Summary of service-related error and warning messages from `posthog-worker-django` across the full reporting window, same table shape as Errors, US only, with the same no-data rules as Errors, judged by the logs check row for `posthog-worker-django`. Only when that row shows logs and the scan found no matching errors or warnings, write: "No service-related worker task log messages observed in this window."}
 
 {Cross-reference worker error patterns against the `sync_feature_flag_last_called` success rate from the Scheduled Tasks section. If a worker error pattern correlates with a low success rate, note it and link to the relevant section. Promote high-volume worker errors to Action Items if they indicate a systemic issue.}
 
