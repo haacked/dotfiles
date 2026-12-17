@@ -37,7 +37,7 @@ Example invocations:
 
 **Regional parallelism:** wherever a step says "for each active region", fire the region-specific MCP calls in parallel. Query examples in this skill show the US form only; for EU, use the `mcp__grafana-eu__*` equivalent with the EU datasource UID. Tag every metric, anomaly, and dashboard link with its region (`[US]` / `[EU]`) throughout.
 
-**Logs are US only.** Step 8 reads logs through `posthog-cli`, which reaches one US PostHog project. Grafana's Loki datasources no longer allow reads. Never run a log query for EU, and never tag a US log result `[EU]`. When EU is an active region, the report says that EU logs are not available, in the Warning and Error Logs section and in the Data Sources section.
+**Logs are US only.** Step 8 reads logs through `posthog-cli`, which reaches one US PostHog project. Never run a log query for EU, and never tag a US log result `[EU]`. When EU is an active region, the report says that EU logs are not available, in the Warning and Error Logs section and in the Data Sources section.
 
 ## Your Task
 
@@ -59,11 +59,13 @@ Determine which MCP servers to use:
 
 Map the window to query parameters:
 
-| Window | Hours | PromQL Step | Log query range per anomaly |
-| ------ | ----- | ----------- | --------------------------- |
-| day | 24 | 300s (5min) | spike +/- 15min |
-| week | 168 | 1800s (30min) | the 30min before the spike |
-| month | 720 | 7200s (2h) | the 2h before the spike |
+| Window | Hours | PromQL Step |
+| ------ | ----- | ----------- |
+| day | 24 | 300s (5min) |
+| week | 168 | 1800s (30min) |
+| month | 720 | 7200s (2h) |
+
+Step 8 sets the log query range around each anomaly from the window.
 
 Compute absolute UTC timestamps for the report window. All Prometheus and log queries must use these absolute timestamps; never use relative expressions like `now-24h`. Absolute timestamps ensure that spike times read from Prometheus responses correspond exactly to the report window, so log follow-up queries target the correct time.
 
@@ -110,7 +112,7 @@ For each active region, discover the Prometheus datasources:
 mcp__grafana__list_datasources(type="prometheus")
 ```
 
-For each region, use the datasource named "VictoriaMetrics" (or the default Prometheus datasource). Record each region's Prometheus UID separately. Do not hardcode UIDs; discover them here.
+For each region, use the datasource named "VictoriaMetrics" (or the default Prometheus datasource). Record each region's Prometheus UID. Do not hardcode UIDs; discover them here.
 
 If discovery fails in every active region, because the Grafana tools are missing or every call errors, tell the user why and stop without writing a report. A DNS error such as `no such host` usually means Tailscale is down.
 
@@ -303,6 +305,8 @@ SQL
 
 The skill uses SQL rather than the `query-logs`, `logs-count`, and `logs-attribute-values-list` tools. `logs-attribute-values-list` ignores its `filterGroup`, so it cannot count messages by severity. The `logs-count` and `query-logs` filters on contour logs exceed the server's read limit.
 
+Run independent log queries in one message: the logs check, the application scan, and the worker scan together, and every 5xx slice and application spike query for every spike and prior occurrence together.
+
 Follow these rules in every log query. Each one prevents a wrong number that the server would return without an error:
 
 - **Time bounds in UTC.** Write bounds as `toDateTime('{rfc3339}', 'UTC')`. The project's time zone is US Pacific, so a bare string such as `'2026-03-17 00:00:00'` reads as Pacific time and shifts the window by 8 hours. Format a log time for the report with `formatDateTime(..., '{log_time_format}', 'UTC')`, because a bare `timestamp` also renders in Pacific time. `{log_time_format}` is `%H:%i` for a `day` report and `%m-%d %H:%i` for a `week` or `month` report, so a time in a multi-day window carries its date.
@@ -329,7 +333,7 @@ A service with no row has no logs in the window. That means the CLI reads the wr
 
 #### Choose the spike window
 
-**Use `{spike_peak_utc}` from Step 6 (the actual Prometheus data point timestamp) to place the log query window.** Never substitute a time from a log message or a guess. The goal is to look at logs *at the moment the metric spike occurred*, not at the moment of a correlated (but possibly unrelated) log entry. Set `{spike_start}` and `{spike_end}` from the window mapping in Step 1:
+**Use `{spike_peak_utc}` from Step 6 (the actual Prometheus data point timestamp) to place the log query window.** Never substitute a time from a log message or a guess. The goal is to look at logs *at the moment the metric spike occurred*, not at the moment of a correlated (but possibly unrelated) log entry. Set `{spike_start}` and `{spike_end}` from the report window:
 
 - `day`: `{spike_peak_utc}` − 15 min to `{spike_peak_utc}` + 15 min, as two 15-minute slices.
 - `week`: `{spike_peak_utc}` − 30 min to `{spike_peak_utc}`, as two slices. A week report's `increase(...[30m])` sample at `{spike_peak_utc}` counts the requests in those 30 minutes.
@@ -368,12 +372,22 @@ Use `details` to classify errors:
 
 `top_forwarded_hosts` lists the most frequent `x_forwarded_host` values for each row. A host that recurs across rows and slices points to a single customer proxy.
 
+#### Group log messages
+
+The application and worker queries group messages with this expression, written `{message_pattern}` in the queries below:
+
+```sql
+substring(replaceRegexpAll(attributes['{log_message_key}'], '''[^'']*''|\\b[0-9a-f-]{8,}\\b|\\b\\d+\\b', '<v>'), 1, 200)
+```
+
+The `replaceRegexpAll` call replaces quoted values, hex IDs, and numbers with `<v>`. Without it, a message that embeds a token, team ID, or distinct ID splits into thousands of rows, and the top rows stop being the top patterns. The `substring` call keeps the first 200 characters, because some worker errors carry stack traces of 20KB.
+
 #### Query application logs
 
 Check whether the application itself logged errors during the spike:
 
 ```sql
-SELECT substring(replaceRegexpAll(attributes['{log_message_key}'], '''[^'']*''|\\b[0-9a-f-]{8,}\\b|\\b\\d+\\b', '<v>'), 1, 200) AS pattern,
+SELECT {message_pattern} AS pattern,
        count() AS n,
        formatDateTime(min(timestamp), '{log_time_format}', 'UTC') AS first_seen_utc
 FROM logs
@@ -386,15 +400,13 @@ ORDER BY n DESC
 LIMIT 10
 ```
 
-The `replaceRegexpAll` call replaces quoted values, hex IDs, and numbers with `<v>`. Without it, a message that embeds a token, team ID, or distinct ID splits into thousands of rows, and the top rows stop being the top patterns. The `substring` call keeps the first 200 characters, because some worker errors carry stack traces of 20KB.
-
 #### Broad log scan for warnings and errors (full window)
 
 Regardless of whether anomalies were detected in Step 6, find the top warning and error patterns across the **entire reporting window**:
 
 ```sql
 SELECT severity_text,
-       substring(replaceRegexpAll(attributes['{log_message_key}'], '''[^'']*''|\\b[0-9a-f-]{8,}\\b|\\b\\d+\\b', '<v>'), 1, 200) AS pattern,
+       {message_pattern} AS pattern,
        count() AS n,
        formatDateTime(min(timestamp), '{log_time_format}', 'UTC') AS first_seen_utc,
        formatDateTime(max(timestamp), '{log_time_format}', 'UTC') AS last_seen_utc
@@ -419,7 +431,7 @@ LIMIT 5 BY severity_text
 Regardless of whether anomalies were detected, scan the worker logs across the **entire reporting window** for errors and warnings related to the service being reported on. Use the broad scan query above with three changes:
 
 - `service_name = 'posthog-worker-django'` in place of `'{log_service}'`
-- `attributes['event']` in place of `attributes['{log_message_key}']`, because the Django worker logs its message under `event`
+- `event` as `{log_message_key}` in `{message_pattern}`, because the Django worker logs its message under `event`
 - `AND position(body, '{service_keyword}') > 0` added to the `WHERE` clause, to scope results to the service
 
 Deduplicate against the application scan: if a pattern already appeared there, do not repeat it. Cross-reference worker error patterns with the `sync_feature_flag_last_called` success rate from Step 5b; if error logs correlate with a low success rate, note the correlation.
