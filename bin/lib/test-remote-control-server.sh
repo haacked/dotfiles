@@ -183,13 +183,13 @@ sessions() { cut -f1 "$STUB_STATE/sessions" | paste -sd' ' -; }
 # Prints each distinct has-session target without tmux's exact-match prefix.
 has_session_targets() { sed -e 's/^=//' -e 's/:$//' "$STUB_STATE/has-session" | sort -u; }
 loaded() { cat "$STUB_STATE/loaded"; }
-# Prints the plist's Label, RunAtLoad, and KeepAlive on one line, then its ProgramArguments, each ending in a NUL.
-# CI runs on Linux, which has no plutil.
+# Prints the plist's Label, RunAtLoad, KeepAlive, and ProcessType on one line, then its ProgramArguments, each ending
+# in a NUL. CI runs on Linux, which has no plutil.
 read_plist() {
   python3 -c '
 import plistlib, sys
 p = plistlib.load(open(sys.argv[1], "rb"))
-print(p.get("Label", ""), str(p.get("RunAtLoad")).lower(), str(p.get("KeepAlive")).lower())
+print(p.get("Label", ""), str(p.get("RunAtLoad")).lower(), str(p.get("KeepAlive")).lower(), p.get("ProcessType", ""))
 sys.stdout.write("".join(arg + "\0" for arg in p.get("ProgramArguments", [])))
 ' "$PLIST" 2>/dev/null
 }
@@ -204,20 +204,25 @@ echo "plist: a valid agent that starts at load and restarts on exit"
 assert "plist exists" test -f "$PLIST"
 program=()
 {
-  read -r plist_label run_at_load keep_alive || true
+  read -r plist_label run_at_load keep_alive process_type || true
   while IFS= read -r -d '' arg; do program+=("$arg"); done
 } < <(read_plist)
 check_eq "label" "${plist_label-}" "$LABEL"
 check_eq "RunAtLoad is true" "${run_at_load-}" true
 check_eq "KeepAlive is true" "${keep_alive-}" true
+# A Background job throttles the tmux server it starts, and every pane that server forks inherits the throttling.
+check_eq "ProcessType is Interactive" "${process_type-}" Interactive
 assert_not "plist hardcodes no user folder" grep -Fq /Users/ "$PLIST"
 
 echo "plist: runs the script in ~/.dotfiles with no command and logs its output and errors under ~/Library/Logs"
 setup plist
-mkdir -p "$FAKE_HOME/.dotfiles/bin"
+mkdir -p "$FAKE_HOME/.dotfiles/bin" "$FAKE_HOME/zshenv-bin"
+# shellcheck disable=SC2016 # $HOME and $PATH expand when zsh reads the file.
+echo 'export PATH="$HOME/zshenv-bin:$PATH"' >"$FAKE_HOME/.zshenv"
 cat >"$FAKE_HOME/.dotfiles/bin/remote-control-server" <<'STUB'
 #!/bin/sh
 echo "args=[$*]" >"$HOME/ran"
+echo "$PATH" >"$HOME/path"
 echo "stdout-marker"
 echo "stderr-marker" >&2
 STUB
@@ -235,6 +240,7 @@ if [[ ${#program[@]} -gt 0 ]] && ! grep -Eq '/(Users|home)/' "$PLIST"; then
   run_bounded 10 run_program >/dev/null || true
 fi
 check_eq "plist runs the script with no command" "$(cat "$FAKE_HOME/ran" 2>/dev/null || true)" "args=[]"
+assert "plist runs the script with the PATH that .zshenv sets" grep -Fq "$FAKE_HOME/zshenv-bin" "$FAKE_HOME/path"
 logs=$(find "$FAKE_HOME/Library/Logs" -type f -exec cat {} + 2>/dev/null || true)
 assert "log under ~/Library/Logs holds the output" grep -qx stdout-marker <<<"$logs"
 assert "log under ~/Library/Logs holds the errors" grep -qx stderr-marker <<<"$logs"

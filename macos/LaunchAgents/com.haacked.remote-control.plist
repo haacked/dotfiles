@@ -26,6 +26,8 @@ exec "$HOME/.dotfiles/bin/remote-control-server" >> "$HOME/Library/Logs/remote-c
         after about 10 minutes offline, which ends the session and the job,
         and launchd then runs the job again. ThrottleInterval keeps a server
         that fails at startup from restarting more than once every 60 seconds.
+        A tmux server that this job starts, and every pane it forks, inherits
+        the job's ProcessType. Interactive keeps launchd from throttling them.
     -->
     <key>RunAtLoad</key>
     <true/>
@@ -34,6 +36,6 @@ exec "$HOME/.dotfiles/bin/remote-control-server" >> "$HOME/Library/Logs/remote-c
     <key>ThrottleInterval</key>
     <integer>60</integer>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Interactive</string>
 </dict>
 </plist>
