@@ -3,8 +3,9 @@
 #
 # Usage: remote-control-server [install|uninstall]
 #
-# With no command, it starts the server in a detached tmux session unless that session already exists.
-# It then waits until the session ends, so launchd sees the job running for as long as the server runs.
+# With no command, it starts the server in the tmux session unless a server already runs in one of the session's panes.
+# It creates the session detached, or adds a window to a session that exists without a server.
+# It then waits until the server exits, so launchd sees the job running for as long as the server runs.
 # The com.haacked.remote-control LaunchAgent runs it at login and runs it again when it exits.
 #
 # install links the agent's plist into ~/Library/LaunchAgents and loads it, unloading an already loaded copy first.
@@ -18,39 +19,86 @@ SESSION=${REMOTE_CONTROL_SESSION:-rc}
 TMUX_BIN=${REMOTE_CONTROL_TMUX:-/opt/homebrew/bin/tmux}
 CAFFEINATE=${REMOTE_CONTROL_CAFFEINATE:-/usr/bin/caffeinate}
 CLAUDE=${REMOTE_CONTROL_CLAUDE:-$HOME/.local/bin/claude}
+PS=${REMOTE_CONTROL_PS:-/bin/ps}
 POLL_SECONDS=${REMOTE_CONTROL_POLL_SECONDS:-30}
 WORKDIR="$HOME/.dotfiles"
+# A pane inherits the environment of the tmux server, which can hold the CLAUDE_CONFIG_DIR of another account.
+SERVER_COMMAND=(/usr/bin/env -u CLAUDE_CONFIG_DIR "$CAFFEINATE" -i "$CLAUDE" remote-control --name dotfiles --spawn=same-dir)
 
 LAUNCHCTL=${LAUNCHCTL:-launchctl}
 LAUNCH_AGENTS=${LAUNCH_AGENTS:-$HOME/Library/LaunchAgents}
+LOGS="$HOME/Library/Logs"
 LABEL=com.haacked.remote-control
 PLIST_SOURCE="$HOME/.dotfiles/macos/LaunchAgents/$LABEL.plist"
 PLIST_DEST="$LAUNCH_AGENTS/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
 
 # The = prefix makes tmux match the session name exactly. Without it, rc would also match a session named rc-test.
+# Without the trailing colon, tmux reads a period in the name as the start of a pane.
+TARGET="=$SESSION:"
+
 has_session() {
-  "$TMUX_BIN" has-session -t "=$SESSION" 2>/dev/null
+  "$TMUX_BIN" has-session -t "$TARGET" 2>/dev/null
+}
+
+# A session can outlive the server: the server may have started at a shell prompt, or the session may have other panes.
+server_running() {
+  local tty
+  while IFS= read -r tty; do
+    if grep -Eq ' remote-control( |$)' <<<"$("$PS" -o command= -t "$tty" 2>/dev/null)"; then
+      return 0
+    fi
+  done < <("$TMUX_BIN" list-panes -s -t "$TARGET" -F '#{pane_tty}' 2>/dev/null)
+  return 1
+}
+
+# tmux reports success before the pane runs its command, so a missing executable would end the pane with no error.
+require_executables() {
+  local tool missing=0
+  for tool in "$CAFFEINATE" "$CLAUDE"; do
+    if [[ ! -x "$tool" ]]; then
+      echo "error: $tool is not executable" >&2
+      missing=1
+    fi
+  done
+  [[ $missing -eq 0 ]] || exit 1
 }
 
 cmd_run() {
-  if has_session; then
-    echo "$(date '+%F %T') tmux session $SESSION is already running."
-  else
-    echo "$(date '+%F %T') Starting Remote Control in tmux session $SESSION."
-    "$TMUX_BIN" new-session -d -s "$SESSION" -c "$WORKDIR" \
-      "$CAFFEINATE" -i "$CLAUDE" remote-control --name dotfiles --spawn=same-dir
+  # tmux reads a colon in a target as the end of the session name, so no target can name such a session.
+  if [[ $SESSION == *:* ]]; then
+    echo "error: the session name $SESSION contains a colon" >&2
+    exit 64
   fi
-  while has_session; do
+  if server_running; then
+    echo "$(date '+%F %T') Remote Control is already running in tmux session $SESSION."
+  else
+    require_executables
+    echo "$(date '+%F %T') Starting Remote Control in tmux session $SESSION."
+    if has_session; then
+      "$TMUX_BIN" new-window -d -t "$TARGET" -c "$WORKDIR" "${SERVER_COMMAND[@]}"
+    else
+      "$TMUX_BIN" new-session -d -s "$SESSION" -c "$WORKDIR" "${SERVER_COMMAND[@]}"
+    fi
+  fi
+  while server_running; do
     sleep "$POLL_SECONDS"
   done
-  echo "$(date '+%F %T') tmux session $SESSION ended."
+  echo "$(date '+%F %T') Remote Control in tmux session $SESSION ended."
 }
 
+# launchctl print exits 113 when the label is not loaded. Any other failure says nothing about the agent.
 unload_agent() {
-  if "$LAUNCHCTL" print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-    "$LAUNCHCTL" bootout "$DOMAIN/$LABEL"
-  fi
+  local status=0
+  "$LAUNCHCTL" print "$DOMAIN/$LABEL" >/dev/null 2>&1 || status=$?
+  case $status in
+    0) "$LAUNCHCTL" bootout "$DOMAIN/$LABEL" ;;
+    113) ;;
+    *)
+      echo "error: $LAUNCHCTL print $DOMAIN/$LABEL failed with status $status" >&2
+      exit 1
+      ;;
+  esac
 }
 
 cmd_install() {
@@ -58,15 +106,16 @@ cmd_install() {
     echo "error: $PLIST_SOURCE does not exist" >&2
     exit 1
   fi
-  mkdir -p "$LAUNCH_AGENTS"
   if [[ -e "$PLIST_DEST" && ! -L "$PLIST_DEST" ]]; then
     echo "error: $PLIST_DEST is a regular file. Remove it first." >&2
     exit 1
   fi
-  ln -sfn "$PLIST_SOURCE" "$PLIST_DEST"
   unload_agent
+  # The plist's command fails at its log redirect when the folder is missing.
+  mkdir -p "$LAUNCH_AGENTS" "$LOGS"
+  ln -sfn "$PLIST_SOURCE" "$PLIST_DEST"
   "$LAUNCHCTL" bootstrap "$DOMAIN" "$PLIST_DEST"
-  echo "Loaded $LABEL. It keeps tmux session $SESSION running Remote Control."
+  echo "Loaded $LABEL."
 }
 
 cmd_uninstall() {
@@ -81,7 +130,7 @@ case "${1:-}" in
   "") cmd_run ;;
   install) cmd_install ;;
   uninstall) cmd_uninstall ;;
-  -h|--help|help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)
     echo "Usage: $PROG [install|uninstall]" >&2
     exit 64

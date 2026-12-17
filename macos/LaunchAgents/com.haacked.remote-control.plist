@@ -22,9 +22,9 @@ exec "$HOME/.dotfiles/bin/remote-control-server" >> "$HOME/Library/Logs/remote-c
     </array>
 
     <!--
-        The job runs for as long as the tmux session does. The server exits
-        after about 10 minutes offline, which ends the session and the job,
-        and launchd then runs the job again. ThrottleInterval keeps a server
+        The job runs for as long as the server does. The server exits after
+        about 10 minutes offline, which ends the job, and launchd then runs
+        the job again. ThrottleInterval keeps a server
         that fails at startup from restarting more than once every 60 seconds.
         A tmux server that this job starts, and every pane it forks, inherits
         the job's ProcessType. Interactive keeps launchd from throttling them.
