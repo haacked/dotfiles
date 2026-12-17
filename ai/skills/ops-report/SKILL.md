@@ -311,8 +311,8 @@ Follow these rules in every log query. Each one prevents a wrong number that the
 
 - **Time bounds in UTC.** Write bounds as `toDateTime('{rfc3339}', 'UTC')`. The project's time zone is US Pacific, so a bare string such as `'2026-03-17 00:00:00'` reads as Pacific time and shifts the window by 8 hours. Format a log time for the report with `formatDateTime(..., '{log_time_format}', 'UTC')`, because a bare `timestamp` also renders in Pacific time. `{log_time_format}` is `%H:%i` for a `day` report and `%m-%d %H:%i` for a `week` or `month` report, so a time in a multi-day window carries its date.
 - **US only.** Run log queries only when US is an active region. See the region note above. When US is not an active region, the Errors, Warnings, and Worker Task Logs sections each say that no logs were read because the report covers EU only. They never say that nothing was logged.
-- **About 30 days of retention.** A window that starts more than about 30 days ago returns no logs for its oldest part. The logs check below returns the earliest log time it found, and a month report states that time as the start of its log coverage.
-- **Sizes that fit.** The `contour` service logs hundreds of millions of lines an hour. A contour query fits in a 15-minute slice and exceeds the server's byte limit at 30 minutes during US peak traffic. Split a longer contour range into 15-minute slices, and run the slices in one message. Application and worker queries fit in a single query over a 30-day window.
+- **About 30 days of retention.** A window that starts more than about 30 days ago returns no logs for its oldest part. The logs check below returns the earliest and latest log times it found, and the report states the covered range when the logs cover only part of the window.
+- **Sizes that fit.** The `contour` service logs hundreds of millions of lines an hour. A contour query fits in a 15-minute slice and exceeds the server's byte limit at 30 minutes during US peak traffic. Split a longer contour range into 15-minute slices, and run the slices in one message. Application queries fit in a single query over a 30-day window. The worker scan reads each line's `body`, so it fits over 14 days but exceeds the byte limit over 30 days. Split a `month` worker scan into 7-day slices.
 
 #### Check that logs exist
 
@@ -321,7 +321,8 @@ Before reporting zero errors, count every log line for the service and for the w
 ```sql
 SELECT service_name,
        count() AS n,
-       formatDateTime(min(timestamp), '%Y-%m-%d %H:%i', 'UTC') AS earliest_utc
+       formatDateTime(min(timestamp), '%Y-%m-%d %H:%i', 'UTC') AS earliest_utc,
+       formatDateTime(max(timestamp), '%Y-%m-%d %H:%i', 'UTC') AS latest_utc
 FROM logs
 WHERE service_name IN ('{log_service}', 'posthog-worker-django')
   AND timestamp >= toDateTime('{window_start}', 'UTC')
@@ -330,6 +331,8 @@ GROUP BY service_name
 ```
 
 A service with no row has no logs in the window. That means the CLI reads the wrong project, the CLI is logged out, or ingestion stopped. Report every log finding that depends on that service as NO DATA, and name the likely cause in the Data Sources section. When the CLI itself fails, report the error text the same way. In either case, do not write that the service logged no errors.
+
+When `earliest_utc` is more than an hour after `{window_start}`, or `latest_utc` is more than an hour before `{window_end}`, the logs cover only part of the window. State the covered range in the Warning and Error Logs section and the Data Sources section, and phrase every zero-count claim as covering only that range.
 
 #### Choose the spike window
 
@@ -362,7 +365,7 @@ GROUP BY code, details
 ORDER BY n DESC
 ```
 
-Sum the slices. When any slice fails, the sum is a lower bound: report it as "at least N", and name the failed slice. When every slice succeeds and the sum is 0, the log side is missing data, because Prometheus already counted 5xx responses in that window. Report the 5xx logs as NO DATA, never as zero 5xx.
+Sum the slices. When any slice fails, the sum is a lower bound: report it as "at least N", and name the failed slice. When every slice succeeds and the sum is 0, run the same query once over the first slice without the `response_code` filter. A count of 0 there means the log side is missing data: report the 5xx logs as NO DATA, never as zero 5xx. A count above 0 means the access logs recorded no 5xx sent to clients. Prometheus counts upstream attempts, so Envoy may have retried the failed attempts and the retries succeeded. Report it that way.
 
 Use `details` to classify errors:
 
@@ -424,8 +427,6 @@ LIMIT 5 BY severity_text
 
 **Deduplication:** If a log pattern from a spike-anchored query is already covered in the Anomalies section, do not repeat it in Warning and Error Logs. Cross-reference instead.
 
-**Sub-threshold errors:** If the logs show 5xx errors but no Prometheus spike crossed the warning threshold (50 per data point), report the log errors under Warning and Error Logs but do not create an error spike anomaly or action item.
-
 #### Worker task logs
 
 Regardless of whether anomalies were detected, scan the worker logs across the **entire reporting window** for errors and warnings related to the service being reported on. Use the broad scan query above with three changes:
@@ -433,6 +434,8 @@ Regardless of whether anomalies were detected, scan the worker logs across the *
 - `service_name = 'posthog-worker-django'` in place of `'{log_service}'`
 - `event` as `{log_message_key}` in `{message_pattern}`, because the Django worker logs its message under `event`
 - `AND position(body, '{service_keyword}') > 0` added to the `WHERE` clause, to scope results to the service
+
+For a `month` report, run the worker scan as consecutive 7-day slices in one message, with `LIMIT 20 BY severity_text` in each slice. Merge the slices by `severity_text` and `pattern`: sum `n`, take the earliest `first_seen_utc` and the latest `last_seen_utc`, and keep the top 5 per severity.
 
 Deduplicate against the application scan: if a pattern already appeared there, do not repeat it. Cross-reference worker error patterns with the `sync_feature_flag_last_called` success rate from Step 5b; if error logs correlate with a low success rate, note the correlation.
 

@@ -114,7 +114,7 @@ Summary of warning and error log messages observed across the full reporting win
 
 ### Errors
 
-{Logs cover US only. When US is not an active region, write "No logs read: this report covers EU only, and EU logs are not available." and nothing else. Otherwise list the top recurring error patterns. When EU is also active, add the line "EU logs are not available." If the logs check in Step 8 found no logs for the service, write NO DATA and the likely cause. Only when the logs check found logs and the scan found no errors, write: "No error-level log messages observed in this window." On a month report, state the earliest log time the logs check found as the start of log coverage.}
+{Logs cover US only. When US is not an active region, write "No logs read: this report covers EU only, and EU logs are not available." and nothing else. Otherwise list the top recurring error patterns. When EU is also active, add the line "EU logs are not available." If the logs check in Step 8 found no logs for the service, write NO DATA and the likely cause. Only when the logs check found logs and the scan found no errors, write: "No error-level log messages observed in this window." When the logs check shows that the logs cover only part of the window, state the covered range.}
 
 | Count | Message Pattern | First Seen | Last Seen |
 | --- | --- | --- | --- |

@@ -169,7 +169,8 @@ EOF
 # "Bash(claude:*)" would also let the agent start a nested session with --dangerously-skip-permissions.
 # "Bash(* > /tmp/*)" matches any command that writes to /tmp, such as "bash -c '…' > /tmp/x".
 # "Bash(DJANGO_SETTINGS_MODULE=:*)" requires a space after the "=", so it matches no command.
-RETIRED_RULES='["Bash(cd :* && cargo:*)", "Bash(* > /tmp/*)", "Bash(DJANGO_SETTINGS_MODULE=:*)", "Bash(gh api:*)", "Bash(bash:*)", "Bash(zsh:*)", "Bash(curl:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(node:*)", "Bash(python -c:*)", "Bash(source:*)", "Bash(npx:*)", "Bash(xargs:*)", "Bash(claude:*)"]'
+# The Grafana Loki tools no longer return logs, because Grafana's Loki datasources refuse reads.
+RETIRED_RULES='["Bash(cd :* && cargo:*)", "Bash(* > /tmp/*)", "Bash(DJANGO_SETTINGS_MODULE=:*)", "Bash(gh api:*)", "Bash(bash:*)", "Bash(zsh:*)", "Bash(curl:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(node:*)", "Bash(python -c:*)", "Bash(source:*)", "Bash(npx:*)", "Bash(xargs:*)", "Bash(claude:*)", "mcp__grafana__list_loki_label_names", "mcp__grafana__list_loki_label_values", "mcp__grafana__query_loki_logs", "mcp__grafana-eu__list_loki_label_names", "mcp__grafana-eu__list_loki_label_values", "mcp__grafana-eu__query_loki_logs"]'
 if command -v jq > /dev/null 2>&1 && \
    jq -e --argjson retired "$RETIRED_RULES" '.permissions.allow[]? | select(test("\\*:\\*\\)$") or IN($retired[]))' "$SETTINGS_FILE" > /dev/null 2>&1; then
     if jq --argjson retired "$RETIRED_RULES" '.permissions.allow |= (map(select(IN($retired[]) | not) | sub("\\*:\\*\\)$"; "*)")) | unique)' "$SETTINGS_FILE" > "${SETTINGS_FILE}.tmp"; then
