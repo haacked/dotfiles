@@ -412,6 +412,20 @@ else
 	fail "Claude hook install over inline lint hooks succeeds"
 fi
 
+# The prune keeps inline hooks. If the installer's cargo fmt group differs from
+# the group that older installs registered, both groups stay.
+cat >"$FAKE_HOME/.claude/settings.json" <<'JSON'
+{"hooks": {"Stop": [{"hooks": [
+  {"type": "command", "command": "if [ -f Cargo.toml ]; then cargo fmt 2>/dev/null || true; fi", "timeout": 30}
+]}]}}
+JSON
+if run_installer "$CLAUDE_INSTALLER" --hooks-only; then
+	check_eq "Install registers the unverified-claims hook" "$(settings_hook_count Stop check-unverified-claims)" "1"
+	check_eq "Install over an older Stop hook keeps one cargo fmt hook" "$(settings_hook_count Stop 'cargo fmt')" "1"
+else
+	fail "Claude hook install over an older Stop hook succeeds"
+fi
+
 printf '%s\n' '{"skillOverrides": {"my-skill": "on"}}' >"$FAKE_HOME/.claude/settings.json"
 if run_installer "$CLAUDE_INSTALLER" --skills-only; then
 	check_eq "Skill install turns off a skill the repo keeps disabled" \

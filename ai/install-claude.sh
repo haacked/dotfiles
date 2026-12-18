@@ -482,6 +482,15 @@ if [ "$INSTALL_HOOKS" = "true" ]; then
             "timeout": 30
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.dotfiles/ai/bin/check-unverified-claims.py",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SessionStart": [
