@@ -15,15 +15,15 @@
 
 AUTOMATION_CLAUDE_CONFIG_DIR="${HOME}/.claude-automation"
 
-# automation_account_name
-# Prints "email (organization)" for the account signed in to the automation
-# config directory. Prints nothing when the directory is missing or not signed
-# in. Always succeeds.
+# automation_account_name [config-dir]
+# Prints "email (organization)" for the account signed in to the config
+# directory, which defaults to the automation config directory. Prints nothing
+# when the directory is missing or not signed in. Always succeeds.
 automation_account_name() {
   # Claude Code records the signed-in account under oauthAccount in the config
   # dir's .claude.json.
   jq -r '.oauthAccount // empty | "\(.emailAddress) (\(.organizationName))"' \
-    "$AUTOMATION_CLAUDE_CONFIG_DIR/.claude.json" 2>/dev/null || true
+    "${1:-$AUTOMATION_CLAUDE_CONFIG_DIR}/.claude.json" 2>/dev/null || true
 }
 
 # use_automation_account
