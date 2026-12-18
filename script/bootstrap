@@ -183,6 +183,14 @@ then
   else
     fail "error installing dependencies"
   fi
+
+  info "loading the Remote Control LaunchAgent"
+  if bin/remote-control-server install
+  then
+    success "Remote Control LaunchAgent loaded"
+  else
+    fail "error loading the Remote Control LaunchAgent"
+  fi
 fi
 
 echo ''
