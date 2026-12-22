@@ -1,6 +1,6 @@
 # Single pass
 
-This file continues the Single pass section of the `go` skill's `SKILL.md`. "Judgment calls" and "Smallest complete change" mean the parts of its Implement section with those names, and both stay in force here. "The adopted diff" is the one that its Determine position step defines.
+This file continues the Single pass section of the `go` skill's Implement step ([steps/implement.md](steps/implement.md)). "Judgment calls" and "Smallest complete change" are in [change-rules.md](change-rules.md), and both stay in force here.
 
 First, dispatch the test writer in the background so tests are designed from the spec, not the implementation:
 
@@ -28,7 +28,7 @@ Then implement the change in the current context. Follow the plan file if one ex
 
 The edits themselves must happen in main context (so the user sees the diffs), but everything that *informs* the edits can be delegated. If you find yourself about to read a fourth file just to understand a pattern, stop and spawn a subagent instead.
 
-When the edits are in, check the branch diff (same scope as the adopted diff in Determine position, so prompt changes adopted there get the same review) for anything an LLM will read: agent and skill definitions, CLAUDE.md-style instruction files, prompt strings or templates embedded in code; the file list usually decides it. If prompts changed, send the optimizer to work in the background while the tests get reconciled below:
+When the edits are in, check the branch diff (dirty files plus the branch's commits, so prompt changes on an adopted branch get the same review) for anything an LLM will read: agent and skill definitions, CLAUDE.md-style instruction files, prompt strings or templates embedded in code; the file list usually decides it. If prompts changed, send the optimizer to work in the background while the tests get reconciled below:
 
 ```text
 Agent tool with:

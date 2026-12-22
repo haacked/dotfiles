@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -131,10 +132,47 @@ def decide(data, github=None, after=None, merge_pr=False, skip_ci=False):
     return go_position.Position(data, github).decide(after=after), github
 
 
+class SkillLayoutTest(unittest.TestCase):
+    SKILL_DIR = SCRIPT.parents[1]
+    # After a compaction, Claude Code can cut a skill at 20,000 characters.
+    MAX_SKILL_CHARS = 19_500
+
+    def test_skill_file_survives_a_compaction(self):
+        self.assertLessEqual(len((self.SKILL_DIR / "SKILL.md").read_text()), self.MAX_SKILL_CHARS)
+
+    def test_every_step_has_a_file_with_its_heading(self):
+        headings = [heading for heading, _ in go_position.STEPS] + ["Final status"]
+        for heading in headings:
+            with self.subTest(heading=heading):
+                text = Path(go_position.step_file(heading)).read_text()
+                self.assertEqual(text.splitlines()[0], f"# {heading}")
+        names = {path.stem for path in go_position.STEP_FILES_DIR.glob("*.md")}
+        self.assertEqual(names, {go_position.slug(heading) for heading in headings})
+
+    def test_no_step_means_no_file(self):
+        self.assertIsNone(go_position.step_file(None))
+        self.assertIsNone(go_position.step_file("stop"))
+
+    def test_references_do_not_point_at_sections_the_skill_file_lacks(self):
+        skill = (self.SKILL_DIR / "SKILL.md").read_text()
+        for path in (self.SKILL_DIR / "references").rglob("*.md"):
+            for section in re.findall(r"the ([A-Z][A-Za-z ]+?) (?:section|step|paragraph)s? (?:of|in) (?:the `go` skill's )?`SKILL\.md`", path.read_text()):
+                with self.subTest(file=path.name, section=section):
+                    self.assertRegex(skill, rf"(?m)^(#+ |\*\*){re.escape(section)}")
+
+    def test_relative_links_resolve(self):
+        files = [self.SKILL_DIR / "SKILL.md", *(self.SKILL_DIR / "references").rglob("*.md")]
+        for path in files:
+            for target in re.findall(r"\]\(((?!https?:)[^)#\s]+\.md)[^)]*\)", path.read_text()):
+                with self.subTest(file=path.name, target=target):
+                    self.assertTrue((path.parent / target).is_file())
+
+
 class PositionTest(unittest.TestCase):
     def assert_next(self, data, step, substep=None, **kwargs):
         result, github = decide(data, **kwargs)
         self.assertEqual((result["next"], result["substep"]), (step, substep), result)
+        self.assertEqual(result["step_file"], go_position.step_file(step))
         return result, github
 
     def test_parser_ignores_bullets_under_sections(self):

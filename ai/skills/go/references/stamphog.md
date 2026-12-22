@@ -1,6 +1,6 @@
 # Request stamphog
 
-This file continues the Request stamphog step of the `go` skill's `SKILL.md`. That step has already checked that the PR is open and not a draft and that the repository has a `stamphog` label, and its rule that this step never merges or enqueues the PR stays in force here. `GO_SKILL_DIR` is the skill directory that `SKILL.md` defines.
+This file continues the `go` skill's Request stamphog step ([steps/request-stamphog.md](steps/request-stamphog.md)). That step has already checked that the PR is open and not a draft and that the repository has a `stamphog` label, and its rule that this step never merges or enqueues the PR stays in force here. `GO_SKILL_DIR` is the skill directory that `SKILL.md` defines.
 
 Stamphog is PostHog's automated PR reviewer. Its `APPROVED` verdict is a GitHub review from `stamphog[bot]` that satisfies the repository's required review, so the user can merge the PR. That holds only when no code owner has to review the PR. When a ruleset or branch protection rule on the base branch requires code-owner review, GitHub requires a review from the team or person that CODEOWNERS assigns each touched path to, and stamphog's approval does not satisfy that requirement. For such a PR, stamphog's verdict cannot change whether the PR merges, so this step does not ask for it.
 
