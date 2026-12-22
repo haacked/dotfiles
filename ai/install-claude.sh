@@ -88,7 +88,7 @@ uninstall_claude_config() {
 
     echo ""
     success "Claude configuration uninstalled successfully!"
-    info "Note: MCP servers, permissions, skill overrides, and inline hooks are not removed by uninstall"
+    info "Note: MCP servers, permissions, skill overrides, autoDreamEnabled, and inline hooks are not removed by uninstall"
 }
 
 # Parse command line options
@@ -543,11 +543,10 @@ EOF
         success "Configured Claude Code hooks"
     fi
 
-    # An explicit false is how a machine opts out, so set only a missing key.
-    if ! jq -e 'has("autoDreamEnabled")' "$SETTINGS_FILE" > /dev/null 2>&1; then
-        if merge_json_settings "$SETTINGS_FILE" '{"autoDreamEnabled": true}' "background memory consolidation"; then
-            success "Enabled background memory consolidation"
-        fi
+    # A machine opts out with an explicit false. Set the key only when it is missing.
+    if ! jq -e 'has("autoDreamEnabled")' "$SETTINGS_FILE" > /dev/null 2>&1 &&
+        merge_json_settings "$SETTINGS_FILE" '{"autoDreamEnabled": true}' "background memory consolidation"; then
+        success "Enabled background memory consolidation"
     fi
 fi
 

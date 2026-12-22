@@ -426,13 +426,14 @@ else
 	fail "Claude hook install over an older Stop hook succeeds"
 fi
 
-for case in '{}=true' '{"autoDreamEnabled": false}=false'; do
-	printf '%s\n' "${case%=*}" >"$FAKE_HOME/.claude/settings.json"
+for scenario in '{}=true' '{"autoDreamEnabled": false}=false'; do
+	settings="${scenario%=*}" expected="${scenario##*=}"
+	printf '%s\n' "$settings" >"$FAKE_HOME/.claude/settings.json"
 	if run_installer "$CLAUDE_INSTALLER" --hooks-only; then
-		check_eq "Install over ${case%=*} leaves autoDreamEnabled ${case##*=}" \
-			"$(jq '.autoDreamEnabled' "$FAKE_HOME/.claude/settings.json")" "${case##*=}"
+		check_eq "Install over $settings leaves autoDreamEnabled $expected" \
+			"$(jq '.autoDreamEnabled' "$FAKE_HOME/.claude/settings.json")" "$expected"
 	else
-		fail "Claude hook install over ${case%=*} succeeds"
+		fail "Claude hook install over $settings succeeds"
 	fi
 done
 
