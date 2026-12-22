@@ -67,10 +67,10 @@ In any repo, commit your work to the `haacked/*` branch you are on without askin
 In a repo that `gh repo view --json visibility` reports as `PRIVATE`, do these without asking when they are part of the task:
 
 - Push the `haacked/*` branch you are on, without force.
-- Open a draft PR for that branch. Pass `--force` to `create-pr`, which skips its preview.
+- Open a draft PR for that branch. Pass `--force` to `create-pr`, which skips its preview. When the branch starts from another branch whose PR has not merged, also pass `--parent <that branch>`, or the PR can open against the default branch.
 - Update that PR's title and description to match the code. When the PR is already ready, pass `--ready` to `create-pr`, or it turns the PR back into a draft.
 
-In a public repo, or when you can't read the visibility, ask before you push, or open or update a PR. This request does not extend to a force push, marking a PR ready, merging, enqueuing, or posting a comment or reply. Those keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to commit or push wins.
+In any other repo, or when you can't read the visibility, ask before you push, or open or update a PR. This request does not extend to a force push, marking a PR ready, merging, enqueuing, or posting a comment or reply. Those keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to commit or push wins.
 
 ## GitHub Operations
 
@@ -141,7 +141,7 @@ These rules govern every response, chat replies included. The `plain-writing` sk
 - Never use an em dash or an en dash. Use a comma, colon, semicolon, parenthesis, or a second sentence.
 - Start concise. Add detail only when it affects a decision or prevents a mistake.
 - When a turn ends with a result, a question, or a stop, open the reply for a reader who has been away and has forgotten the task. In five lines or fewer, say what the work is for, where it stands, and what you need from me, or that you don't need anything. Include any caveat that would change my decision. Put the rest below. Skip this opening when the reply only answers a question I just asked, or when a subagent reports to its caller. When a skill sets how a message opens, such as `Blocked:`, use that first.
-- Say what a finding number, step name, or internal name refers to the first time a reply uses it, or leave it out.
+- Say what a finding number, step name, or internal name refers to the first time a reply uses it, in direct answers too, or leave it out.
 - Keep text sent as me short: the point, the ask, and at most one reason. Hedge suggestions and ask questions instead of giving orders, because that leaves room for me being wrong.
 
 Before writing a PR description, review comment, report, design doc, or a message sent on my behalf, apply `plain-writing`. Skip it for commit messages, code comments, and chat replies, and skip it when the active skill already applies `plain-writing` itself, as `create-pr` does. Code comments skip the full pass but not the naming rule under Style: don't leave a label the reader has to decode.
