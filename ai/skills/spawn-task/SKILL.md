@@ -21,7 +21,7 @@ When this session runs under Switchboard (`SB_SESSION_ID` is set), the new sessi
 - `--plan`: ask the session to write a plan and wait for approval before it edits a file. `sb new` has no plan mode, so the request lives only in the prompt and nothing enforces it.
 - `--go`: start the session with `/go --unattended`, using the brief as its plan. The run opens the PR, marks it ready, and watches CI. It does not merge.
 
-When the task changes code, the user named neither `--plan` nor another way to finish, and `gh repo view --json visibility` reports the repo as `PRIVATE`, pass `--go`. In a public repo, pass it only when the user asked for `/go`, because the run pushes and marks the PR ready. Leave it out for an investigation, a question, or a task whose result is not a PR. The user should not have to come back only to start the pipeline.
+When the task changes code, the user named neither `--plan` nor another way to finish, and `gh repo view --json visibility` reports the repo as `PRIVATE`, pass `--go`. In a public repo, pass it only when the user asked for `/go`, because the run pushes and marks the PR ready. Leave it out for an investigation, a question, or a task whose result is not a PR.
 
 Every new session starts in auto permission mode unless Switchboard's `autoMode` setting is false.
 
@@ -47,7 +47,7 @@ Include:
 2. **Context**: what this conversation already established. Give links (issue, PR, Slack thread), file paths with line numbers, findings, decisions the user made, and approaches already ruled out, so the new session does not repeat the work. Name the plan file when one exists.
 3. **Where it runs**: the branch and its base, and for a stack, what the parent branch changes.
 4. **Constraints**: the scope, what not to touch, and any rules the user stated for this task.
-5. **Finish**: what to do when the work is done. Use the user's instruction when they gave one. With `--go`, `/go` pushes and opens the PR itself, so leave this out. For an investigation, default to "Report the findings, then stop." Otherwise say what result to leave and where. In a public repo, that is a local commit and a question before the push. In a private repo, do not tell the session to ask before it pushes unless the user wants that.
+5. **Finish**: what to do when the work is done. Use the user's instruction when they gave one. With `--go`, `/go` pushes and opens the PR itself, so leave this out. For an investigation, default to "Report the findings, then stop." Otherwise say what result to leave and where. Leave out when to ask before a push, unless the user said, because the session loads that rule from the user's global instructions.
 
 Do not tell the new session to create a worktree or branch. It already runs in one.
 
@@ -80,4 +80,4 @@ On success the script prints `session=`, `name=`, and `worktree=` lines. On fail
 
 ## Step 4: Report
 
-Tell the user, in two or three lines: the session's name (`sb get <session id>` shows it, using the printed `session=` id, because names can repeat), the worktree path, and the branch with its base. Under Switchboard, add that the session is this one's child. Do not repeat the brief. Say where it is: the session's first prompt, or `.notes/brief.md` for `--existing`. Mention that `--plan` was only requested in the prompt when it was used. Say when the session runs `/go --unattended`, because that run marks its PR ready without asking.
+Tell the user, in two or three lines: the session's name (`sb get <session id>` shows it, using the printed `session=` id, because names can repeat), the worktree path, and the branch with its base. Under Switchboard, add that the session is this one's child. Do not repeat the brief. Say where it is: the session's first prompt, or `.notes/brief.md` for `--existing`. Mention that `--plan` was only requested in the prompt when it was used. Say when the session runs `/go --unattended`.

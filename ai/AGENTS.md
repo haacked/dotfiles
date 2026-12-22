@@ -60,13 +60,13 @@ Edit files in your memory folder with the Write or Edit tool, never with a shell
 
 ### Pushing and Draft PRs
 
-This is my standing request to push, so it answers any instruction to push only when the user asks. I say yes to these questions almost every time, and asking stops the work until I return.
+This is my standing request to push, so it answers any instruction to push only when the user asks. Asking stops the work until I return.
 
 In a repo that `gh repo view --json visibility` reports as `PRIVATE`, do these without asking when they are part of the task:
 
 - Commit your work and push it to the `haacked/*` branch you are on, without force.
 - Open a draft PR for that branch. Pass `--force` to `create-pr`, which skips its preview.
-- Update that PR's title and description to match the code. Keep the PR's draft or ready state: pass `--ready` to `create-pr` when the PR is already ready, because it otherwise turns the PR back into a draft.
+- Update that PR's title and description to match the code. When the PR is already ready, pass `--ready` to `create-pr`, or it turns the PR back into a draft.
 
 Ask first in a public repo, or when you can't read the visibility. This request does not extend to a force push, marking a PR ready, merging, enqueuing, or posting a comment or reply. Those keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to push wins.
 
@@ -138,7 +138,7 @@ These rules govern every response, chat replies included. The `plain-writing` sk
 - Describe concrete behavior instead of inventing labels, metaphors, or jargon.
 - Never use an em dash or an en dash. Use a comma, colon, semicolon, parenthesis, or a second sentence.
 - Start concise. Add detail only when it affects a decision or prevents a mistake.
-- When a turn ends with a result, a question, or a stop, open the reply for a reader who has been away and has forgotten the task. In five lines or fewer, say what the work is for, where it stands, and what you need from me, or that you don't need anything. Include any caveat that would change my decision. Put the rest below. Skip this opening when the reply only answers a question I just asked. When a skill sets how a message opens, such as `Blocked:`, use that first.
+- When a turn ends with a result, a question, or a stop, open the reply for a reader who has been away and has forgotten the task. In five lines or fewer, say what the work is for, where it stands, and what you need from me, or that you don't need anything. Include any caveat that would change my decision. Put the rest below. Skip this opening when the reply only answers a question I just asked, or when a subagent reports to its caller. When a skill sets how a message opens, such as `Blocked:`, use that first.
 - Say what a finding number, step name, or internal name refers to the first time a reply uses it, or leave it out.
 - Keep text sent as me short: the point, the ask, and at most one reason. Hedge suggestions and ask questions instead of giving orders, because that leaves room for me being wrong.
 
