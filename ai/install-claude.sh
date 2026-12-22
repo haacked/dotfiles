@@ -542,6 +542,13 @@ EOF
     if merge_json_settings "$SETTINGS_FILE" "$HOOKS_CONFIG" "hooks"; then
         success "Configured Claude Code hooks"
     fi
+
+    # An explicit false is how a machine opts out, so set only a missing key.
+    if ! jq -e 'has("autoDreamEnabled")' "$SETTINGS_FILE" > /dev/null 2>&1; then
+        if merge_json_settings "$SETTINGS_FILE" '{"autoDreamEnabled": true}' "background memory consolidation"; then
+            success "Enabled background memory consolidation"
+        fi
+    fi
 fi
 
 # Configure terminal bell notifications (global config, not settings.json)

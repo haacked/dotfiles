@@ -426,6 +426,16 @@ else
 	fail "Claude hook install over an older Stop hook succeeds"
 fi
 
+for case in '{}=true' '{"autoDreamEnabled": false}=false'; do
+	printf '%s\n' "${case%=*}" >"$FAKE_HOME/.claude/settings.json"
+	if run_installer "$CLAUDE_INSTALLER" --hooks-only; then
+		check_eq "Install over ${case%=*} leaves autoDreamEnabled ${case##*=}" \
+			"$(jq '.autoDreamEnabled' "$FAKE_HOME/.claude/settings.json")" "${case##*=}"
+	else
+		fail "Claude hook install over ${case%=*} succeeds"
+	fi
+done
+
 printf '%s\n' '{"skillOverrides": {"my-skill": "on"}}' >"$FAKE_HOME/.claude/settings.json"
 if run_installer "$CLAUDE_INSTALLER" --skills-only; then
 	check_eq "Skill install turns off a skill the repo keeps disabled" \
