@@ -40,21 +40,23 @@ For each entry in `settings.local.json`:
 
 1. **Check if already covered** - Is there a wildcard in `settings.json` that covers this?
    - `Bash(git commit -m "Fix bug")` is covered by `Bash(git commit:*)`
-   - `Bash(curl https://api.example.com)` is covered by `Bash(curl:*)`
+   - `Bash(gh pr view 12)` is covered by `Bash(gh pr view:*)`
 
 2. **Identify pattern opportunities** - Group similar commands:
-   - Multiple `kubectl` commands → suggest `Bash(kubectl:*)`
-   - Multiple `docker` commands → suggest `Bash(docker:*)`
+   - Multiple `kubectl get` commands → suggest `Bash(kubectl get:*)`
+   - Multiple `docker ps` commands → suggest `Bash(docker ps:*)`
    - Multiple WebFetch for same domain → suggest `WebFetch(https://example.com/*)`
 
 3. **Decide global vs local** - Where should the pattern live?
-   - **Global (configure script)**: General-purpose tools used across projects (`npx`, `python`, `docker compose`, etc.)
+   - **Global (configure script)**: General-purpose tools used across projects (`rg`, `pytest`, `gh pr view`, etc.)
    - **Local (settings.local.json)**: Project-specific commands, or write operations you only want for that project (e.g., `git push` for a personal repo)
 
 4. **Assess safety** - Consider if the pattern is safe for auto-approval:
+   - An allow rule skips auto mode's classifier, so the rule must be safe for every command it matches
    - Read-only commands: Generally safe
    - Commands with side effects: Flag for review; consider keeping them per-project in local settings (e.g. `git push` for a personal repo)
    - Overly broad patterns: Warn about security implications
+   - Never suggest a rule in `RETIRED_RULES` in the configure script, or another rule that lets a command run arbitrary code (`python`, `npx`, `bash`, `ssh`) or delete work that nothing can restore (`git reset`, `git checkout`)
    - Never suggest auto-approving `sudo`, permission-loosening patterns like `chmod 777`, or anything that could expose credentials or secrets
 
 ### Step 3: Present Analysis
@@ -80,8 +82,8 @@ These patterns would consolidate multiple specific entries:
 
 | Pattern | Covers | Safety |
 |---------|--------|--------|
-| Bash(kubectl:*) | 4 entries | ✅ Safe (read-heavy) |
-| Bash(docker exec:*) | 3 entries | ⚠️ Review (can modify) |
+| Bash(kubectl get:*) | 4 entries | ✅ Safe (read-only) |
+| Bash(docker network:*) | 3 entries | ⚠️ Review (can modify) |
 
 ### Uncategorized
 These entries don't fit a pattern (one-offs):
@@ -113,8 +115,7 @@ Based on the action argument:
 When adding patterns to `configure-tool-permissions.sh`:
 
 1. Add new entries to the `PERMISSIONS_CONFIG` JSON array
-2. Add at least one new entry to the validation `if` statement so the script knows to re-run
-3. Run the script to apply changes: `~/.dotfiles/ai/configure-tool-permissions.sh`
-4. Run cleanup to remove now-redundant entries from the current project's local settings: `scripts/cleanup-settings-local.sh`
+2. Run the script to apply changes: `~/.dotfiles/ai/configure-tool-permissions.sh`
+3. Run cleanup to remove now-redundant entries from the current project's local settings: `scripts/cleanup-settings-local.sh`
 
-**Important**: The configure script *merges* new entries into `settings.json` but never removes existing ones. This means `settings.json` also accumulates "don't ask again" entries over time. The cleanup script only cleans `settings.local.json`. To fully clean `settings.json`, you'd need to manually remove redundant entries or rebuild it from the script.
+**Important**: The configure script *merges* new entries into `settings.json` and removes only the allow rules in its `RETIRED_RULES` list and the auto mode environment entries that it replaces. This means `settings.json` also accumulates "don't ask again" entries over time. The cleanup script only cleans `settings.local.json`. To fully clean `settings.json`, remove redundant entries by hand, or add a rule to `RETIRED_RULES` to remove it on every machine.

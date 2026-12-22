@@ -443,6 +443,8 @@ allowed() { # rule
 }
 retired_rules=('Bash(gh api:*)' 'Bash(bash:*)' 'Bash(zsh:*)' 'Bash(curl:*)' 'Bash(python:*)' 'Bash(python3:*)' 'Bash(node:*)'
 	'Bash(python -c:*)' 'Bash(source:*)' 'Bash(npx:*)' 'Bash(xargs:*)' 'Bash(claude:*)'
+	'Bash(find:*)' 'Bash(ssh:*)' 'Bash(osascript:*)' 'Bash(git checkout:*)' 'Bash(git reset:*)' 'Bash(git stash:*)'
+	'Bash(git worktree:*)' 'Bash(redis-cli:*)' 'Bash(docker rm:*)'
 	'Bash(* > /tmp/*)' 'Bash(DJANGO_SETTINGS_MODULE=:*)')
 jq -n --args '{"permissions": {"allow": ($ARGS.positional + ["Bash(my-own-tool:*)"])}}' "${retired_rules[@]}" >"$FAKE_HOME/.claude/settings.json"
 if run_installer "${REPO_ROOT}/ai/configure-tool-permissions.sh"; then
@@ -457,6 +459,44 @@ if run_installer "${REPO_ROOT}/ai/configure-tool-permissions.sh"; then
 	check "Permissions add the shipped rules" allowed 'Bash(git log:*)'
 else
 	fail "Permission configuration succeeds"
+fi
+
+# Prints how many auto mode environment entries match a pattern.
+environment_count() { # regex
+	jq --arg regex "$1" '[.autoMode.environment[] | select(test($regex))] | length' "$FAKE_HOME/.claude/settings.json"
+}
+cat >"$FAKE_HOME/.claude/settings.json" <<'JSON'
+{
+  "permissions": {"allow": ["mcp__posthog-db__*", "mcp__chrome-devtools__*", "Bash(git log:*)"], "deny": ["Bash(my-denied-tool:*)"]},
+  "autoMode": {
+    "allow": ["$defaults", "My own rule"],
+    "environment": [
+      "### Org-wide",
+      "**Organization**: OldOrg",
+      "**Source control**: OldOrg/one-repo only",
+      "**Trusted repo**: OldOrg/one-repo",
+      "**Network posture**: None configured",
+      "**Key internal services**: my-service.example.com",
+      "my own note"
+    ]
+  }
+}
+JSON
+if run_installer "${REPO_ROOT}/ai/configure-tool-permissions.sh"; then
+	check_eq "Permissions keep the default auto mode environment" "$(environment_count '^[$]defaults$')" "1"
+	check_eq "Permissions replace environment entries for one repository" "$(environment_count 'OldOrg')" "0"
+	check_eq "Permissions remove environment entries that the defaults supply" "$(environment_count '^###|None configured')" "0"
+	check_eq "Permissions write one source control entry" "$(environment_count '^[*]+Source control')" "1"
+	check_eq "Permissions keep hand-added environment entries" "$(environment_count 'my-service|my own note')" "2"
+	check_eq "Permissions keep a hand-added auto mode rule" \
+		"$(jq '.autoMode.allow | index("My own rule") != null' "$FAKE_HOME/.claude/settings.json")" "true"
+	check_eq "Permissions keep a deny rule" "$(jq -r '.permissions.deny[0]' "$FAKE_HOME/.claude/settings.json")" "Bash(my-denied-tool:*)"
+	check "Permissions add new rules beside existing ones" allowed 'Bash(git stash list:*)'
+	cp "$FAKE_HOME/.claude/settings.json" "${TEST_ROOT}/permissions-first-run.json"
+	run_installer "${REPO_ROOT}/ai/configure-tool-permissions.sh"
+	check "A second permission run changes nothing" cmp -s "$FAKE_HOME/.claude/settings.json" "${TEST_ROOT}/permissions-first-run.json"
+else
+	fail "Permission configuration over a generated environment succeeds"
 fi
 
 # The MCP env helpers are the one place the shared inventory forks per platform,

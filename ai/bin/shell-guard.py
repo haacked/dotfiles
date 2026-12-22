@@ -7,6 +7,7 @@ It refuses:
 - gh commands that print the token, sign in, install an extension, change account keys, delete a repository, or make code public;
 - a git commit or push that skips the repository's hooks;
 - a force-push with `--force`, `-f` or a `+` refspec, even beside `--force-with-lease`, because git then skips the lease check;
+- a git command that discards uncommitted work across the whole tree, such as `git reset --hard`, `git checkout .` or `git clean -fd`, and `git stash clear`;
 - `pkill -f`, and `pgrep -f` that feeds `kill`, when the pattern matches the agent's own shell.
 
 Each refusal says what to do instead.
@@ -14,6 +15,8 @@ Each refusal says what to do instead.
 The hook reads the command with a small shell tokenizer, not a full shell parser. It catches a model that runs an injected instruction as written. It does not stop a person who writes a command to get past it, for example through a variable, an alias, or a script file.
 
 A `: __review-commit__` no-op command lets a `git commit` in the same command line skip hooks. The address-pr-reviews skill uses it for a temporary commit that only a reviewer reads. It exempts no other rule.
+
+A command that discards changes only in the paths it names, such as `git checkout -- app.py`, passes. Auto mode's classifier judges it. Paths that come from `$(…)`, `xargs`, `find -exec` or a pathspec file do not count as named.
 
 The rules follow the guards in PostHog/hedge (MIT), rewritten here.
 """
@@ -30,8 +33,8 @@ SUB = "\x00"
 MAX_DEPTH = 4
 REVIEW_COMMIT_MARKER = "__review-commit__"
 
-DOWNLOAD, DECODE, TOKEN, EXTENSION, KEYS, PUBLISH, HOOKS, FORCE, KILL = (
-    "download", "decode", "token", "extension", "keys", "publish", "hooks", "force", "kill"
+DOWNLOAD, DECODE, TOKEN, EXTENSION, KEYS, PUBLISH, HOOKS, FORCE, DISCARD, KILL = (
+    "download", "decode", "token", "extension", "keys", "publish", "hooks", "force", "discard", "kill"
 )
 
 REASONS = {
@@ -54,6 +57,12 @@ REASONS = {
     "`--force`, `-f` and a `+` refspec overwrite the remote branch even when it has commits nobody here has seen, "
     "and they turn off `--force-with-lease` when both are given. "
     "Use `git push --force-with-lease` alone, best with an expected value: `--force-with-lease=refs/heads/<branch>:<sha>`.",
+    DISCARD: "This command can discard uncommitted work across the whole tree, and git cannot bring that work back. "
+    "To move the branch, use `git reset --keep <commit>` or `git switch <branch>`, which stop when they would overwrite an uncommitted change in a file. "
+    "To set changes aside, use `git stash push -u -m '<unique tag>'`. "
+    "To undo your own edits, name each file: `git restore --staged --worktree <file>`. "
+    "To delete untracked files, list them with `git clean -nd`, then name the paths. "
+    "If the user wants everything discarded, ask the user to run the command.",
     KILL: "This command matches processes by their full command line. The pattern also matches the agent's own shell, "
     "which holds this command's text, so it kills the tool call. "
     "Find the PID with `pgrep -a <name>` or `ps`, then run `kill <pid>`. "
@@ -82,6 +91,9 @@ KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", 
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 
 GIT_VALUED_GLOBALS = {"-c", "-C", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+# Matches a pathspec that covers a whole directory tree: `.`, `..`, `*`, `:/`, `:(top)`, or any exclusion such as `:!docs`.
+# It also matches a path that contains a command substitution, because the guard cannot read what the substitution prints.
+WHOLE_TREE = re.compile(rf"^(?::(?:/|\([^)]*\))?)?[./*]*$|^:(?:[!^]|\([^)]*exclude)|{SUB}")
 PGREP_VALUED = "dgGPstuUF"
 PGREP_VALUED_LONG = {
     "--delimiter", "--pgroup", "--group", "--parent", "--session", "--terminal", "--euid", "--uid",
@@ -298,7 +310,7 @@ class Scanner:
             text.append(SUB)
         elif self.peek(2) == "${":
             self.skip_balanced("{", "}")
-            text.append(SUB)
+            text.append("${}")
         elif self.peek() == "`":
             end = self.i + 1
             while end < len(self.s) and self.s[end] != "`":
@@ -467,6 +479,10 @@ def inline_scripts(command: Command) -> list:
     """Returns the shell text that `eval`, `sh -c` or a shell reading a heredoc runs."""
     if command.name == "eval":
         return texts(command.args)
+    if command.name == "git":
+        _, sub, words = git_subcommand(command.args)
+        if sub == "submodule" and "foreach" in words:
+            return [" ".join(w for w in words[words.index("foreach") + 1:] if w != "--recursive")]
     if command.name not in SHELLS:
         return []
     if reads_program_from_stdin(command):
@@ -532,9 +548,13 @@ def git_subcommand(args):
     return configs, "", []
 
 
+def abbreviates(arg: str, option: str, shortest: str) -> bool:
+    """Reports whether `arg` is `option` or a prefix of it, no shorter than `shortest`, that git accepts as that option."""
+    return arg.startswith(shortest) and option.startswith(arg)
+
+
 def is_no_verify(arg: str) -> bool:
-    """Reports whether `arg` is `--no-verify` or a prefix of it that git accepts as that option."""
-    return len(arg) >= len("--no-ve") and "--no-verify".startswith(arg)
+    return abbreviates(arg, "--no-verify", "--no-ve")
 
 
 def commit_skips_hooks(words: list) -> bool:
@@ -556,8 +576,59 @@ def commit_skips_hooks(words: list) -> bool:
     return False
 
 
+def operands(options: list, valued: str, valued_long: str) -> list:
+    """Returns the words that are neither options nor the value of a `valued` short option or the `valued_long` option."""
+    named, skip = [], False
+    for arg in options:
+        if skip:
+            skip = False
+        elif arg == valued_long or takes_next(arg, valued):
+            skip = True
+        elif not arg.startswith("-"):
+            named.append(arg)
+    return named
+
+
+def discards_whole_tree(sub: str, words: list) -> bool:
+    """Reports whether a git command can discard uncommitted work that it does not name."""
+    split = words.index("--") if "--" in words else len(words)
+    options, paths = words[:split], words[split + 1:]
+
+    def has(option: str, shortest: str, letter: str = "", valued: str = "") -> bool:
+        return any(abbreviates(w, option, shortest) or (letter and in_cluster(w, letter, valued)) for w in options)
+
+    whole_tree = any(WHOLE_TREE.search(w) for w in options + paths)
+    from_file = has("--pathspec-from-file", "--pathspec-from") or any(w.startswith("--pathspec-from-file=") for w in options)
+    if sub == "reset":
+        return has("--hard", "--ha") or has("--merge", "--me")
+    if sub == "checkout":
+        # Before `--`, a substitution usually names a branch.
+        whole_tree = any(WHOLE_TREE.search(w) for w in [w.replace(SUB, "$") for w in options] + paths)
+        return whole_tree or from_file or (not paths and has("--force", "--f", "f", "bBU"))
+    if sub == "switch":
+        return has("--force", "--f", "f", "cC") or has("--discard-changes", "--di")
+    if sub == "restore":
+        index_only = has("--staged", "--st", "S", "sU") and not has("--worktree", "--w", "W", "sU")
+        named = operands(options, "sU", "--source") + paths
+        return (from_file or any(WHOLE_TREE.search(w) for w in named)) and not index_only
+    if sub == "rm":
+        return (whole_tree or from_file) and has("--force", "--f", "f") and not has("--cached", "--c")
+    if sub == "checkout-index":
+        return has("--all", "--a", "a") and has("--force", "--f", "f")
+    if sub == "read-tree":
+        return has("--reset", "--res") and has("-u", "-u")
+    if sub == "submodule":
+        return "update" in options and has("--force", "--f", "f")
+    if sub == "clean":
+        named = operands(options, "e", "--exclude") + paths
+        return not has("--dry-run", "--d", "n", "e") and (not named or any(WHOLE_TREE.search(w) for w in named))
+    return sub == "stash" and options[:1] == ["clear"]
+
+
 def git_risk(args, marker: bool) -> str | None:
     configs, sub, words = git_subcommand(args)
+    if discards_whole_tree(sub, words):
+        return DISCARD
     if sub not in ("commit", "push"):
         return None
     overrides_hooks = any(c.split("=", 1)[0].lower() == "core.hookspath" for c in configs)
@@ -621,9 +692,24 @@ def has_marker(script: list) -> bool:
     return any(command.name == ":" and texts(command.args) == [REVIEW_COMMIT_MARKER] for pipeline in script for command in pipeline)
 
 
+def runs_git_on_listed_paths(command: Command) -> bool:
+    """Reports whether `xargs` or `find -exec` runs a git command that discards changes in paths the guard cannot read."""
+    if command.name not in ("xargs", "find"):
+        return False
+    for index, arg in enumerate(command.args):
+        if os.path.basename(arg.text) == "git" and (
+            command.name == "xargs" or command.args[index - 1].text in ("-exec", "-execdir", "-ok", "-okdir")
+        ):
+            _, sub, words = git_subcommand(command.args[index + 1:])
+            return discards_whole_tree(sub, words + ([] if "--" in words else ["--"]) + [SUB])
+    return False
+
+
 def gh_or_git_risk(script: list) -> str | None:
     marker = has_marker(script)
     for command in commands(script):
+        if runs_git_on_listed_paths(command):
+            return DISCARD
         found = gh_exposure(command.args) if command.name == "gh" else git_risk(command.args, marker) if command.name == "git" else None
         if found:
             return found
