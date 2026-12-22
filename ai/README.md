@@ -38,6 +38,12 @@ A snapshot builds its commit in a private index that starts empty and receives o
 
 Only `~/.claude` is tracked. The other account folders (`~/.claude-max`, `~/.claude-personal`, `~/.claude-automation`) hold their own `projects` copies, most of them stale clones of `~/.claude/projects`, and they are left out for now.
 
+## Intervention report
+
+`bin/claude-interventions` prints how often you stepped in to Claude Code sessions, against the same length of time before. It counts with fixed rules over the main-session transcripts of `~/.claude` and every `~/.claude-*` account. A follow-up is a message you typed after a session's opening prompt. Slash commands, Switchboard messages, docket scratch runs, print-mode runs, one-word test prompts, and a long message that three or more sessions received word for word do not count. A yes/no question is a reply whose last sentence opens with a word such as "want", "should", or "do", ends in a question mark, and has no "or". Merged PRs are the ones you authored on GitHub, so a PR that a cloud agent authored for you is missing.
+
+Transcripts do not record a permission prompt that you approve, so `ai/bin/log-permission-prompt.sh` does. It runs on Claude Code's `PermissionRequest` event, which fires when a call is about to prompt and not when a rule or auto mode approves it. The hook appends the time, repo, session ID, account, permission mode, and tool name to `~/.local/state/permission-prompts/prompts.jsonl`. For Bash it adds the name of the command's first program, and only when that name is a program on this machine. It leaves out question prompts, which the transcripts already record, and print-mode runs, where nobody sees a prompt. Claude Code does not fire the event for a sandboxed command's network request, so the log misses those prompts. `install-claude.sh --hooks-only` registers the hook in `~/.claude/settings.json`, which the other accounts link to.
+
 ## Shared sources
 
 - `AGENTS.md` contains global instructions and is linked as `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`.

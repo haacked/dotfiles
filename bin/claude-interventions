@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""
+Report how often Phil had to step in to a Claude Code session, against the period before.
+
+Usage:
+  claude-interventions                      The last seven days
+  claude-interventions --days 14            The last 14 days
+  claude-interventions --since 2026-12-01 --until 2026-12-08
+
+A date means midnight local time, and --until is exclusive. Both options also
+take a time, such as 2026-12-01T09:30.
+
+The counts come from fixed rules over the transcripts of ~/.claude and each
+~/.claude-* account. Permission prompts come from the log that
+ai/bin/log-permission-prompt.sh writes.
+"""
+
+import argparse
+import collections
+import concurrent.futures
+import datetime as dt
+import glob
+import json
+import os
+import re
+import subprocess
+
+WORKERS = 6
+DEFAULT_LOG = "~/.local/state/permission-prompts/prompts.jsonl"
+
+# A line without one of these strings holds nothing the report counts. The check
+# is much cheaper than parsing the line.
+LINE_MARKERS = ('"type":"user"', '"type":"assistant"', '"queued_command"')
+
+# Switchboard and one-word test prompts. The transcript marks them as typed by a person.
+AUTOMATED = re.compile(r"switchboard|reply with the single word", re.I)
+# The same long message in this many sessions was sent by a script.
+BROADCAST_SESSIONS = 3
+BROADCAST_LENGTH = 40
+
+TLDR = re.compile(r"\btl;?\s?dr\b", re.I)
+PLAIN_YES = re.compile(r"(yes|yeah|yep|yup|sure|ok|okay|go ahead|do it)( please)?[.!]*", re.I)
+YES_NO_OPENER = re.compile(
+    r"(?:\W|\b(?:and|so|or)\b)*"
+    r"(?:want|do|does|did|is|are|was|were|can|could|should|shall|will|would|may|has|have|ok|okay|any)\b",
+    re.I,
+)
+
+SHARE = "{:.1%}"
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+
+
+def ends_in_yes_no_question(reply):
+    """True when the reply's last sentence is a question that opens like a yes/no question and offers no "or"."""
+    reply = reply.rstrip(" \n\t*_)`\"”")
+    if not reply.endswith("?"):
+        return False
+    sentence = re.split(r"(?<=[.!?:])\s+|\n+", reply)[-1]
+    return bool(YES_NO_OPENER.match(sentence)) and not re.search(r"\bor\b", sentence, re.I)
+
+
+def scan(path):
+    """Return one transcript's messages from people and other sessions, and its answered question prompts."""
+    events = []
+    reply = ""
+    questions = set()
+
+    def add(kind, entry, text=""):
+        events.append(
+            {
+                "id": entry.get("uuid"),
+                "ts": entry.get("timestamp", ""),
+                "session": entry.get("sessionId"),
+                "kind": kind,
+                "cli": entry.get("entrypoint") == "cli",
+                "command": "<command-name>" in text,
+                "blank": not text.strip(),
+                "automated": bool(AUTOMATED.match(text.strip())),
+                "long_text": text.strip() if len(text.strip()) >= BROADCAST_LENGTH else None,
+                "after_yes_no": ends_in_yes_no_question(reply),
+                "plain_yes": bool(PLAIN_YES.fullmatch(text.strip())),
+                "tldr": bool(TLDR.search(text)),
+            }
+        )
+
+    with open(path, errors="replace") as lines:
+        for line in lines:
+            if not any(marker in line for marker in LINE_MARKERS):
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("isSidechain"):
+                continue
+            kind = entry.get("type")
+            if kind == "attachment":
+                attachment = entry.get("attachment") or {}
+                origin = (attachment.get("origin") or {}).get("kind")
+                if attachment.get("type") == "queued_command" and origin in ("human", "peer"):
+                    add(origin, entry, text_of(attachment.get("prompt")))
+                continue
+            if kind not in ("user", "assistant"):
+                continue
+            content = (entry.get("message") or {}).get("content")
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+            if kind == "assistant":
+                reply = text_of(content) if text_of(content).strip() else reply
+                questions.update(b.get("id") for b in blocks if b.get("name") == "AskUserQuestion")
+                continue
+            if any(b.get("type") == "tool_result" and b.get("tool_use_id") in questions for b in blocks):
+                add("question", entry)
+            origin = (entry.get("origin") or {}).get("kind")
+            if origin in ("human", "peer"):
+                add(origin, entry, text_of(content))
+    return events
+
+
+def transcripts(home, since):
+    """Main-session transcripts of every account that were written to at or after `since`, largest first."""
+    found = []
+    for pattern in (".claude", ".claude-*"):
+        for projects in glob.glob(os.path.join(glob.escape(home), pattern, "projects")):
+            for root, dirs, files in os.walk(projects):
+                # docket runs its reviews in docket-scratch folders.
+                dirs[:] = [d for d in dirs if d != "subagents" and "docket-scratch" not in d]
+                for name in files:
+                    path = os.path.join(root, name)
+                    if name.endswith(".jsonl") and os.path.getmtime(path) >= since.timestamp():
+                        found.append(path)
+    return sorted(found, key=os.path.getsize, reverse=True)
+
+
+def follow_ups_and_questions(events):
+    """Drop copies, automated messages, commands and opening prompts, and return what is left."""
+    unique = {}
+    for event in sorted(events, key=lambda e: e["ts"]):
+        # Switchboard copies a transcript when it moves a session to another account.
+        unique.setdefault((event["id"], event["kind"]), event)
+    events = [e for e in unique.values() if e["cli"]]
+
+    opening = {}
+    recipients = collections.defaultdict(set)
+    for event in events:
+        if event["kind"] != "question":
+            opening.setdefault(event["session"], event["id"])
+            if event["long_text"]:
+                recipients[event["long_text"]].add(event["session"])
+
+    def typed(event):
+        return not (
+            event["kind"] != "human"
+            or event["blank"]
+            or event["command"]
+            or event["automated"]
+            or len(recipients.get(event["long_text"], ())) >= BROADCAST_SESSIONS
+        )
+
+    follow_ups = [e for e in events if typed(e) and opening[e["session"]] != e["id"]]
+    return follow_ups, [e for e in events if e["kind"] == "question"]
+
+
+def utc(moment):
+    return moment.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def within(rows, start, end):
+    return [r for r in rows if utc(start) <= r["ts"] < utc(end)]
+
+
+def merged_prs(start, end):
+    """Count the PRs that the signed-in GitHub user authored and that merged in the period, or None on failure."""
+    query = f"is:pr author:@me merged:{utc(start)}Z..{utc(end - dt.timedelta(seconds=1))}Z"
+    try:
+        result = subprocess.run(
+            ["gh", "api", "-X", "GET", "search/issues", "-f", f"q={query}", "--jq", ".total_count"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return int(result.stdout) if result.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def read_permission_log(path):
+    rows = []
+    try:
+        with open(path, errors="replace") as lines:
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                    rows.append({**row, "ts": str(row["ts"]), "tool": str(row["tool"])})
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return sorted(rows, key=lambda r: r["ts"])
+
+
+def permission_count(log, start, end, partial):
+    """Count the logged prompts, or None when the log does not reach the period.
+
+    With `partial`, a log that starts inside the period reaches it.
+    """
+    if not log or log[0]["ts"] >= utc(end) or (log[0]["ts"] > utc(start) and not partial):
+        return None
+    return len(within(log, start, end))
+
+
+def ratio(count, total):
+    return None if count is None or not total else count / total
+
+
+def table(rows):
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    return "\n".join(
+        "  ".join(cell.ljust(w) if i == 0 else cell.rjust(w) for i, (cell, w) in enumerate(zip(row, widths))).rstrip()
+        for row in rows
+    )
+
+
+def number(value, style="{:,}"):
+    return "n/a" if value is None else style.format(value)
+
+
+def change(now, before, style):
+    if now is None or not before:
+        return "n/a"
+    if style == SHARE:
+        return f"{100 * (now - before):+.1f} pts"
+    return f"{100 * (now - before) / before:+.0f}%"
+
+
+def metrics(follow_ups, questions, prs, prompts):
+    total = len(follow_ups)
+    after_yes_no, plain_yes, tldr = (
+        sum(e[key] for e in follow_ups) for key in ("after_yes_no", "plain_yes", "tldr")
+    )
+    sessions = len({e["session"] for e in follow_ups})
+    return [
+        ("Typed follow-ups", total, "{:,}"),
+        ("  sessions with one", sessions, "{:,}"),
+        ("  per such session", ratio(total, sessions), "{:.1f}"),
+        ("  per merged PR", ratio(total, prs), "{:.1f}"),
+        ("After a yes/no question", after_yes_no, "{:,}"),
+        ("  share of follow-ups", ratio(after_yes_no, total), SHARE),
+        ("Plain yes replies", plain_yes, "{:,}"),
+        ("  share of follow-ups", ratio(plain_yes, total), SHARE),
+        ("TL;DR requests", tldr, "{:,}"),
+        ("  share of follow-ups", ratio(tldr, total), SHARE),
+        ("Question prompts", len(questions), "{:,}"),
+        ("Permission prompts", prompts, "{:,}"),
+        ("Merged PRs", prs, "{:,}"),
+    ]
+
+
+def breakdown(title, key, now, before, before_known, limit=10):
+    counts = collections.Counter(key(r) for r in now)
+    earlier = collections.Counter(key(r) for r in before)
+    names = sorted(counts | earlier, key=lambda n: (-counts[n], -earlier[n], n))
+    rows = [(title, "This", "Before")]
+    rows += [(n, str(counts[n]), str(earlier[n]) if before_known else "n/a") for n in names[:limit]]
+    more = f"\n({len(names) - limit} more)" if len(names) > limit else ""
+    return table(rows) + more
+
+
+def parse_args(argv=None):
+    def moment(value):
+        return dt.datetime.fromisoformat(value).astimezone()
+
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--days", type=float, help="length of the period (default: 7)")
+    parser.add_argument("--since", type=moment, help="start of the period")
+    parser.add_argument("--until", type=moment, help="end of the period (default: now)")
+    args = parser.parse_args(argv)
+    if args.since and args.days is not None:
+        parser.error("use --since or --days, not both")
+    args.until = args.until or dt.datetime.now().astimezone()
+    args.since = args.since or args.until - dt.timedelta(days=7 if args.days is None else args.days)
+    if args.since >= args.until:
+        parser.error("the period must start before it ends")
+    return args
+
+
+def main():
+    args = parse_args()
+    start, end = args.since, args.until
+    before = start - (end - start)
+    periods = [(start, end), (before, start)]
+
+    with concurrent.futures.ThreadPoolExecutor(2) as threads:
+        prs = [threads.submit(merged_prs, *period) for period in periods]
+        paths = transcripts(os.path.expanduser("~"), before)
+        with concurrent.futures.ProcessPoolExecutor(WORKERS) as pool:
+            events = [event for found in pool.map(scan, paths) for event in found]
+        prs = [future.result() for future in prs]
+
+    follow_ups, questions = follow_ups_and_questions(events)
+    log_path = os.environ.get("PERMISSION_PROMPT_LOG") or os.path.expanduser(DEFAULT_LOG)
+    log = read_permission_log(log_path)
+    # A partial count before a full one would look like an increase.
+    counts = [permission_count(log, *period, partial=period == periods[0]) for period in periods]
+    now, earlier = (
+        metrics(within(follow_ups, *p), within(questions, *p), pr, count)
+        for p, pr, count in zip(periods, prs, counts)
+    )
+
+    day = "%b %d %H:%M"
+    print(f"Interventions, {start:{day}} to {end:{day}}, against {before:{day}} to {start:{day}}\n")
+    rows = [("", "This", "Before", "Change")]
+    for (name, value, style), (_, old, _) in zip(now, earlier):
+        rows.append((name, number(value, style), number(old, style), change(value, old, style)))
+    print(table(rows))
+
+    if counts[0]:
+        logged = [within(log, *period) for period in periods]
+        known = counts[1] is not None
+        print("\n" + breakdown("Permission prompts by tool", lambda r: " ".join(filter(None, (r["tool"], r.get("program")))), *logged, known))
+        print("\n" + breakdown("Permission prompts by repo", lambda r: r.get("repo") or "(no GitHub repo)", *logged, known))
+
+    print("\nMerged PRs are the ones you authored on GitHub. PRs that a cloud agent authored for you are not counted.")
+    if None in prs:
+        print("GitHub did not return a merged PR count.")
+    if not log:
+        print("No permission prompt is recorded yet. The log-permission-prompt.sh hook records them.")
+    elif log[0]["ts"] > utc(before):
+        print(f"The permission prompt log starts at {log[0]['ts']}, so earlier prompts are missing.")
+
+
+if __name__ == "__main__":
+    main()
