@@ -21,7 +21,7 @@ When this session runs under Switchboard (`SB_SESSION_ID` is set), the new sessi
 - `--plan`: ask the session to write a plan and wait for approval before it edits a file. `sb new` has no plan mode, so the request lives only in the prompt and nothing enforces it.
 - `--go`: start the session with `/go --unattended`, using the brief as its plan. The run opens the PR, marks it ready, and watches CI. It does not merge.
 
-When the task changes code, the user named neither `--plan` nor another way to finish, and `gh repo view --json visibility` reports the repo as `PRIVATE`, pass `--go`. In a public repo, pass it only when the user asked for `/go`, because the run pushes and marks the PR ready. Leave it out for an investigation, a question, or a task whose result is not a PR.
+When the task changes code, the user named neither `--plan` nor another way to finish, and the target repo is private, pass `--go`. To check, run `gh repo view --json visibility` in the checkout you pass as `--repo`, because the command reads the current directory's repo. It must report `PRIVATE`. With `--existing`, the branch must also be `haacked/*`. In a public repo, on another person's branch, or when the check fails, pass `--go` only when the user asked for `/go`, because the run pushes and marks the PR ready. Leave it out for an investigation, a question, or a task whose result is not a PR.
 
 Every new session starts in auto permission mode unless Switchboard's `autoMode` setting is false.
 
@@ -47,7 +47,7 @@ Include:
 2. **Context**: what this conversation already established. Give links (issue, PR, Slack thread), file paths with line numbers, findings, decisions the user made, and approaches already ruled out, so the new session does not repeat the work. Name the plan file when one exists.
 3. **Where it runs**: the branch and its base, and for a stack, what the parent branch changes.
 4. **Constraints**: the scope, what not to touch, and any rules the user stated for this task.
-5. **Finish**: what to do when the work is done. Use the user's instruction when they gave one. With `--go`, `/go` pushes and opens the PR itself, so leave this out. For an investigation, default to "Report the findings, then stop." Otherwise say what result to leave and where. Leave out when to ask before a push, unless the user said, because the session loads that rule from the user's global instructions.
+5. **Finish**: what to do when the work is done. Use the user's instruction when they gave one. With `--go`, `/go` pushes and opens the PR itself, so leave this out. For an investigation, default to "Report the findings, then stop." For a code change without `--go`, default to "Commit your work." Otherwise say what result to leave and where. Leave out when to ask before a push, unless the user said, because the session loads that rule from the user's global instructions.
 
 Do not tell the new session to create a worktree or branch. It already runs in one.
 

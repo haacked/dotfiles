@@ -60,15 +60,17 @@ Edit files in your memory folder with the Write or Edit tool, never with a shell
 
 ### Pushing and Draft PRs
 
-This is my standing request to push, so it answers any instruction to push only when the user asks. Asking stops the work until I return.
+This is my standing request to commit and push, so it answers any instruction to do either only when the user asks. Asking stops the work until I return.
+
+In any repo, commit your work to the `haacked/*` branch you are on without asking. Pass `--force` to the `commit` skill, which skips its preview.
 
 In a repo that `gh repo view --json visibility` reports as `PRIVATE`, do these without asking when they are part of the task:
 
-- Commit your work and push it to the `haacked/*` branch you are on, without force.
+- Push the `haacked/*` branch you are on, without force.
 - Open a draft PR for that branch. Pass `--force` to `create-pr`, which skips its preview.
 - Update that PR's title and description to match the code. When the PR is already ready, pass `--ready` to `create-pr`, or it turns the PR back into a draft.
 
-Ask first in a public repo, or when you can't read the visibility. This request does not extend to a force push, marking a PR ready, merging, enqueuing, or posting a comment or reply. Those keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to push wins.
+In a public repo, or when you can't read the visibility, ask before you push, or open or update a PR. This request does not extend to a force push, marking a PR ready, merging, enqueuing, or posting a comment or reply. Those keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to commit or push wins.
 
 ## GitHub Operations
 
@@ -134,7 +136,7 @@ See the `posthog-context` skill for repo-specific workflow, full database access
 
 These rules govern every response, chat replies included. The `plain-writing` skill owns the full rule set; what follows is only what must hold when no skill runs.
 
-- Lead with the answer, result, or decision.
+- Lead with the answer, result, or decision, except where the end-of-turn rule below sets the opening.
 - Describe concrete behavior instead of inventing labels, metaphors, or jargon.
 - Never use an em dash or an en dash. Use a comma, colon, semicolon, parenthesis, or a second sentence.
 - Start concise. Add detail only when it affects a decision or prevents a mistake.
