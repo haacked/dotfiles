@@ -64,7 +64,6 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(docker compose:*)",
       "Bash(docker network:*)",
       "Bash(echo:*)",
-      "Bash(find:*)",
       "Bash(flox activate:*)",
       "Bash(gawk:*)",
       "Bash(gh auth status:*)",
@@ -95,7 +94,6 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(git blame:*)",
       "Bash(git branch:*)",
       "Bash(git check-ignore:*)",
-      "Bash(git checkout:*)",
       "Bash(git cherry-pick:*)",
       "Bash(git commit:*)",
       "Bash(git config:*)",
@@ -107,15 +105,18 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(git rebase:*)",
       "Bash(git reflog:*)",
       "Bash(git remote:*)",
-      "Bash(git reset:*)",
       "Bash(git rev-list:*)",
       "Bash(git rev-parse:*)",
       "Bash(git shortlog:*)",
       "Bash(git show:*)",
-      "Bash(git stash:*)",
+      "Bash(git stash apply:*)",
+      "Bash(git stash list:*)",
+      "Bash(git stash push:*)",
+      "Bash(git stash show:*)",
       "Bash(git switch:*)",
       "Bash(git tag:*)",
-      "Bash(git worktree:*)",
+      "Bash(git worktree add:*)",
+      "Bash(git worktree list:*)",
       "Bash(grep:*)",
       "Bash(head:*)",
       "Bash(ln:*)",
@@ -125,7 +126,6 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(mypy:*)",
       "Bash(npm:*)",
       "Bash(openssl:*)",
-      "Bash(osascript:*)",
       "Bash(pbcopy:*)",
       "Bash(pip:*)",
       "Bash(pip3:*)",
@@ -134,7 +134,6 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(pytest:*)",
       "Bash(python -m mypy:*)",
       "Bash(python -m pytest:*)",
-      "Bash(redis-cli:*)",
       "Bash(rg:*)",
       "Bash(ruff:*)",
       "Bash(sb ls:*)",
@@ -142,7 +141,6 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "Bash(sed:*)",
       "Bash(snob:*)",
       "Bash(sort:*)",
-      "Bash(ssh:*)",
       "Bash(swift:*)",
       "Bash(tail:*)",
       "Bash(tmux:*)",
@@ -155,6 +153,15 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
     "allow": [
       "$defaults",
       "Local shell or script processing (jq, python, grep, cut, awk, cat, head, wc) of files that an earlier, already-approved posthog-cli or execute-sql call against production wrote to disk. For example, building a --keep-ids-file from a saved query result. The production read already happened, so reading that local file back is not a new production access."
+    ],
+    "environment": [
+      "$defaults",
+      "**Organization**: PostHog (github.com/PostHog). The user is an engineer there and also maintains personal projects under github.com/haacked.",
+      "**Primary use of Claude Code**: software development in PostHog repositories (the main app, the feature flags service, the SDKs, infrastructure config, and docs) and in the user's personal repositories.",
+      "**Source control**: The user works in repositories owned by github.com/PostHog and github.com/haacked, often in several during one session. This entry replaces the default Source control entry. It does not clear any content for a public repository.",
+      "**Repository visibility**: Mixed. PostHog/posthog, PostHog/posthog.com, the PostHog SDK repositories, and haacked/dotfiles are public. Treat any other repository as public unless the transcript shows that it is private.",
+      "**Default / protected branches**: `master` or `main`, whichever the repository uses as its default branch.",
+      "**Org-specific CLIs**: hogli (PostHog's developer CLI), posthog-cli, and sb (the user's session manager)."
     ]
   }
 }
@@ -169,8 +176,10 @@ EOF
 # "Bash(claude:*)" would also let the agent start a nested session with --dangerously-skip-permissions.
 # "Bash(* > /tmp/*)" matches any command that writes to /tmp, such as "bash -c '…' > /tmp/x".
 # "Bash(DJANGO_SETTINGS_MODULE=:*)" requires a space after the "=", so it matches no command.
+# The find, ssh and osascript rules also let any command run, through "find -exec", a remote shell and "do shell script".
+# The "git checkout", "git reset", "git stash", "git worktree", "redis-cli" and "docker rm" rules let a command delete work or data that nothing can restore.
 # The Grafana Loki tools no longer return logs, because Grafana's Loki datasources refuse reads.
-RETIRED_RULES='["Bash(cd :* && cargo:*)", "Bash(* > /tmp/*)", "Bash(DJANGO_SETTINGS_MODULE=:*)", "Bash(gh api:*)", "Bash(bash:*)", "Bash(zsh:*)", "Bash(curl:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(node:*)", "Bash(python -c:*)", "Bash(source:*)", "Bash(npx:*)", "Bash(xargs:*)", "Bash(claude:*)", "mcp__grafana__list_loki_label_names", "mcp__grafana__list_loki_label_values", "mcp__grafana__query_loki_logs", "mcp__grafana-eu__list_loki_label_names", "mcp__grafana-eu__list_loki_label_values", "mcp__grafana-eu__query_loki_logs"]'
+RETIRED_RULES='["Bash(cd :* && cargo:*)", "Bash(* > /tmp/*)", "Bash(DJANGO_SETTINGS_MODULE=:*)", "Bash(gh api:*)", "Bash(bash:*)", "Bash(zsh:*)", "Bash(curl:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(node:*)", "Bash(python -c:*)", "Bash(source:*)", "Bash(npx:*)", "Bash(xargs:*)", "Bash(claude:*)", "Bash(find:*)", "Bash(ssh:*)", "Bash(osascript:*)", "Bash(git checkout:*)", "Bash(git reset:*)", "Bash(git stash:*)", "Bash(git worktree:*)", "Bash(redis-cli:*)", "Bash(docker rm:*)", "mcp__grafana__list_loki_label_names", "mcp__grafana__list_loki_label_values", "mcp__grafana__query_loki_logs", "mcp__grafana-eu__list_loki_label_names", "mcp__grafana-eu__list_loki_label_values", "mcp__grafana-eu__query_loki_logs"]'
 if command -v jq > /dev/null 2>&1 && \
    jq -e --argjson retired "$RETIRED_RULES" '.permissions.allow[]? | select(test("\\*:\\*\\)$") or IN($retired[]))' "$SETTINGS_FILE" > /dev/null 2>&1; then
     if jq --argjson retired "$RETIRED_RULES" '.permissions.allow |= (map(select(IN($retired[]) | not) | sub("\\*:\\*\\)$"; "*)")) | unique)' "$SETTINGS_FILE" > "${SETTINGS_FILE}.tmp"; then
@@ -182,29 +191,28 @@ if command -v jq > /dev/null 2>&1 && \
     fi
 fi
 
-# Check if key permissions are configured
-if command -v jq > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "mcp__posthog-db__*")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "mcp__chrome-devtools__*")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Bash(cargo :*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Bash(git log:*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Bash(gh pr list:*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Bash(git diff:*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Bash(~/.claude/skills/*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Bash(~/.dotfiles/ai/skills/*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Bash(ruff:*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Fetch(*)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Read(/tmp/**)")' "$SETTINGS_FILE" > /dev/null 2>&1 && \
-   jq -e '.permissions.allow[] | select(. == "Read(//Users/haacked/dev/**)")' "$SETTINGS_FILE" > /dev/null 2>&1; then
-    success "Tool permissions already configured"
-else
-    # Merge permissions configuration using helper function
-    if merge_json_settings "$SETTINGS_FILE" "$PERMISSIONS_CONFIG" "MCP permissions"; then
-        success "Safe tool operations auto-approved"
-        info "Write/dangerous operations will still require approval:"
-        info "  - GitHub: create/update/merge operations"
-        info "  - Memory: create/delete operations"
-        info "  - Git: push operations (add/commit/read operations are auto-approved)"
-        info "  - GitHub CLI: create/merge operations (read operations are auto-approved)"
+# "/auto-mode-setup" writes environment entries that describe only the repository it runs in.
+# This step deletes the entries with these labels, and the merge below adds the ones from PERMISSIONS_CONFIG.
+# It also deletes the "None configured" entries and the headings, because "$defaults" supplies them.
+# It prints each entry that it deletes.
+REPLACED_ENVIRONMENT_LABELS='["Organization", "Primary use of Claude Code", "Source control", "Trusted repo", "Repository visibility", "Default / protected branches", "Org-specific CLIs"]'
+STALE_ENVIRONMENT=$(jq -c --argjson labels "$REPLACED_ENVIRONMENT_LABELS" --argjson new "$PERMISSIONS_CONFIG" '
+    [.autoMode.environment[]? | strings
+        | select(IN($new.autoMode.environment[]) | not)
+        | select(((capture("^\\*\\*(?<label>[^*]+)\\*\\*:") | IN(.label; $labels[])) // false)
+            or startswith("### ") or test("^\\*\\*[^*]+\\*\\*: None configured"))]' "$SETTINGS_FILE" 2> /dev/null)
+if [ -n "$STALE_ENVIRONMENT" ] && [ "$STALE_ENVIRONMENT" != "[]" ]; then
+    if jq --argjson stale "$STALE_ENVIRONMENT" '.autoMode.environment -= $stale' "$SETTINGS_FILE" > "${SETTINGS_FILE}.tmp"; then
+        mv "${SETTINGS_FILE}.tmp" "$SETTINGS_FILE"
+        info "Removed these auto mode environment entries:"
+        printf '%s\n' "$STALE_ENVIRONMENT" | jq -r '.[] | "  " + .'
+    else
+        rm -f "${SETTINGS_FILE}.tmp"
+        warning "Could not replace the auto mode environment entries"
     fi
+fi
+
+# Always merge. A check that skips the merge when some rules exist would keep new rules from landing.
+if merge_json_settings "$SETTINGS_FILE" "$PERMISSIONS_CONFIG" "MCP permissions"; then
+    success "Configured tool permissions and the auto mode environment"
 fi
