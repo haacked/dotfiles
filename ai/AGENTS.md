@@ -60,17 +60,17 @@ Edit files in your memory folder with the Write or Edit tool, never with a shell
 
 ### Pushing and Draft PRs
 
-This is my standing request to commit and push, so it answers any instruction to do either only when the user asks. Asking stops the work until I return.
+This is my standing request for the commits, pushes, and PR changes that this section allows, so it answers any instruction to make them only when the user asks. Asking stops the work until I return.
 
 In any repo, commit your work to the `haacked/*` branch you are on without asking. Pass `--force` to the `commit` skill, which skips its preview.
 
 In a repo that `gh repo view --json visibility` reports as `PRIVATE`, do these without asking when they are part of the task:
 
 - Push the `haacked/*` branch you are on, without force.
-- Open a draft PR for that branch. Pass `--force` to `create-pr`, which skips its preview. When the branch starts from another branch whose PR has not merged, also pass `--parent <that branch>`, or the PR can open against the default branch.
+- Open a draft PR for that branch. Pass `--force` to `create-pr`, which skips its preview. When the branch starts from another branch whose work has not merged, with or without a PR, also pass `--parent <that branch>`, or the PR can open against the default branch.
 - Update that PR's title and description to match the code. When the PR is already ready, pass `--ready` to `create-pr`, or it turns the PR back into a draft.
 
-In any other repo, or when you can't read the visibility, ask before you push, or open or update a PR. This request does not extend to a force push, marking a PR ready, merging, enqueuing, or posting a comment or reply. Those keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to commit or push wins.
+Ask before any other push or PR change, unless my request already covers it, as `/go` does. That includes every repo that is not `PRIVATE` or whose visibility you can't read, and every branch that is not `haacked/*`. This request does not extend to a force push, marking a PR ready, merging, enqueuing, or posting a comment or reply. Those keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to commit or push wins.
 
 ## GitHub Operations
 
