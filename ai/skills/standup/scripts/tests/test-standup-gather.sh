@@ -235,7 +235,7 @@ setup_full() {
         "$(raw_item 207 "${pp}" "" false "2026-11-01T11:00:00Z")"
     search_fixture reviewed \
         "$(raw_item 201 "${pp}" "posthog[bot]" false "2026-11-01T11:00:00Z")" \
-        "$(raw_item 204 "${pjs}" "posthog[bot]" false "2026-11-01T11:00:00Z")" \
+        "$(raw_item 204 "${pjs}" "inkeep[bot]" false "2026-11-01T11:00:00Z")" \
         "$(raw_item 206 "${pp}" "posthog[bot]" false "2026-11-01T11:00:00Z")"
 
     verified_fixture "$(pr_url "${pp}" 200)" haacked ""
@@ -294,6 +294,8 @@ assert "a PR haacked never reviewed or merged is dropped" \
 assert "a human-authored PR is dropped" \
     test "$(jq_out '[.. | objects | select(.url? == "https://github.com/PostHog/posthog/pull/202")] | length')" = 0
 assert "a human-authored PR is not looked up" lookup_skipped "$(pr_url "${pp}" 202)"
+assert "a PR with no author is dropped" \
+    test "$(jq_out '[.. | objects | select(.url? == "https://github.com/PostHog/posthog/pull/207")] | length')" = 0
 
 assert "a non-draft open PR carries its review requests" \
     test "$(jq_out '.open[] | select(.number == 300) | .review_requests')" = '["alice","bob"]'
