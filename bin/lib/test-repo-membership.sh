@@ -135,6 +135,11 @@ reset() {
   membership PostHog active
   membership pending-org pending
   not_in_org stranger-org
+  # GitHub answers 404 for a user's login too.
+  local login
+  for login in haacked someone haacked-evil; do
+    not_in_org "$login"
+  done
 }
 
 # ── Runner ──────────────────────────────────────────────────────────────────
@@ -177,7 +182,7 @@ reset; target haacked/x false; respond "api user" '{"login":"HAACKED"}'
 expect "own repo, login in different case" 0 haacked/x
 
 reset; target someone/x false
-expect "collaborator with admin on another user's repo" 3 '^someone/x: owned by someone, not by you$'
+expect "collaborator with admin on another user's repo" 3 '^someone/x: someone is neither you nor an organization you are a member of$'
 
 reset; target haacked-evil/x false
 expect "owner whose login starts with his" 3 haacked-evil/x
@@ -191,7 +196,7 @@ reset; target pending-org/x true
 expect "pending organization member" 3 '^pending-org/x: membership in the pending-org organization is pending$'
 
 reset; target stranger-org/x true
-expect "404 on the membership with admin on the repo" 3 '^stranger-org/x: not a member of the stranger-org organization$'
+expect "404 on the membership with admin on the repo" 3 '^stranger-org/x: stranger-org is neither you nor an organization you are a member of$'
 
 reset; target sso-org/x true
 respond_http_error "api user/memberships/orgs/sso-org" 403 "Resource protected by organization SAML enforcement"
@@ -244,10 +249,19 @@ expect "parent lookup returns invalid JSON" 1 '(haacked|PostHog)/x'
 reset; respond "repo view" "$(repo_json haacked/x false | jq -c '.isFork = true')"
 expect "fork without a parent in the response" 1 ''
 
-for field in nameWithOwner owner url isFork isInOrganization; do
+for field in nameWithOwner owner url isFork; do
   reset; respond "repo view" "$(repo_json haacked/x false | jq -c "del(.$field)")"
   expect "$field missing from the response" 1 ''
 done
+
+reset; target haacked/x true PostHog/x; parent PostHog/x true
+expect "own private fork of a member organization's repo" 0 '^PostHog/x: active member of the PostHog organization \(parent of haacked/x, which passes too\)$'
+
+reset; target haacked/x true stranger-org/x; parent stranger-org/x true
+expect "own private fork of a non-member organization's repo" 3 '^stranger-org/x'
+
+reset; target someone/x true PostHog/x; parent PostHog/x true
+expect "another user's private fork of a member organization's repo" 3 '^someone/x'
 
 # ── Explicit gh-resolved default ────────────────────────────────────────────
 
@@ -325,6 +339,14 @@ reset; target haacked/x false
 respond_http_error "api user" 401 "Bad credentials"
 expect "user lookup fails" 1 haacked/x
 
+reset; target PostHog/x true
+respond_http_error "api user" 401 "Bad credentials"
+expect "user lookup fails for an active organization member" 0 '^PostHog/x: active member'
+
+reset; target stranger-org/x true
+respond_http_error "api user" 401 "Bad credentials"
+expect "user lookup fails for an owner without a membership" 1 stranger-org/x
+
 for body in '' 'not json' '{}'; do
   reset; respond "repo view" "$body"
   expect "repo lookup returns [$body]" 1 ''
@@ -345,6 +367,9 @@ expect "repo lookup hangs" 1 '' REPO_MEMBERSHIP_TIMEOUT=1
 
 reset; target haacked/x false; hang "api user"
 expect "user lookup hangs" 1 haacked/x REPO_MEMBERSHIP_TIMEOUT=1
+
+reset; target PostHog/x true; hang "api user"
+expect "user lookup hangs for an active organization member" 0 PostHog/x REPO_MEMBERSHIP_TIMEOUT=1
 
 reset; target PostHog/x true; hang "api user/memberships/orgs/PostHog"
 expect "membership lookup hangs" 1 PostHog/x REPO_MEMBERSHIP_TIMEOUT=1
