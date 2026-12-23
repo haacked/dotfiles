@@ -2,7 +2,7 @@
 
 These rules belong to the Implement step of the `go` skill. Correctness review and Correctness fix review follow them too, and other steps name them.
 
-**Judgment calls.** Both paths meet decisions the plan doesn't settle. Sort each one with this rule:
+**Judgment calls.** The single pass and the stage loop both meet decisions the plan doesn't settle. Sort each one with this rule:
 
 - **Easy to reverse:** a choice local to this change, such as a helper's name, internal structure, which existing utility to reuse, or a default nothing outside the change depends on. Make the conservative call that matches existing patterns, and flag it with one line of reasoning.
 - **Hard to reverse:** a schema or migration, a public API or SDK surface, a wire format, deleting or rewriting data, an interface a later stage builds on, or anything that contradicts the plan's `## Decisions`. Do not decide. Stop and return the question with the options.

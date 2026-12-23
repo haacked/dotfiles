@@ -172,6 +172,18 @@ class SkillLayoutTest(unittest.TestCase):
                         self.assertRegex(text, rf"(?m)^#+ {re.escape(name)}$")
         self.assertGreater(checked, 0)
 
+    def test_linked_rules_exist(self):
+        reference = re.compile(r"((?:(?:\*\*|\")[A-Z][\w ]+(?:\*\*|\")(?: and )?)+) are in \[[^]]*\]\(([^)#\s]+\.md)\)")
+        checked = 0
+        for path in [self.SKILL_DIR / "SKILL.md", *(self.SKILL_DIR / "references").rglob("*.md")]:
+            for names, target in reference.findall(path.read_text()):
+                text = (path.parent / target).read_text()
+                for name in re.findall(r"[A-Z][\w ]+(?=\*\*|\")", names):
+                    checked += 1
+                    with self.subTest(file=path.name, rule=name, target=target):
+                        self.assertRegex(text, rf"(?m)^\*\*{re.escape(name)}\.")
+        self.assertGreater(checked, 0)
+
     def test_relative_links_resolve(self):
         files = [self.SKILL_DIR / "SKILL.md", *(self.SKILL_DIR / "references").rglob("*.md")]
         for path in files:

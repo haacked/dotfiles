@@ -1,6 +1,6 @@
 # Review
 
-Resolve the PR URL with `gh pr view --json url -q .url`. Save `active-stage: review-code` and `next-action: run-review` in the parent state. Pass the intent path that Judgment calls defines as `--intent`. Then run:
+Resolve the PR URL with `gh pr view --json url -q .url`. Save `active-stage: review-code` and `next-action: run-review` in the parent state. Pass the intent path that Judgment calls in [references/change-rules.md](../change-rules.md) defines as `--intent`, and read that file first unless it is in context. Then run:
 
 ```bash
 python3 "$GO_SKILL_DIR/scripts/run-review.py" run --harness "$HARNESS" --pr-url "$PR_URL" --intent "<intent path>"

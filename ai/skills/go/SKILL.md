@@ -8,7 +8,7 @@ argument-hint: "<task description> [--skip-planner] [--skip-reviewhog] [--plan-f
 
 `/go` takes a task from plan to a PR that is ready to merge. This file holds the options, the state, and how to find the current step. Each step's instructions are in its own file.
 
-**After a compaction, read this file again, then [references/state-file.md](references/state-file.md), and then the current step's file.** Claude Code can cut or drop a skill when it compacts, and a summary of a step is not the step. The command under Compute the resume point prints both the position and the step's file.
+**After a compaction, read this file again, then [references/state-file.md](references/state-file.md), and then the current step's file.** Claude Code can cut or drop a skill when it compacts, and a summary of a step is not the step. Take the current step from the summary. When the summary does not name it, `active-stage: review-code` with `next-action: address-reviews` means Address reviews. Otherwise use the command under Compute the resume point, which prints both the position and the step's file.
 
 The run ends with a PR that the user can merge when CI is green and stamphog approves it, or keep working on when either is not. When the base branch requires code-owner review and the PR touches a path that CODEOWNERS assigns to a team or person, the run reports the PR as waiting on that code owner instead. Without `--merge-pr`, `/go` never merges or enqueues the PR. The options below say what `--merge-pr` and `--skip-ci` change.
 
@@ -61,7 +61,7 @@ Before an unattended run stops, write an entry under a `## Blocked` section at t
 
 ## State file
 
-`.notes/go-state.md` records pipeline progress for the branch: a header of `key: value` fields, one `- <step>: <value>` entry per finished step, and `##` sections that the steps write. Read [references/state-file.md](references/state-file.md) before you first write or read the file in a run. It defines the format, the *review entries*, and which files the runners own.
+`.notes/go-state.md` records pipeline progress for the branch: a header of `key: value` fields, one `- <step>: <value>` entry per finished step, and `##` sections that the steps write. The first command in Determine position prints [references/state-file.md](references/state-file.md), which defines the format, the *review entries*, and which files the runners own.
 
 ## Steps
 
@@ -83,7 +83,7 @@ Extract from `$ARGUMENTS`:
 - `TASK` — everything else, joined with spaces.
 - `SLUG` — short kebab-case identifier derived from `TASK` (e.g. "add dark mode toggle" → "add-dark-mode-toggle"). If `TASK` is empty, `SLUG` comes from the state file, the plan file's first heading, or the branch name — resolved in Determine position.
 
-Then settle the options that an earlier run saved, as the Restoring options section of [references/state-file.md](references/state-file.md) describes.
+Once Determine position's first command has run, settle the options that an earlier run saved, as the Restoring options section of [references/state-file.md](references/state-file.md) describes.
 
 ### Determine position
 
@@ -117,7 +117,7 @@ echo "$POSITION"
 cat "$(jq -r '.step_file // "/dev/null"' <<< "$POSITION")"
 ```
 
-It reads the state file, Git, both runners' `status`, and GitHub where a rule needs it, changes nothing, and prints JSON. Its docstring lists every rule, and those rules are the position table that other steps name. Exit 1 means it could not read an input, and `error` says which. Resolve that and run it again; never guess a position.
+It reads the state file, Git, both runners' `status`, and GitHub where a rule needs it, changes nothing, and prints JSON. Its docstring lists every rule, and those rules are the position table that other steps name. An `error` key means it could not read an input, and says which. Resolve that and run it again; never guess a position.
 
 - `step_file`: the file that holds the instructions for `next`, or null when there is no step to run.
 - `next: null`: no state file records this branch. Infer one as Resuming without a state file describes, then run the script again.
