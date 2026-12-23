@@ -1,6 +1,6 @@
 # Standup Output Skeletons
 
-Both outputs carry the same content. Sections appear in this order: Completed, Agent-authored, Shepherded, Working on, Side quests, Discussion; omit optional sections (Agent-authored, Shepherded, Side quests) entirely when empty.
+Both outputs carry the same content. Sections appear in this order: Completed, Agent-authored, Working on, Side quests, Discussion; omit optional sections (Agent-authored, Side quests) entirely when empty.
 
 ## Plain text archive file
 
@@ -13,9 +13,6 @@ Completed:
 
 Agent-authored (reviewed & landed by me):
 {Description} ({PR URL}) with docs ({docs PR URL})
-
-Shepherded (external PRs I reviewed & merged):
-{Description} (by @{handle}) ({PR URL})
 
 Working on:
 {Description} ({PR URL} - draft)
@@ -42,10 +39,6 @@ Every section uses `<p><b>Header:</b></p>` followed by `<ul>`. Every item, witho
 <p><b>Agent-authored (reviewed &amp; landed by me):</b></p>
 <ul>
 <li><a href="{PR URL}">{Description}</a> with <a href="{docs PR URL}">docs</a></li>
-</ul>
-<p><b>Shepherded (external PRs I reviewed &amp; merged):</b></p>
-<ul>
-<li><a href="{PR URL}">{Description}</a> (by @{handle})</li>
 </ul>
 <p><b>Working on:</b></p>
 <ul>

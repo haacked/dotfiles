@@ -23,9 +23,6 @@ trap 'rm -rf "${TESTTMP}"' EXIT
 # `gh pr view <url> --json <fields> --jq <filter>` projects the URL's fixture to
 # the requested fields and runs the filter over it with real jq. A URL without
 # a fixture fails, and so does the URL in STUB_FAIL_PR.
-#
-# `gh api orgs/PostHog/teams/team-feature-flags/members` returns the roster
-# fixture, filtered by --jq when given. STUB_FAIL_ROSTER=1 fails it.
 mkdir -p "${TESTTMP}/bin"
 cat > "${TESTTMP}/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -86,16 +83,6 @@ if [[ "$1" == pr && "$2" == view ]]; then
     exit
 fi
 
-if [[ "$1" == api && "$2" == orgs/*/teams/*/members ]]; then
-    if [[ "${STUB_FAIL_ROSTER:-0}" -ne 0 ]]; then
-        echo '{"message":"Not Found","status":"404"}'
-        exit 1
-    fi
-    jq -cr "$(flag_value --jq "$@" || true)" "${STUB_DIR}/roster.json" 2>/dev/null \
-        || jq -c . "${STUB_DIR}/roster.json"
-    exit
-fi
-
 echo "unexpected gh call: $*" >&2
 exit 1
 STUB
@@ -125,7 +112,6 @@ assert() {
 reset_case() {
     rm -rf "${HOME}" "${STUB_DIR}"
     mkdir -p "${archive_dir}" "${STUB_DIR}/pr"
-    echo '[{"login":"teammate"},{"login":"haacked"}]' > "${STUB_DIR}/roster.json"
     : > "${STUB_LOG}"
 }
 
@@ -133,7 +119,7 @@ pr_url() {
     echo "https://github.com/$1/pull/$2"
 }
 
-# raw_item <number> <repo> <author> <draft> <merged_at or ""> [<updated_at>]
+# raw_item <number> <repo> <author or ""> <draft> <merged_at or ""> [<updated_at>]
 # -> one search result in the shape GitHub's search/issues returns.
 raw_item() {
     jq -nc --argjson n "$1" --arg repo "$2" --arg author "$3" --argjson draft "$4" --arg merged "$5" \
@@ -142,7 +128,7 @@ raw_item() {
         title: "PR \($n)",
         html_url: "https://github.com/\($repo)/pull/\($n)",
         repository_url: "https://api.github.com/repos/\($repo)",
-        user: {login: $author},
+        user: (if $author == "" then null else {login: $author} end),
         draft: $draft,
         updated_at: $updated,
         pull_request: {merged_at: (if $merged == "" then null else $merged end)}
@@ -190,12 +176,8 @@ query_ran() {
     grep -qxF -- "q=$1" "${STUB_LOG}"
 }
 
-roster_ran() {
-    grep -qxF -- "orgs/PostHog/teams/team-feature-flags/members" "${STUB_LOG}"
-}
-
-roster_skipped() {
-    ! roster_ran
+lookup_skipped() {
+    ! grep -qxF -- "$1" "${STUB_LOG}"
 }
 
 # jq_out <filter> -> runs the filter over the last gather's stdout.
@@ -246,18 +228,19 @@ setup_full() {
 
     search_fixture involves \
         "$(raw_item 200 "${pp}" "posthog[bot]" false "2026-11-01T11:00:00Z")" \
-        "$(raw_item 201 "${pp}" outsider false "2026-11-01T11:00:00Z")" \
-        "$(raw_item 202 "${pp}" teammate false "2026-11-01T11:00:00Z")" \
-        "$(raw_item 203 "${pp}" commenter false "2026-11-01T11:00:00Z")" \
-        "$(raw_item 204 "${pjs}" trunked false "2026-11-01T11:00:00Z")" \
-        "$(raw_item 205 "${pp}" bystander false "2026-11-01T11:00:00Z")"
+        "$(raw_item 201 "${pp}" "posthog[bot]" false "2026-11-01T11:00:00Z")" \
+        "$(raw_item 202 "${pp}" outsider false "2026-11-01T11:00:00Z")" \
+        "$(raw_item 203 "${pp}" "posthog[bot]" false "2026-11-01T11:00:00Z")" \
+        "$(raw_item 205 "${pp}" "posthog[bot]" false "2026-11-01T11:00:00Z")" \
+        "$(raw_item 207 "${pp}" "" false "2026-11-01T11:00:00Z")"
     search_fixture reviewed \
-        "$(raw_item 201 "${pp}" outsider false "2026-11-01T11:00:00Z")" \
-        "$(raw_item 206 "${pp}" blocked false "2026-11-01T11:00:00Z")"
+        "$(raw_item 201 "${pp}" "posthog[bot]" false "2026-11-01T11:00:00Z")" \
+        "$(raw_item 204 "${pjs}" "inkeep[bot]" false "2026-11-01T11:00:00Z")" \
+        "$(raw_item 206 "${pp}" "posthog[bot]" false "2026-11-01T11:00:00Z")"
 
     verified_fixture "$(pr_url "${pp}" 200)" haacked ""
     verified_fixture "$(pr_url "${pp}" 201)" someone APPROVED
-    verified_fixture "$(pr_url "${pp}" 202)" someone APPROVED
+    verified_fixture "$(pr_url "${pp}" 202)" haacked APPROVED
     verified_fixture "$(pr_url "${pp}" 203)" someone COMMENTED
     verified_fixture "$(pr_url "${pjs}" 204)" app/trunk-io APPROVED
     verified_fixture "$(pr_url "${pp}" 205)" someone ""
@@ -279,7 +262,7 @@ expect_urls() {
     jq -nc '$ARGS.positional | sort' --args "$@"
 }
 
-# A previous standup sets the cutoff, the carry-over, and the verified lists.
+# A previous standup sets the cutoff, the carry-over, and agent_authored.
 
 setup_full
 run_gather "2026-11-02"
@@ -299,19 +282,20 @@ assert "merged_authored holds the authored search" \
 assert "items keep the search script's shape" test "$(jq_out '.merged_authored[] | select(.number == 100)')" = \
     '{"number":100,"title":"PR 100","url":"https://github.com/PostHog/posthog/pull/100","repo":"PostHog/posthog","author":"haacked","draft":false,"updated_at":"2026-11-03T10:00:00Z","merged_at":"2026-11-03T11:00:00Z"}'
 
-assert "a bot-authored PR merged by haacked is agent_authored" \
-    test "$(urls_of agent_authored)" = "$(expect_urls "$(pr_url "${pp}" 200)")"
-assert "shepherded keeps approved and trunk-merged PRs once each" \
-    test "$(urls_of shepherded)" = "$(expect_urls "$(pr_url "${pp}" 201)" "$(pr_url "${pjs}" 204)")"
+assert "agent_authored holds the bot-authored PRs haacked merged or approved, once each" \
+    test "$(urls_of agent_authored)" = "$(expect_urls \
+        "$(pr_url "${pp}" 200)" "$(pr_url "${pp}" 201)" "$(pr_url "${pjs}" 204)")"
 assert "a PR haacked only commented on is dropped" \
     test "$(jq_out '[.. | objects | select(.url? == "https://github.com/PostHog/posthog/pull/203")] | length')" = 0
 assert "a PR haacked requested changes on is dropped" \
     test "$(jq_out '[.. | objects | select(.url? == "https://github.com/PostHog/posthog/pull/206")] | length')" = 0
 assert "a PR haacked never reviewed or merged is dropped" \
     test "$(jq_out '[.. | objects | select(.url? == "https://github.com/PostHog/posthog/pull/205")] | length')" = 0
-assert "a teammate's PR is dropped" \
+assert "a human-authored PR is dropped" \
     test "$(jq_out '[.. | objects | select(.url? == "https://github.com/PostHog/posthog/pull/202")] | length')" = 0
-assert "the roster runs when a human-authored PR is kept" roster_ran
+assert "a human-authored PR is not looked up" lookup_skipped "$(pr_url "${pp}" 202)"
+assert "a PR with no author is dropped" \
+    test "$(jq_out '[.. | objects | select(.url? == "https://github.com/PostHog/posthog/pull/207")] | length')" = 0
 
 assert "a non-draft open PR carries its review requests" \
     test "$(jq_out '.open[] | select(.number == 300) | .review_requests')" = '["alice","bob"]'
@@ -331,7 +315,7 @@ assert "an open carry-over PR has a null merge time" \
 
 # A carry-over PR was open when the previous notes were written, so it belongs
 # in must_list once merged, even when it merged before the cutoff.
-assert "must_list holds merged, agent, shepherded, and every merged carry-over PR" \
+assert "must_list holds merged, agent, and every merged carry-over PR" \
     test "$(jq_out '.must_list | sort')" = "$(expect_urls \
         "$(pr_url "${pp}" 100)" "$(pr_url "${pp}" 126045)" "$(pr_url "${pp}" 200)" \
         "$(pr_url "${pp}" 201)" "$(pr_url "${pjs}" 204)" "$(pr_url "${pp}" 2)" "$(pr_url "${pjs}" 77)")"
@@ -349,18 +333,14 @@ assert "gather.json holds the printed object" \
 
 reset_case
 search_fixture authored "$(raw_item 100 "${pp}" haacked false "2026-11-03T11:00:00Z")"
-search_fixture involves \
-    "$(raw_item 200 "${pp}" "posthog[bot]" false "2026-11-03T11:00:00Z")" \
-    "$(raw_item 203 "${pp}" commenter false "2026-11-03T11:00:00Z")"
+search_fixture involves "$(raw_item 200 "${pp}" "posthog[bot]" false "2026-11-03T11:00:00Z")"
 verified_fixture "$(pr_url "${pp}" 200)" haacked ""
-verified_fixture "$(pr_url "${pp}" 203)" someone COMMENTED
 run_gather "2026-11-02"
 assert "a first gather succeeds" test "${rc}" -eq 0
 assert "a first gather uses the last standup date as the cutoff" test "$(jq -r .cutoff <<<"${out}")" = "2026-11-02"
 assert "a first gather searches from the last standup date" \
     query_ran "author:haacked org:PostHog is:pr is:merged merged:>=2026-11-02"
 assert "a first gather has no carry-over" test "$(jq_out .carry_over)" = '[]'
-assert "the roster does not run when no human-authored PR is kept" roster_skipped
 assert "a first gather's must_list holds the authored and agent PRs" \
     test "$(jq_out '.must_list | sort')" = "$(expect_urls "$(pr_url "${pp}" 100)" "$(pr_url "${pp}" 200)")"
 
@@ -368,9 +348,8 @@ reset_case
 search_fixture authored "$(raw_item 100 "${pp}" haacked false "2026-11-03T11:00:00Z")"
 run_gather "2026-11-02"
 assert "a gather with nothing to verify succeeds" test "${rc}" -eq 0
-assert "a gather with nothing to verify does not run the roster" roster_skipped
-assert "a gather with nothing to verify leaves the verified lists empty" \
-    test "$(jq_out '[.agent_authored, .shepherded]')" = '[[],[]]'
+assert "a gather with nothing to verify leaves agent_authored empty" \
+    test "$(jq_out .agent_authored)" = '[]'
 
 # A previous Working on section with no PR URL leaves the carry-over grep with no match.
 
@@ -396,7 +375,6 @@ assert_gather_refused() {
 assert_gather_refused "a failed verification lookup" STUB_FAIL_PR="$(pr_url "${pjs}" 204)"
 assert_gather_refused "a failed carry-over lookup" STUB_FAIL_PR="$(pr_url "${pp}" 1)"
 assert_gather_refused "a failed review-request lookup" STUB_FAIL_PR="$(pr_url "${pp}" 300)"
-assert_gather_refused "a failed roster lookup" STUB_FAIL_ROSTER=1
 assert_gather_refused "a failed authored search" STUB_FAIL_SEARCH=authored
 assert_gather_refused "a failed involves search" STUB_FAIL_SEARCH=involves
 assert_gather_refused "a failed reviewed-by search" STUB_FAIL_SEARCH=reviewed
@@ -406,7 +384,7 @@ assert_gather_refused "a truncated search" STUB_INCOMPLETE_SEARCH=involves
 setup_full
 mkdir -p "${state_dir}"
 echo '{"sentinel":true}' > "${state_dir}/gather.json"
-run_gather "2026-11-02" STUB_FAIL_ROSTER=1
+run_gather "2026-11-02" STUB_FAIL_PR="$(pr_url "${pp}" 300)"
 assert "a failed gather removes an earlier gather.json" test ! -e "${state_dir}/gather.json"
 
 # End to end: dates, gather, then save.
