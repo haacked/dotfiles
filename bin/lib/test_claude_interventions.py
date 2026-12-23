@@ -138,6 +138,37 @@ class ReportTest(unittest.TestCase):
             self.write(name, session(name, self.typed(name, 11, BROADCAST)))
         self.assertEqual(self.row(self.run_report(), "Typed follow-ups")[0], "0")
 
+    def test_counts_an_answer_through_switchboard_as_a_question_only(self):
+        answer = 'Answer to your question "Which color?": Blue'
+        self.write("a", [self.typed("a", 11, "Start"), *self.question("a", 11), self.typed("a", 11, answer)])
+        output = self.run_report()
+        self.assertEqual(self.row(output, "Typed follow-ups")[0], "0")
+        self.assertEqual(self.row(output, "Question prompts")[0], "1")
+
+    def test_a_message_from_another_session_only_counts_as_an_opening_prompt(self):
+        def peer(text):
+            return self.entry("a", 11, "user", text, origin={"kind": "peer"})
+
+        self.write("a", [peer("Build the parser"), self.typed("a", 11, "Go on"), peer("The other task is done")])
+        self.assertEqual(self.row(self.run_report(), "Typed follow-ups")[0], "1")
+
+    def test_counts_messages_typed_while_claude_works(self):
+        def queued(text, origin):
+            attachment = {"type": "queued_command", "prompt": text, "origin": {"kind": origin}}
+            return self.entry("a", 11, "attachment", None, attachment=attachment)
+
+        self.write(
+            "a",
+            [self.typed("a", 11, "Start"), queued("Also fix the docs", "human"), queued("Done", "task-notification")],
+        )
+        self.assertEqual(self.row(self.run_report(), "Typed follow-ups")[0], "1")
+
+    def test_counts_repeats_that_are_short_or_reach_two_sessions(self):
+        for names, text in (("ab", BROADCAST), ("cde", "Yes.")):
+            for name in names:
+                self.write(name, [self.typed(name, 11, "Start"), self.typed(name, 11, text)])
+        self.assertEqual(self.row(self.run_report(), "Typed follow-ups")[0], "5")
+
     def test_counts_messages_typed_from_a_phone(self):
         remote = {"entrypoint": "remote-control"}
         self.write("a", [self.typed("a", 11, "Start", **remote), self.typed("a", 11, "Go on", **remote)])
@@ -158,6 +189,23 @@ class ReportTest(unittest.TestCase):
     def test_first_message_of_the_period_is_a_follow_up_in_an_older_session(self):
         self.write("a", [self.typed("a", 1, "Start"), self.typed("a", 11, "Go on")])
         self.assertEqual(self.row(self.run_report(), "Typed follow-ups")[0], "1")
+
+    def test_asks_github_for_the_prs_of_each_period(self):
+        self.stub_gh(
+            """case "$*" in
+*author:@me*merged:2026-03-10T00:00:00Z..2026-03-16T23:59:59Z*) echo 4 ;;
+*author:@me*merged:2026-03-03T00:00:00Z..2026-03-09T23:59:59Z*) echo 2 ;;
+*) exit 1 ;;
+esac"""
+        )
+        self.assertEqual(self.row(self.run_report(), "Merged PRs"), ["4", "2", "+100%"])
+
+    def test_unreadable_log_is_not_an_empty_log(self):
+        (self.home / ".local/state/permission-prompts/prompts.jsonl").mkdir(parents=True)
+        output = self.run_report()
+        self.assertEqual(self.row(output, "Permission prompts"), ["n/a", "n/a", "n/a"])
+        self.assertIn("could not be read", output)
+        self.assertNotIn("No permission prompt is recorded yet", output)
 
     def test_unknown_numbers_are_not_zero(self):
         self.stub_gh("exit 1")
@@ -188,6 +236,11 @@ class ReportTest(unittest.TestCase):
         row = {"repo": "example-org/app", "tool": "Write"}
         self.log(*({"ts": f"2026-03-{day}T00:00:00Z", **row} for day in ("01", "05", "11", "12")))
         self.assertEqual(self.row(self.run_report(), "Permission prompts"), ["2", "1", "+100%"])
+
+    def test_a_logged_week_without_prompts_is_zero(self):
+        row = {"repo": "example-org/app", "tool": "Write"}
+        self.log(*({"ts": f"2026-03-{day}T00:00:00Z", **row} for day in ("01", "05")))
+        self.assertEqual(self.row(self.run_report(), "Permission prompts"), ["0", "1", "-100%"])
 
 
 class PeriodTest(unittest.TestCase):

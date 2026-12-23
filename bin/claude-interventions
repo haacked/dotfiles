@@ -24,6 +24,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 
 WORKERS = 6
 BREAKDOWN_ROWS = 10
@@ -33,8 +34,9 @@ DEFAULT_LOG = "~/.local/state/permission-prompts/prompts.jsonl"
 # is much cheaper than parsing the line.
 LINE_MARKERS = ('"type":"user"', '"type":"assistant"', '"queued_command"')
 
-# Switchboard and one-word test prompts. The transcript marks them as typed by a person.
-AUTOMATED = re.compile(r"switchboard|reply with the single word", re.I)
+# Switchboard messages, answers to question prompts that Switchboard relays, and
+# test prompts. The transcript marks them as typed by a person.
+AUTOMATED = re.compile(r'switchboard|answer to your question "|reply with the single word', re.I)
 # The same long message in this many sessions was sent by a script.
 BROADCAST_SESSIONS = 3
 BROADCAST_LENGTH = 40
@@ -146,6 +148,8 @@ def follow_ups_and_questions(events):
         unique.setdefault((event["id"], event["kind"]), event)
     events = list(unique.values())
 
+    # A message from another session can be the opening prompt. The first message
+    # typed after it is then a follow-up.
     opening = {}
     recipients = collections.defaultdict(set)
     for event in events:
@@ -176,7 +180,7 @@ def merged_prs(start, end):
     try:
         result = subprocess.run(
             ["gh", "api", "-X", "GET", "search/issues", "-f", f"q={query}", "--jq", ".total_count"],
-            capture_output=True,
+            stdout=subprocess.PIPE,
             text=True,
             timeout=30,
         )
@@ -186,6 +190,7 @@ def merged_prs(start, end):
 
 
 def read_permission_log(path):
+    """Return the log's rows, oldest first, or None when the log exists but cannot be read."""
     rows = []
     try:
         with open(path, errors="replace") as lines:
@@ -195,8 +200,11 @@ def read_permission_log(path):
                     rows.append({**row, "ts": str(row["ts"]), "tool": str(row["tool"])})
                 except (ValueError, KeyError, TypeError):
                     continue
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError as error:
+        print(f"Could not read the permission prompt log: {error}", file=sys.stderr)
+        return None
     return sorted(rows, key=lambda r: r["ts"])
 
 
@@ -302,7 +310,7 @@ def main():
     log_path = os.environ.get("PERMISSION_PROMPT_LOG") or os.path.expanduser(DEFAULT_LOG)
     log = read_permission_log(log_path)
     # A partial count before a full one would look like an increase.
-    prompts = [logged_prompts(log, *period, partial=period == periods[0]) for period in periods]
+    prompts = [logged_prompts(log, start, end, partial=True), logged_prompts(log, before, start, partial=False)]
     now, earlier = (
         metrics(within(follow_ups, *p), within(questions, *p), pr, logged)
         for p, pr, logged in zip(periods, prs, prompts)
@@ -322,7 +330,9 @@ def main():
     print("\nMerged PRs are the ones you authored on GitHub. PRs that a cloud agent authored for you are not counted.")
     if None in prs:
         print("GitHub did not return a merged PR count.")
-    if not log:
+    if log is None:
+        print("The permission prompt log could not be read.")
+    elif not log:
         print("No permission prompt is recorded yet. The log-permission-prompt.sh hook records them.")
     elif log[0]["ts"] > utc(before):
         print(f"The permission prompt log starts at {log[0]['ts']}, so earlier prompts are missing.")

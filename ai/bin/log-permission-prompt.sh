@@ -23,17 +23,17 @@ command -v jq > /dev/null || exit 0
 
 INPUT=$(cat)
 
-# The word is the first one after any leading `cd <folder> &&`, because an agent
-# often starts a command that way. It must end at whitespace, a separator, or
-# the end of the command, so an assignment such as TOKEN=x or a quoted word
-# yields nothing.
+# The word is the first one after any leading `cd <folder>` that ends in `&&`,
+# `;`, or a newline, because an agent often starts a command that way. It must
+# end at whitespace, a separator, or the end of the command, so an assignment
+# such as TOKEN=x or a quoted word yields nothing.
 # The unit separator keeps empty fields apart, which a tab in IFS would not.
 IFS=$'\x1f' read -r event tool word cwd < <(
     printf '%s' "$INPUT" | jq -r '
         [ .hook_event_name // "",
           .tool_name // "",
           (if .tool_name == "Bash"
-           then ((.tool_input.command // "") | capture("^\\s*(cd\\s+[^\\s;|&]+\\s*(&&|;)\\s*)*(?<w>[A-Za-z0-9_.+/~-]+)(?=[\\s;|&]|$)").w) // ""
+           then ((.tool_input.command // "") | capture("^\\s*(cd\\s+[^\\s;|&]+[ \\t]*(&&|;|\\n)\\s*)*(?<w>[A-Za-z0-9_.+/~-]+)(?=[\\s;|&]|$)").w) // ""
            else "" end),
           .cwd // ""
         ] | join("\u001f")'
@@ -49,8 +49,8 @@ if [ -n "$cwd" ] && cd "$cwd"; then
     . "${BASH_SOURCE[0]%/*}/../helpers/repo-context.sh" && derive_org_repo && repo="${REPO_ORG}/${REPO_REPO}"
 fi
 
-# Only a word that names a real program is recorded. Any other word could be
-# part of a secret.
+# Only a word that names a real program or a builtin such as `cd` is recorded.
+# Any other word could be part of a secret.
 program=""
 case "$word" in
     "") ;;
@@ -58,7 +58,7 @@ case "$word" in
         path="${word/#\~\//$HOME/}"
         [ -f "$path" ] && [ -x "$path" ] && program="${word##*/}"
         ;;
-    *) type -t -- "$word" > /dev/null && program="$word" ;;
+    *) case "$(type -t -- "$word")" in file | builtin) program="$word" ;; esac ;;
 esac
 
 account="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"

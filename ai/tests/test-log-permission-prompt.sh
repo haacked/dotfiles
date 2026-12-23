@@ -67,6 +67,8 @@ ls|ls
 ls;echo hunter2|ls
 cd hunter2 && git push|git
 cd hunter2; cd x && git push|git
+cd hunter2\ngit push|git
+cd hunter2 \n\ncd x\n  git push|git
 cd hunter2|cd
 cd hunter2 && TOKEN=hunter2 git push|cd
 cd "a hunter2" && git push|cd
@@ -74,6 +76,8 @@ cat <<EOF\nhunter2\nEOF|cat
 tools/deploy hunter2|deploy
 tools/hunter2|none
 hunter2|none
+for i in hunter2; do ls; done|none
+derive_org_repo hunter2|none
 TOKEN=hunter2 git push|none
 TOKEN="a hunter2" git push|none
 "hunter2 x" y|none
