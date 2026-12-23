@@ -112,6 +112,33 @@ assert "human comment flagged is_bot=false" test "$is_bot_3" = "false"
 author_3=$(echo "$result" | jq -r '.[] | select(.id == 3) | .author')
 assert "human author login preserved" test "$author_3" = "octocat"
 
+# ── Test: only bots and people the owner let in are trusted ────────────────
+
+# trusted_for <author JSON> <association JSON>
+trusted_for() {
+  jq -nc --argjson author "$1" --argjson association "$2" '[{isResolved: false, comments: {nodes: [
+    {databaseId: 1, body: "x", author: $author, authorAssociation: $association}]}}]' |
+    transform | jq '.[0].trusted'
+}
+
+person='{"login": "octocat", "__typename": "User"}'
+for association in OWNER MEMBER COLLABORATOR; do
+  assert "a person with association $association is trusted" \
+    test "$(trusted_for "$person" "\"$association\"")" = "true"
+done
+for association in '"CONTRIBUTOR"' '"FIRST_TIME_CONTRIBUTOR"' '"FIRST_TIMER"' '"MANNEQUIN"' '"NONE"' '"owner"' '""' null; do
+  assert "a person with association $association is not trusted" \
+    test "$(trusted_for "$person" "$association")" = "false"
+done
+assert "a bot is trusted without an association" \
+  test "$(trusted_for '{"login": "greptile-apps", "__typename": "Bot"}' '"NONE"')" = "true"
+assert "a person with a Copilot login is not trusted" \
+  test "$(trusted_for '{"login": "Copilot", "__typename": "User"}' '"NONE"')" = "false"
+assert "a deleted author is not trusted" test "$(trusted_for null '"NONE"')" = "false"
+
+gate_list=$(sed -n 's/^TRUSTED_ASSOCIATIONS = {\(.*\)}$/\1/p' "$SCRIPT_DIR/../../ai/skills/go/scripts/merge-gate.py")
+assert "merge-gate.py trusts the same associations" test "$TRUSTED_ASSOCIATION_JQ" = "IN($gate_list)"
+
 # ── Test: null author falls back to unknown, not a bot ─────────────────────
 
 author_5=$(echo "$result" | jq -r '.[] | select(.id == 5) | .author')

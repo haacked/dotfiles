@@ -30,8 +30,8 @@ mkdir -p "${TEST_ROOT}/bin"
 # The fixture (FAKE_GH_WORLD) is one JSON object:
 #   pr_author: {login, type}
 #   threads:   GraphQL reviewThread nodes
-#   reviews:   [{db_id, login, type, state, body, at}]
-#   comments:  [{db_id, login, type, body, at}]
+#   reviews:   [{db_id, login, type, state, body, at, association}]
+#   comments:  [{db_id, login, type, body, at, association}]
 # login is the GraphQL login. REST appends "[bot]" to a Bot's login, as GitHub does.
 # FAKE_GH_FAIL names one REST source to fail with an HTTP 502: author (the PR
 # author), reviews, or comments (top-level comments).
@@ -58,7 +58,10 @@ fail_if() { # source
 [[ "${1:-}" == api ]] || unexpected "$@"
 
 if [[ "${2:-}" == graphql ]]; then
-  jq -c '{data: {repository: {pullRequest: {reviewThreads: {nodes: .threads,
+  # GitHub returns only the fields that the query names.
+  jq -c --argjson asked "$([[ "$*" == *authorAssociation* ]] && echo true || echo false)" \
+    '{data: {repository: {pullRequest: {reviewThreads: {nodes: (.threads
+      | if $asked then . else map(del(.comments.nodes[].authorAssociation)) end),
     pageInfo: {hasNextPage: false, endCursor: null}}}}}}' "$world"
   exit 0
 fi
@@ -85,14 +88,14 @@ case "$api_path" in
   "${base}/pulls/${FAKE_GH_PR}/reviews")
     fail_if reviews
     doc=$(jq -c --arg repo "$FAKE_GH_REPO" --arg pr "$FAKE_GH_PR" '[.reviews[] | {
-        id: .db_id, user: ('"$rest_user"'), body, state, submitted_at: .at,
+        id: .db_id, user: ('"$rest_user"'), body, state, submitted_at: .at, author_association: .association,
         html_url: "https://github.com/\($repo)/pull/\($pr)#pullrequestreview-\(.db_id)"
       }]' "$world")
     ;;
   "${base}/issues/${FAKE_GH_PR}/comments")
     fail_if comments
     doc=$(jq -c --arg repo "$FAKE_GH_REPO" --arg pr "$FAKE_GH_PR" '[.comments[] | {
-        id: .db_id, user: ('"$rest_user"'), body, created_at: .at,
+        id: .db_id, user: ('"$rest_user"'), body, created_at: .at, author_association: .association,
         html_url: "https://github.com/\($repo)/pull/\($pr)#issuecomment-\(.db_id)"
       }]' "$world")
     ;;
@@ -173,12 +176,12 @@ thread() { # db_id login type resolved body
 }
 review() { # db_id login type state body
   jq -nc --argjson id "$1" --arg login "$2" --arg type "$3" --arg state "$4" --arg body "$5" '{
-    db_id: $id, login: $login, type: $type, state: $state, body: $body,
+    db_id: $id, login: $login, type: $type, state: $state, body: $body, association: "NONE",
     at: "2026-11-01T10:00:00Z"}'
 }
 comment() { # db_id login type body
   jq -nc --argjson id "$1" --arg login "$2" --arg type "$3" --arg body "$4" '{
-    db_id: $id, login: $login, type: $type, body: $body,
+    db_id: $id, login: $login, type: $type, body: $body, association: "NONE",
     at: "2026-11-01T11:00:00Z"}'
 }
 world() { # threads-json reviews-json comments-json
@@ -249,6 +252,25 @@ run_fetch
 assert_out "a top-level comment from another user comes back as kind pr_comment" \
   '[.[] | {kind, author, body, is_bot, url}]' \
   "$(jq -nc --arg b "$PR_COMMENT_ASK" '[{kind: "pr_comment", author: "reviewer-g", body: $b, is_bot: false, url: "https://github.com/acme/widgets/pull/4242#issuecomment-601"}]')"
+
+# trusted follows the author's association in each kind.
+for association in OWNER MEMBER COLLABORATOR CONTRIBUTOR NONE null; do
+  case "$association" in
+    OWNER | MEMBER | COLLABORATOR) expected=true ;;
+    *) expected=false ;;
+  esac
+  new_case "$(world \
+    "$(array "$(thread 333 reviewer-a User false "$INLINE_HUMAN")")" \
+    "$(array "$(review 501 reviewer-a User APPROVED "$ASK_APPROVED")")" \
+    "$(array "$(comment 601 reviewer-g User "$PR_COMMENT_ASK")")" |
+    jq -c --arg a "$association" '(if $a == "null" then null else $a end) as $a
+      | .threads[].comments.nodes[].authorAssociation = $a
+      | .reviews[].association = $a | .comments[].association = $a')"
+  run_fetch
+  assert_out "association ${association} gives trusted ${expected} in every kind" \
+    '[.[] | {kind, trusted}] | sort_by(.kind)' \
+    "[{\"kind\":\"inline\",\"trusted\":${expected}},{\"kind\":\"pr_comment\",\"trusted\":${expected}},{\"kind\":\"review_body\",\"trusted\":${expected}}]"
+done
 
 # All three kinds together, with noise beside each.
 new_case "$(mixed_world)"
@@ -357,7 +379,7 @@ new_case "$(world \
 run_fetch
 assert "a Veria review exits 0" test "$rc" -eq 0
 assert_out "only Veria's inline finding comes back, as a bot's" \
-  '[.[] | {kind, id, author, is_bot}]' '[{"kind":"inline","id":951,"author":"veria-ai","is_bot":true}]'
+  '[.[] | {kind, id, author, is_bot, trusted}]' '[{"kind":"inline","id":951,"author":"veria-ai","is_bot":true,"trusted":true}]'
 
 # The empty result fires only when no kind has anything left.
 new_case "$(world \

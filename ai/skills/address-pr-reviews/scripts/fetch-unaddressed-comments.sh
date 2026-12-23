@@ -5,7 +5,7 @@
 #
 # Output: JSON array of review feedback that has NOT been previously dismissed
 # or recorded as handled. Each item has:
-#   {id, kind, path, line, body, diff_hunk, author, is_bot, url}
+#   {id, kind, path, line, body, diff_hunk, author, is_bot, trusted, url}
 #
 # kind is one of:
 #   inline       the root comment of an unresolved review thread, from any reviewer
@@ -15,6 +15,9 @@
 # path, line, and diff_hunk are null for review_body and pr_comment. url is null
 # for inline. The ids of different kinds come from different GitHub tables. An
 # item's kind and id together identify it.
+#
+# trusted is true for a bot and for the repository's owner, members, and
+# collaborators. It is false for everyone else, and when GitHub does not say.
 #
 # A review body or top-level comment is dropped when its body is blank, when the
 # PR author wrote it, when a bot wrote it, or when it is an `@posthog review`
@@ -61,6 +64,7 @@ ITEMS_JQ='
     diff_hunk: null,
     author: (.user.login // "unknown"),
     is_bot: false,
+    trusted: (.author_association | '"$TRUSTED_ASSOCIATION_JQ"'),
     url: .html_url
   };
   [ ($inline[] | . + {kind: "inline", url: null}),

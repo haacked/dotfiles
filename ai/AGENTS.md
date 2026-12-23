@@ -64,7 +64,7 @@ This is my standing request for the commits, pushes, and PR changes that this se
 
 In any repo, commit your work to the `haacked/*` branch you are on without asking. Pass `--force` to the `commit` skill, which skips its preview.
 
-Do these without asking only when all of this holds: the task changed files in the repo, `gh repo view --json visibility` reports `PRIVATE`, and the branch is the `haacked/*` branch you are on.
+Do these without asking only when all of this holds: the task changed files in the repo, the branch is the `haacked/*` branch you are on, and `gh repo view --json nameWithOwner,isFork,visibility` reports a repo that is `PRIVATE`, or one that `haacked` or `PostHog` owns and that is not a fork. A PR from a fork can open against someone else's repo.
 
 - Push the `haacked/*` branch you are on, without force.
 - Open a draft PR for that branch. Pass `--force` to `create-pr`, which skips its preview. When the branch starts from another branch whose work has not merged, with or without a PR, also pass `--parent <that branch>`, or the PR can open against the default branch.

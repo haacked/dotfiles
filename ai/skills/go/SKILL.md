@@ -1,7 +1,7 @@
 ---
 name: go
-description: Plan, implement, and review a task end-to-end. Staged plans are implemented one stage at a time by fresh agents, review-code and ReviewHog run in parallel, every review is addressed, then a correctness review's confirmed findings get fixed and the reviewer reviews each round of fixes until it confirms nothing, for up to five rounds or the number --max-fix-rounds gives. Codex reviews when Claude runs go, and Claude reviews when Codex runs it. The PR is pushed and marked ready, Veria AI's review is addressed, and while CI runs, a test plan runs, stamphog is asked to approve when its approval alone can unblock the merge, and open items are explained. Then CI is watched to green. With --merge-pr or --yolo, runs unattended and merges the PR once it is approved and CI is green at its head. With --skip-ci as well, it merges without waiting for CI, and a failed check still blocks the merge. Idempotent, so re-running reports where the pipeline stands and resumes from the first incomplete step.
-argument-hint: "<task description> [--skip-planner] [--skip-reviewhog] [--plan-file <path>] [--staged|--single-pass] [--unattended] [--merge-pr] [--yolo] [--skip-ci] [--max-fix-rounds <n>]"
+description: Plan, implement, and review a task. Staged plans are implemented one stage at a time by fresh agents, review-code and ReviewHog run in parallel, every review is addressed, then a correctness review's confirmed findings get fixed and each round of fixes is reviewed until nothing is confirmed, up to --max-fix-rounds rounds (default 5). Codex reviews when Claude runs go, and Claude reviews when Codex runs it. The PR is marked ready, Veria AI's review is addressed, and while CI runs, a test plan runs, stamphog is asked to approve when its approval alone can unblock the merge, and open items are explained. Then CI is watched to green. Runs unattended by default in the user's own repos and their organizations' repos, and --attended turns that off. With --merge-pr or --yolo, merges the PR once it is approved and CI is green at its head. With --skip-ci as well, it merges without waiting for CI, and a failed check still blocks the merge. Re-running reports the position and resumes from the first incomplete step.
+argument-hint: "<task description> [--skip-planner] [--skip-reviewhog] [--plan-file <path>] [--staged|--single-pass] [--unattended|--attended] [--merge-pr] [--yolo] [--skip-ci] [--max-fix-rounds <n>]"
 ---
 
 # /go
@@ -33,12 +33,12 @@ A *PostHog monorepo* is one whose `gh repo view --json nameWithOwner -q .nameWit
 - `--skip-reviewhog` — don't request or wait on a ReviewHog round; `review-code`, the correctness reviews, and the explain-open wrap-up still run. Applied automatically outside a PostHog monorepo (ReviewHog is PostHog-internal) and when the `@posthog review` trigger comment can't be posted.
 - `--plan-file <path>` — use an already-approved plan file directly (e.g. one written by Plan Mode) instead of looking up or generating one. Implies skipping the planner.
 - `--staged` / `--single-pass` — override the plan's `**Execution**` line, which decides whether Implement runs its stage loop or its single pass.
-- `--unattended`: nobody is watching the run. `/go` runs from its resume point through Final status without asking, taking the defaults that Unattended runs lists, and stops only where that section says no safe default exists.
+- `--unattended`: nobody is watching the run. When no option or saved value sets it, this is the default if the membership check in Restoring options passes. `/go` runs from its resume point through Final status without asking, taking the defaults that Unattended runs lists, and stops only where that section says no safe default exists.
 - `--merge-pr`: implies `--unattended`. After Wait for CI, or in its place with `--skip-ci`, the Merge step merges the PR, or adds it to the repository's merge queue, when the merge gate passes.
 - `--yolo`: shorthand for `--unattended --merge-pr`.
 - `--skip-ci`: with `--yolo` or `--merge-pr`, Wait for CI does not watch CI, and the Merge step merges the PR while checks are still running. A check that failed, was cancelled, or is in a state the gate does not recognize still refuses the merge. `/go` does not repair it. Without `--yolo` or `--merge-pr`, `/go` ignores `--skip-ci` and says so in the position report.
 - `--max-fix-rounds <n>`: the most fix commits the two correctness steps make, a whole number of 1 or more. The default is 5. The third and later fix commits need the checkpoint's go-ahead. Every fix commit is reviewed, so the steps run at most `n` + 1 reviews. A finding that the review of the last fix commit confirms is not fixed and stops the run, as Correctness fix review describes.
-- `--attended`: turn off `--unattended`, `--merge-pr`, and `--skip-ci` that an earlier run saved in the state file.
+- `--attended`: run attended, and turn off `--unattended`, `--merge-pr`, and `--skip-ci` that an earlier run saved in the state file.
 
 ## Run to the end
 
@@ -76,10 +76,10 @@ Extract from `$ARGUMENTS`:
 - `PLAN_FILE` — the path following `--plan-file`, if present.
 - `EXECUTION` — `staged` if `--staged` is present, `single-pass` if `--single-pass` is present, otherwise `plan`.
 - `MERGE_PR`: boolean, true if `--merge-pr` or `--yolo` is present.
-- `UNATTENDED`: boolean, true if `--unattended`, `--merge-pr`, or `--yolo` is present.
+- `UNATTENDED`: boolean, true if `--unattended`, `--merge-pr`, or `--yolo` is present. Without them or `--attended`, Restoring options sets it.
 - `SKIP_CI`: boolean, true if `--skip-ci` is present.
 - `MAX_FIX_ROUNDS`: the number following `--max-fix-rounds`, if present. When that value is not a whole number of 1 or more, say so and stop.
-- `--attended` sets `MERGE_PR` and `UNATTENDED` to false. A saved `skip-ci` is not restored while `--attended` is present, and `--attended --skip-ci` reaches the ignore check in Restoring options, which reports that `--skip-ci` was ignored.
+- `--attended` sets `MERGE_PR` and `UNATTENDED` to false. A saved `skip-ci` is not restored while `--attended` is present.
 - `TASK` — everything else, joined with spaces.
 - `SLUG` — short kebab-case identifier derived from `TASK` (e.g. "add dark mode toggle" → "add-dark-mode-toggle"). If `TASK` is empty, `SLUG` comes from the state file, the plan file's first heading, or the branch name — resolved in Determine position.
 
@@ -99,13 +99,14 @@ git rev-parse --short HEAD
 cat .notes/go-state.md 2>/dev/null
 gh pr list --head "$(git branch --show-current)" --json number,state,isDraft,labels --jq '.[0] // empty'
 ~/.dotfiles/ai/skills/ran/scripts/ran-report.sh --json 2>/dev/null
+~/.dotfiles/bin/lib/repo-membership.sh; echo "repo-membership exit: $?"
 ```
 
 Substitute the default branch for `<default>`. In this step, the branch's commits are the ones the merge-base command lists. Quality passes and Final simplify list a narrower set: they leave out a stacked parent's commits and commits brought in by merges from the base branch. `@{u}..HEAD` lists only the unpushed ones, so it is empty when the branch has no upstream or is fully pushed.
 
 **Fresh cycle or resume?** If `TASK` or `PLAN_FILE` is given and the state file is missing or names a different slug (for `--plan-file` runs without a `TASK`, read the plan's first `#` heading now to derive the `SLUG` this comparison needs), this is a new cycle: write a fresh `.notes/go-state.md` header (branch, slug, plan pending) and apply the work branch guard below. When the state file was missing and the branch already has commits, also record `simplify-scope: branch` and leave `simplify-commit` unrecorded, so Quality passes reads the branch's own commits. A state file with a different slug means that an earlier cycle's Quality passes and Final simplify already read the branch's commits. Then run everything from Plan. If `TASK` matches the state file's slug, or no `TASK` was given, resume.
 
-**Resuming without a state file** (a resume on a branch that `/go` didn't drive): when there is nothing to resume (clean tree, no branch commits, no PR, no `TASK`), stop and ask the user what to build. Under `--unattended`, stop with a `Blocked:` message that says there is nothing to build. Otherwise read [references/adopt-branch.md](references/adopt-branch.md) and follow it to write a new state file.
+**Resuming without a state file** (a resume on a branch that `/go` didn't drive): when there is nothing to resume (clean tree, no branch commits, no PR, no `TASK`), stop and ask the user what to build, or, when `UNATTENDED` is true, stop with a `Blocked:` message that says there is nothing to build. When there is something to resume, read [references/adopt-branch.md](references/adopt-branch.md) and follow it to write a new state file.
 
 **Work branch guard.** If HEAD is detached or the current branch is the repo's default branch, create and switch to `haacked/$SLUG` before anything commits — uncommitted work carries over with the checkout. If the default branch also had local commits its upstream lacks, they're on the new branch now; point the default branch back at its upstream (`git branch -f <default> origin/<default>`) so the work lives only on the feature branch, and say so in the position report. A branch created here has no PR yet — leave `pr` pending regardless of what the earlier lookup returned.
 
@@ -129,4 +130,4 @@ It reads the state file, Git, both runners' `status`, and GitHub where a rule ne
 
 `--after <step>`, with a step heading in kebab case such as `test-plan` or `wait-for-ci`, prints the first later step that the position table lists as missing or stale, or `Final status` when none is. Where another step continues at the first step after it, or the first later step, that the position table lists, run `go-position.py --after <that step>`. Where it continues at the first step the table lists, with no step to start after, run `go-position.py` without `--after`.
 
-Report the position to the user as the script's `steps` checklist: ✓ done (with its sha or PR number), → the resume point (with `reason`), · not yet run. Where a step's state came from the command log rather than the state file, say so on its line, so the user can tell a recorded run from an inferred one. Then run linearly from the resume point; every later step executes as normal. There are two exceptions. The Test plan step ends by continuing at the first later step that the position table lists as missing or stale, and it alone removes its `## Blocked` entry. Wait for CI ends where its **CI green** paragraph says, or at Merge when `SKIP_CI` is true.
+Report the position to the user. Start with the membership line when Restoring options calls for one, then give the script's `steps` checklist: ✓ done (with its sha or PR number), → the resume point (with `reason`), · not yet run. Where a step's state came from the command log rather than the state file, say so on its line. Then run linearly from the resume point; every later step executes as normal. There are two exceptions. The Test plan step ends by continuing at the first later step that the position table lists as missing or stale, and it alone removes its `## Blocked` entry. Wait for CI ends where its **CI green** paragraph says, or at Merge when `SKIP_CI` is true.

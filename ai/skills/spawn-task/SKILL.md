@@ -19,9 +19,9 @@ When this session runs under Switchboard (`SB_SESSION_ID` is set), the new sessi
 - `--existing <branch|PR>`: work on a branch or PR that already exists, reusing its worktree when it has one.
 - `--account <dir>`: the Claude config directory the session runs under, such as `~/claude-work`. Pass it when the user names an account or an email, and map the email to its config directory first. Without it, Switchboard runs the child under this session's account, or under its active account from a plain terminal.
 - `--plan`: ask the session to write a plan and wait for approval before it edits a file. `sb new` has no plan mode, so the request lives only in the prompt and nothing enforces it.
-- `--go`: start the session with `/go --unattended`, using the brief as its plan. The run opens the PR, marks it ready, and watches CI. It does not merge.
+- `--go`: start the session with `/go`, using the brief as its plan. The run opens the PR, marks it ready, and watches CI. It does not merge. `/go` decides whether it runs unattended.
 
-Pass `--go` by default only when all of this holds: the task should end in a PR that changes code, the user named neither `--plan` nor another way to finish, you create the branch with `--branch` and no `--base`, and `gh repo view --json visibility`, run in the checkout you pass as `--repo`, reports `PRIVATE`. In every other case, including `--existing`, `--stack`, and a failed check, pass `--go` only when the user asked for `/go`, because the run pushes and marks the PR ready. A rerun with `--existing` that finishes a failed spawn keeps the first run's `--go` or `--plan`.
+Pass `--go` by default only when all of this holds: the task should end in a PR that changes code, the user named neither `--plan` nor another way to finish, you create the branch with `--branch` and no `--base`, and `~/.dotfiles/bin/lib/repo-membership.sh <the checkout you pass as --repo>` exits 0, which is the check that makes `/go` run unattended. In every other case, including `--existing`, `--stack`, and a failed check, pass `--go` only when the user asked for `/go`, because the run pushes and marks the PR ready. A rerun with `--existing` that finishes a failed spawn keeps the first run's `--go` or `--plan`.
 
 Every new session starts in auto permission mode unless Switchboard's `autoMode` setting is false.
 
@@ -60,8 +60,8 @@ scripts/spawn-task.sh --repo <path> --existing <branch|PR> --brief <file> [...]
 
 How the options reach `sb new`:
 
-- With `--branch`, `sb new` creates the branch and its worktree and starts claude in one step, so the brief itself is the session's first prompt. `--go` instead passes `/go --unattended --plan-file <absolute path of the brief file>`.
-- `--existing` finds the worktree with `tree-me switch`, copies the brief to `.notes/brief.md` there, and runs `sb new` in that folder with a prompt that points at the brief, or `/go --unattended --plan-file .notes/brief.md` with `--go`.
+- With `--branch`, `sb new` creates the branch and its worktree and starts claude in one step, so the brief itself is the session's first prompt. `--go` instead passes `/go --plan-file <absolute path of the brief file>`.
+- `--existing` finds the worktree with `tree-me switch`, copies the brief to `.notes/brief.md` there, and runs `sb new` in that folder with a prompt that points at the brief, or `/go --plan-file .notes/brief.md` with `--go`.
 - `--title` sets the session's name. It defaults to the branch name after its last slash, or for `--existing` to the worktree's folder name.
 - `sb new` puts the worktree at `~/dev/worktrees/<name of the repo's main checkout folder>/<branch>`. tree-me names that folder after the origin URL instead. The two differ when the main checkout's folder name is not the repo name, such as `~/.dotfiles`, whose `sb new` worktrees land under `.dotfiles` rather than `dotfiles`.
 
@@ -80,4 +80,4 @@ On success the script prints `session=`, `name=`, and `worktree=` lines. On fail
 
 ## Step 4: Report
 
-Tell the user, in two or three lines: the session's name (`sb get <session id>` shows it, using the printed `session=` id, because names can repeat), the worktree path, and the branch with its base. Under Switchboard, add that the session is this one's child. Do not repeat the brief. Say where it is: the session's first prompt, or `.notes/brief.md` for `--existing`. Mention that `--plan` was only requested in the prompt when it was used. Say when the session runs `/go --unattended`.
+Tell the user, in two or three lines: the session's name (`sb get <session id>` shows it, using the printed `session=` id, because names can repeat), the worktree path, and the branch with its base. Under Switchboard, add that the session is this one's child. Do not repeat the brief. Say where it is: the session's first prompt, or `.notes/brief.md` for `--existing`. Mention that `--plan` was only requested in the prompt when it was used. When the session runs `/go`, say so. When it does and `repo-membership.sh` did not exit 0 for that checkout, or you did not run it, add that the session can stop to ask questions. Add it as well for `--existing` when the worktree's `.notes/go-state.md` holds `unattended: false`, because a resumed `/go` keeps that value.

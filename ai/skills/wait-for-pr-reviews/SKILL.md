@@ -27,7 +27,7 @@ Comment processing also requires the installed `address-pr-reviews` skill and it
 - `--timeout <sec>`: how long the wait may run (default 1800)
 - `--no-correctness-review`: pass `--no-correctness-review` to every `address-pr-reviews` call below, so none runs its correctness review. `go` passes it, because its own correctness review reads these commits later.
 - `--max-fix-rounds <n>`: pass `--max-fix-rounds <n>` to every `address-pr-reviews` call below. That skill describes it, with its default of 5 and the checkpoint that a third fix commit needs.
-- `--unattended`: nobody is watching this run, as when `go --unattended` invokes this skill. Every `address-pr-reviews` call below passes `--unattended`, so it applies every legit fix and posts and resolves bot replies without asking. Replies to human reviewers still stay drafts. Without this flag, no call passes `--unattended`.
+- `--unattended`: nobody is watching this run, as when `go --unattended` invokes this skill. Every `address-pr-reviews` call below passes `--unattended`, so it applies every legit fix that a bot or an owner, member, or collaborator of the repository asked for, holds the fixes that anyone else asked for, and posts and resolves bot replies without asking. Replies to human reviewers still stay drafts. Without this flag, no call passes `--unattended`.
 
 ## Your Task
 
@@ -131,6 +131,7 @@ Then report across both passes:
 
 - Comments fixed, dismissed, and replies drafted, per pass
 - Replies posted to fixed bot threads, from the script's output, or why none posted
+- Held for your approval: each fix that an unattended `address-pr-reviews` call held, as that call listed it
 - Still open: unresolved human threads with drafted replies, review bodies and conversation comments with drafted replies (each with its `url` and the `gh pr comment` command `address-pr-reviews` gave), fixes not pushed, and fixed bot threads whose reply failed or did not run
 - Reviewers that timed out or newly started
 - Each `Correctness review skipped` line an `address-pr-reviews` pass ended with, and the command it gave
