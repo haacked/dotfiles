@@ -1,6 +1,6 @@
 # Merge
 
-This file continues the Merge step of the `go` skill's `SKILL.md`, which has already checked that `MERGE_PR` is true and the PR is open. `GO_SKILL_DIR` is the skill directory that `SKILL.md` defines.
+This file continues the `go` skill's Merge step ([steps/merge.md](steps/merge.md)), which has already checked that `MERGE_PR` is true and the PR is open. `GO_SKILL_DIR` is the skill directory that `SKILL.md` defines.
 
 Choosing `--merge-pr` is the developer's decision to land the PR, which `ci-monitor` and `babysit-prs` leave to the developer. Adding `--skip-ci` is the developer's decision to land it before CI finishes. This step still merges only a PR that passes every check below. When a check fails, the outcome is `refused`: save the reasons under a `## Merge` section at the end of the state file and go to the bookkeeping. Apart from the mergeability retry below, a refusal is final for this run. Two things can still stop a `--skip-ci` merge while CI runs. On a PostHog repository, stamphog answers WAIT until CI finishes, so `stamphog` ends in `ci-pending` and the first check below refuses. A branch protection rule that requires checks makes `gh pr merge` fail, and this step never passes `--auto` or `--admin` to get around it, so it records `refused`.
 

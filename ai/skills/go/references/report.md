@@ -1,6 +1,6 @@
 # Report and Final status
 
-This file continues the Report and Final status steps of the `go` skill's `SKILL.md`. Each step reads its own section. Final status also uses the stamphog line that the Report section words, because a run can reach Final status without running Report. "The loop base" is the one that the Stage loop section of `SKILL.md` defines.
+This file continues the `go` skill's Report and Final status steps ([steps/report.md](steps/report.md) and [steps/final-status.md](steps/final-status.md)). Each step reads its own section. Final status also uses the stamphog line that the Report section words, because a run can reach Final status without running Report. "The loop base" is the one that the Stage loop section of [steps/implement.md](steps/implement.md) defines.
 
 ## Report
 

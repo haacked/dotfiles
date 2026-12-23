@@ -12,6 +12,7 @@ position, 1 when an input could not be read, and 2 on a usage error:
   reason    why
   actions   writes to make before entering the step
   handback  judgments the script leaves to the caller
+  step_file the file that holds the next step's instructions, or null when next names no step
   steps     one row per step for the position report: done, stale, missing, or
             next, with the recorded value and why
 
@@ -133,7 +134,20 @@ STEPS = [
     ("Wait for CI", "ci"),
     ("Merge", "merge"),
 ]
-SLUGS = [re.sub(r"[^a-z0-9]+", "-", heading.lower()) for heading, _ in STEPS]
+STEP_FILES_DIR = SCRIPTS_DIR.parent / "references" / "steps"
+
+
+def slug(heading):
+    return re.sub(r"[^a-z0-9]+", "-", heading.lower())
+
+
+def step_file(heading):
+    if heading is None or heading == "stop":
+        return None
+    return str(STEP_FILES_DIR / f"{slug(heading)}.md")
+
+
+SLUGS = [slug(heading) for heading, _ in STEPS]
 HEADINGS = {key: heading for heading, key in STEPS}
 STEP_INDEX = {heading: index for index, (heading, _) in enumerate(STEPS)}
 AFTER_REPORT = {"Wait for CI", "Merge", "Final status"}
@@ -352,6 +366,7 @@ class Position:
         return {
             "next": next_step,
             "substep": substep,
+            "step_file": step_file(next_step),
             "reason": reason,
             "actions": self.actions,
             "handback": self.handback,
