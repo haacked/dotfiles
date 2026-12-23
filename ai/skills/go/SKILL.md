@@ -65,7 +65,7 @@ Before an unattended run stops, write an entry under a `## Blocked` section at t
 
 ## Steps
 
-The steps run in this order: Parse arguments, Determine position, Plan, Implement, Quality passes, Open the PR, Request ReviewHog, Review, Address reviews, Final simplify, Correctness review, Correctness fix review, CI, Veria review, Test plan, Request stamphog, Report, Wait for CI, Merge, and Final status. Steps refer to each other by these heading names. From Plan on, a step's instructions are in `references/steps/<step>.md`, with the heading in kebab case, such as [references/steps/open-the-pr.md](references/steps/open-the-pr.md). Print the next step's file in the same command that records the finished step, so that entering a step costs no extra request. When a step's file is short and sends you to a reference file, print both in that command. Do not print files for later steps. When a step names a rule or section of another step, read it in that step's file unless it is already in context. **Judgment calls** and **Smallest complete change** are in [references/change-rules.md](references/change-rules.md). The CI step only pushes the branch and marks the PR ready, so GitHub runs CI while Veria review, Test plan, Request stamphog, and Report run. Wait for CI is where the run first depends on the CI result.
+The steps run in this order: Parse arguments, Determine position, Plan, Implement, Quality passes, Open the PR, Request ReviewHog, Review, Address reviews, Final simplify, Correctness review, Correctness fix review, CI, Veria review, Test plan, Request stamphog, Report, Wait for CI, Merge, and Final status. Steps refer to each other by these heading names. From Plan on, a step's instructions are in `references/steps/<step>.md`, with the heading in kebab case, such as [references/steps/open-the-pr.md](references/steps/open-the-pr.md). Print the next step's file in the same command that records the finished step, so that entering a step costs no extra request. With Implement, also print `references/change-rules.md`, and with Report, `references/report.md`. Do not print files for later steps. When a step names a rule or section of another step, read it in that step's file unless it is already in context. **Judgment calls** and **Smallest complete change** are in [references/change-rules.md](references/change-rules.md). The CI step only pushes the branch and marks the PR ready, so GitHub runs CI while Veria review, Test plan, Request stamphog, and Report run. Wait for CI is where the run first depends on the CI result.
 
 ### Parse arguments
 
@@ -83,13 +83,14 @@ Extract from `$ARGUMENTS`:
 - `TASK` — everything else, joined with spaces.
 - `SLUG` — short kebab-case identifier derived from `TASK` (e.g. "add dark mode toggle" → "add-dark-mode-toggle"). If `TASK` is empty, `SLUG` comes from the state file, the plan file's first heading, or the branch name — resolved in Determine position.
 
-Then settle the options that an earlier run saved, as the Restoring options section of [references/state-file.md](references/state-file.md) describes, and write the resulting values to the state file's header once Determine position has decided between a resume and a new cycle.
+Then settle the options that an earlier run saved, as the Restoring options section of [references/state-file.md](references/state-file.md) describes.
 
 ### Determine position
 
 Gather the facts in one round trip:
 
 ```bash
+cat "$GO_SKILL_DIR/references/state-file.md"
 git check-ignore -q .notes/go-state.md 2>/dev/null || echo '.notes/' >> "$(git rev-parse --git-common-dir)/info/exclude"
 git status --porcelain
 git log @{u}..HEAD --oneline 2>/dev/null | head -20
@@ -118,13 +119,13 @@ cat "$(jq -r '.step_file // "/dev/null"' <<< "$POSITION")"
 
 It reads the state file, Git, both runners' `status`, and GitHub where a rule needs it, changes nothing, and prints JSON. Its docstring lists every rule, and those rules are the position table that other steps name. Exit 1 means it could not read an input, and `error` says which. Resolve that and run it again; never guess a position.
 
-- `step_file`: the file that holds the instructions for `next`, or null when there is no step to run. The command above prints it.
+- `step_file`: the file that holds the instructions for `next`, or null when there is no step to run.
 - `next: null`: no state file records this branch. Infer one as Resuming without a state file describes, then run the script again.
 - `actions`: do each one before entering the step. When one says to run the script again, do so and follow the new answer.
 - `handback`: judgments the script leaves to you, such as whether Report must run again for open items added since it ran.
 - `next: "stop"`: the PR is closed or merged. Report it and stop, because this branch is finished.
 - `next: "Final status"`: every step is recorded at HEAD. Give the Final status message and stop.
-- Any other `next` names the step to resume at, and `reason` says why. A non-null `substep` enters that step partway: `wait` blocks on the running review, and no other review launches and nothing edits the checkout meanwhile. `inspect-failure` inspects the runner's `error`, its logs, and the partial edits, preserves those edits, and leaves the step incomplete until the failure is resolved. `repairs-bookkeeping` is Wait for CI's **Repairs move HEAD** bookkeeping. `next-round` follows a Correctness fix review round whose commit landed: the actions record the round, and the step then starts its next round at step 1. For `commit`, `bookkeeping`, `verify-and-fix`, `validate-review-fixes`, and `commit-review-fixes`, `reason` names the point in the step to continue from. [references/steps/veria-review.md](references/steps/veria-review.md) says what `commit` and `bookkeeping` do in that step.
+- Any other `next` names the step to resume at, and `reason` says why. A non-null `substep` enters that step partway: `wait` blocks on the running review, and no other review launches and nothing edits the checkout meanwhile. `inspect-failure` inspects the runner's `error`, its logs, and the partial edits, preserves those edits, and leaves the step incomplete until the failure is resolved. `repairs-bookkeeping` is Wait for CI's **Repairs move HEAD** bookkeeping. `next-round` follows a Correctness fix review round whose commit landed: the actions record the round, and the step then starts its next round at step 1. For `commit`, `bookkeeping`, `verify-and-fix`, `validate-review-fixes`, and `commit-review-fixes`, `reason` names the point in the step to continue from.
 
 `--after <step>`, with a step heading in kebab case such as `test-plan` or `wait-for-ci`, prints the first later step that the position table lists as missing or stale, or `Final status` when none is. Where another step continues at the first step after it, or the first later step, that the position table lists, run `go-position.py --after <that step>`. Where it continues at the first step the table lists, with no step to start after, run `go-position.py` without `--after`.
 

@@ -160,6 +160,18 @@ class SkillLayoutTest(unittest.TestCase):
                 with self.subTest(file=path.name, section=section):
                     self.assertRegex(skill, rf"(?m)^(#+ |\*\*){re.escape(section)}")
 
+    def test_linked_sections_exist(self):
+        reference = re.compile(r"\b[Tt]he ([A-Z][\w ]+?) sections? of \[[^]]*\]\(([^)#\s]+\.md)\)")
+        checked = 0
+        for path in [self.SKILL_DIR / "SKILL.md", *(self.SKILL_DIR / "references").rglob("*.md")]:
+            for names, target in reference.findall(path.read_text()):
+                text = (path.parent / target).read_text()
+                for name in re.split(r" and (?=[A-Z])", names):
+                    checked += 1
+                    with self.subTest(file=path.name, section=name, target=target):
+                        self.assertRegex(text, rf"(?m)^#+ {re.escape(name)}$")
+        self.assertGreater(checked, 0)
+
     def test_relative_links_resolve(self):
         files = [self.SKILL_DIR / "SKILL.md", *(self.SKILL_DIR / "references").rglob("*.md")]
         for path in files:
