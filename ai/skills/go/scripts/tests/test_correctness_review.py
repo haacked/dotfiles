@@ -1581,21 +1581,42 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.assertEqual(self.checkpoint("stop", "The user stops.", decided_by="user").returncode, 0)
         self.assertEqual(self.loop()["next_action"], "stop")
 
-    def test_an_early_checkpoint_that_is_due_outlives_its_trial_record(self):
+    def test_a_later_verdict_does_not_change_whether_the_early_checkpoint_is_due(self):
         trial = self.root / "trial"
 
-        def replaced():
+        def full():
             self.empty_trial()
             self.use_trial(1, 2, 3, 4, 5)
 
+        def reopened():
+            trial.chmod(0o700)
+            self.empty_trial()
+
+        def unwritable():
+            trial.mkdir(exist_ok=True)
+            self.empty_trial()
+            trial.chmod(0o500)
+
+        rows = {
+            "due, then full": (reopened, full, "checkpoint"),
+            "due, then unwritable": (reopened, lambda: trial.chmod(0o500), "checkpoint"),
+            "full, then open": (full, reopened, "fix"),
+            "unwritable, then writable": (unwritable, reopened, "fix"),
+        }
         run_id = self.first_review()["run_id"]
         self.addCleanup(trial.chmod, 0o700)
-        for name, change in (("replaced", replaced), ("read-only", lambda: trial.chmod(0o500))):
+        for name, (before, after, action) in rows.items():
             with self.subTest(name):
-                change()
+                trial.chmod(0o700)
+                self.verdict(run_id, 7, verdict="dismissed")
+                before()
+                self.verdict(run_id, 7)
+                self.assertEqual(self.loop()["next_action"], action)
+                after()
+
                 self.verdict(run_id, 1, test="tests/test_value.py::test_value")
 
-                self.assertEqual(self.loop()["next_action"], "checkpoint")
+                self.assertEqual(self.loop()["next_action"], action)
 
     def test_a_due_checkpoint_releases_the_trial_when_its_record_cannot_be_removed(self):
         run_id = self.first_review()["run_id"]

@@ -290,26 +290,25 @@ def due_checkpoint(log, reviews):
 
 
 def update_early_checkpoint(log):
-    """Sets whether the pass needs its early checkpoint, after a change to the log.
+    """Decides once whether the early checkpoint is due, when the first review comes to need it.
 
-    It is needed only once the trial holds a record of it, so every early checkpoint counts toward the limit.
-    It then stays needed when other pull requests use up the trial, because the user may be deciding it.
+    It is due only when the trial holds a record of it, so every early checkpoint counts toward the limit.
+    A later change to the trial does not change the answer, because the user may be deciding the checkpoint or the fix may have begun.
     """
-    if len(log["rounds"]) != 1:
+    if log.get("early_checkpoint"):
         return
     review = log["rounds"][0]
-    was_due = log.get("early_checkpoint_due")
     if (
         log.get("early_checkpoint_trial")
         and not log.get("checkpoint")
         and not checkpoint_triggers([review])
         and len(confirmed(review)) >= EARLY_CHECKPOINT_FINDINGS
     ):
-        if early_checkpoint_trial_open(log["pr_url"]):
-            log["early_checkpoint_due"] = record_trial(log) or bool(was_due)
-    elif was_due:
-        log["early_checkpoint_due"] = False
+        if log.get("early_checkpoint_due") is None:
+            log["early_checkpoint_due"] = early_checkpoint_trial_open(log["pr_url"]) and record_trial(log)
+    else:
         remove_trial_record(log)
+        log["early_checkpoint_due"] = None
 
 
 def recorded_checkpoints(log):
@@ -651,7 +650,7 @@ def updated_log(args, root, log, earlier, state, result):
             "start_sha": state["base_sha"],
             "cap": args.max_fix_rounds or DEFAULT_MAX_FIX_ROUNDS,
             "early_checkpoint_trial": args.namespace == EARLY_CHECKPOINT_NAMESPACE,
-            "early_checkpoint_due": False,
+            "early_checkpoint_due": None,
             "early_checkpoint": None,
             "checkpoint": None,
             "rounds": [review],
