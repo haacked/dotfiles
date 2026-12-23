@@ -281,18 +281,35 @@ def due_checkpoint(log, reviews):
     reasons = checkpoint_triggers(reviews)
     if reasons:
         return "checkpoint", reasons
-    count = len(confirmed(reviews[-1]))
-    if (
-        log.get("early_checkpoint_trial")
-        and not log.get("early_checkpoint")
-        and len(reviews) == 1
-        and count >= EARLY_CHECKPOINT_FINDINGS
-        and early_checkpoint_trial_open(log["pr_url"])
-    ):
+    if len(reviews) == 1 and log.get("early_checkpoint_due") and not log.get("early_checkpoint"):
         return "early_checkpoint", [
-            f"review 1 confirms {count} findings, and the early checkpoint trial starts at {EARLY_CHECKPOINT_FINDINGS}"
+            f"review 1 confirms {len(confirmed(reviews[0]))} findings, "
+            f"and the early checkpoint trial starts at {EARLY_CHECKPOINT_FINDINGS}"
         ]
     return None, []
+
+
+def update_early_checkpoint(log):
+    """Sets whether the pass needs its early checkpoint, after a change to the log.
+
+    It is needed only once the trial holds a record of it, so every early checkpoint counts toward the limit.
+    It then stays needed when other pull requests use up the trial, because the user may be deciding it.
+    """
+    if len(log["rounds"]) != 1:
+        return
+    review = log["rounds"][0]
+    was_due = log.get("early_checkpoint_due")
+    if (
+        log.get("early_checkpoint_trial")
+        and not log.get("checkpoint")
+        and not checkpoint_triggers([review])
+        and len(confirmed(review)) >= EARLY_CHECKPOINT_FINDINGS
+    ):
+        if early_checkpoint_trial_open(log["pr_url"]):
+            log["early_checkpoint_due"] = record_trial(log) or bool(was_due)
+    elif was_due:
+        log["early_checkpoint_due"] = False
+        remove_trial_record(log)
 
 
 def recorded_checkpoints(log):
@@ -304,6 +321,15 @@ def trial_directory():
     """Where the early checkpoint trial keeps its records, outside every worktree, so they outlive the one that wrote them."""
     default = Path.home() / ".local/state/early-checkpoint-trial"
     return Path(os.environ.get("EARLY_CHECKPOINT_TRIAL_DIR") or default)
+
+
+def trial_record(log):
+    return trial_directory() / f"{log['rounds'][0]['run_id']}.json"
+
+
+def remove_trial_record(log):
+    with contextlib.suppress(OSError):
+        trial_record(log).unlink()
 
 
 def early_checkpoint_trial_open(pr_url):
@@ -319,19 +345,19 @@ def early_checkpoint_trial_open(pr_url):
 
 
 def record_trial(log):
-    """Writes the trial's record of a pass whose early checkpoint ran, replacing the record from before the last change to the pass.
+    """Writes the trial's record of a pass, replacing the record from before the last change to the pass. Returns whether it wrote it.
 
-    A record that cannot be written only prints a warning, because the fix log already holds the change.
+    A record that cannot be written only prints a warning, because the change to the pass stands without it.
     """
-    if not log.get("early_checkpoint"):
-        return
-    path = trial_directory() / f"{log['rounds'][0]['run_id']}.json"
+    path = trial_record(log)
     record = {name: log.get(name) for name in ("pr_url", "start_sha", "early_checkpoint", "checkpoint")}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         save(path, record | {"reviews": trend(log["rounds"])})
     except OSError as error:
         print(f"WARNING: cannot record this use of the early checkpoint trial: {error}", file=sys.stderr)
+        return False
+    return True
 
 
 def trend(reviews):
@@ -625,6 +651,7 @@ def updated_log(args, root, log, earlier, state, result):
             "start_sha": state["base_sha"],
             "cap": args.max_fix_rounds or DEFAULT_MAX_FIX_ROUNDS,
             "early_checkpoint_trial": args.namespace == EARLY_CHECKPOINT_NAMESPACE,
+            "early_checkpoint_due": False,
             "early_checkpoint": None,
             "checkpoint": None,
             "rounds": [review],
@@ -650,8 +677,10 @@ def editing_log(paths, reason):
         if log is None:
             raise ValueError("No fix log exists; run a review first")
         yield log
+        update_early_checkpoint(log)
         save(paths.fix_log, log)
-        record_trial(log)
+        if log.get("early_checkpoint"):
+            record_trial(log)
 
 
 def record_verdict(args, paths):
@@ -1241,9 +1270,13 @@ def review_attempt(args, root, paths, locks, before, base_sha, chain):
         result = check_findings(REVIEWERS[reviewer]["result"](attempt))
         findings = json.dumps(result, indent=2) + "\n"
         save_in_directory(attempt_descriptor, "findings.json", findings)
-        log = updated_log(args, root, log, earlier, state, result)
+        previous = log
+        log = updated_log(args, root, previous, earlier, state, result)
         save_in_directory(notes_descriptor, paths.fix_log.name, log)
-        record_trial(log)
+        if previous and not previous.get("early_checkpoint"):
+            remove_trial_record(previous)
+        if log.get("early_checkpoint"):
+            record_trial(log)
         state.update(
             phase="reviewed",
             next_action="verify-findings",
