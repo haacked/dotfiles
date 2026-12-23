@@ -78,8 +78,7 @@ The runner sets `next_action` to `checkpoint` once per pass, before any fix, at 
 In a trial, the runner also sets `next_action` to `checkpoint` after the first review of a `go` pass that confirms 7 or more findings. Dismissed and deferred findings do not count. This early checkpoint has these rules:
 
 - It never converges, because one review shows no trend, so it always asks a second model for the options below. No fix of this pass exists yet, so pick the strongest model other than this session's. **Remove** then drops the part of the PR's change that a mechanism comes from, and **Continue** states the rule that the first fix must follow.
-- It does not use up the pass's checkpoint. A later review still triggers that one as the list above says, and `.loop.early_checkpoint` and `.loop.checkpoint` hold the two decisions apart.
-- A finding that a later review confirms in a mechanism that the early redesign or removal covered does not stop the pass. The pass's own checkpoint judges that mechanism if it comes due. An early `stop` ends the pass.
+- It does not use up the pass's own checkpoint, which a later review still triggers as the list above says. A finding that a later review confirms in a mechanism that the early redesign or removal covered does not stop the pass, but an early `stop` does. `.loop.early_checkpoint` and `.loop.checkpoint` hold the two decisions.
 - When the first review already triggers the pass's checkpoint, that one runs in place of the early one, and it is not a use of the trial.
 - The trial ends once the early checkpoint has a recorded decision on five pull requests. A later pass of one of those five can still run it.
 

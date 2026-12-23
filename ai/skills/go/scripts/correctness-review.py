@@ -99,8 +99,9 @@ FIX_ORIGINS = {"regression", "incomplete", "bad-test"}
 # When it confirms a finding, the pass needs the checkpoint before it fixes anything.
 CHECKPOINT_REVIEW = 3
 CHECKPOINT_DECISIONS = ["continue", "redesign", "remove", "stop"]
-# A trial for five pull requests: a first review that confirms this many findings needs an early checkpoint.
-# `go` owns the trial, so a pass of another namespace never gets one.
+# In a trial, a first review that confirms this many findings needs an early checkpoint.
+# The trial ends on its own once this many pull requests have used it. Its code can go then.
+# Only a pass of this namespace gets an early checkpoint.
 EARLY_CHECKPOINT_FINDINGS = 7
 EARLY_CHECKPOINT_PULL_REQUESTS = 5
 EARLY_CHECKPOINT_NAMESPACE = "go"
@@ -306,7 +307,7 @@ def trial_directory():
 
 
 def early_checkpoint_trial_open(pr_url):
-    """Whether the pull request already used the trial, or fewer than EARLY_CHECKPOINT_PULL_REQUESTS did."""
+    """Whether the pull request can use the trial: it already did, or fewer than EARLY_CHECKPOINT_PULL_REQUESTS did."""
     used = set()
     for path in trial_directory().glob("*.json"):
         try:

@@ -1405,7 +1405,11 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.assertIn("No checkpoint is due", result.stderr)
 
     def first_review(self, *verdicts, base=None):
-        """Runs a first review with one finding per entry of verdicts, and records each verdict."""
+        """Runs a first review with one finding per entry of verdicts, and records each verdict.
+
+        Without verdicts, it confirms as many findings as the early checkpoint needs.
+        """
+        verdicts = verdicts or ["confirmed"] * 7
         self.findings(*(dict(FINDING, title=f"Finding {n}") for n in range(len(verdicts))))
         state = self.assert_success(self.run_review(base=base))
         for n, verdict in enumerate(verdicts, 1):
@@ -1427,8 +1431,6 @@ class CorrectnessReviewTests(unittest.TestCase):
             (["confirmed"] * 6, "fix"),
             (["confirmed"] * 7, "checkpoint"),
             (["confirmed"] * 8, "checkpoint"),
-            (["confirmed"] * 6 + ["dismissed"], "fix"),
-            (["confirmed"] * 6 + ["deferred"], "fix"),
             (["confirmed"] * 6 + ["dismissed", "deferred", "dismissed"], "fix"),
             (["confirmed"] * 7 + ["dismissed", "deferred"], "checkpoint"),
         ]
@@ -1449,7 +1451,7 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.assertEqual(self.loop()["next_action"], "fix")
 
     def test_the_early_checkpoint_must_run_before_the_next_review(self):
-        self.first_review(*["confirmed"] * 7)
+        self.first_review()
         self.commit("fixed\n", "Fix the value")
         saved = self.state_path.read_bytes()
 
@@ -1464,7 +1466,7 @@ class CorrectnessReviewTests(unittest.TestCase):
         for decision, mechanisms in (("continue", ()), ("redesign", ("value",)), ("remove", ("value",))):
             with self.subTest(decision):
                 self.commit(f"{decision}\n", "Change the value")
-                self.first_review(*["confirmed"] * 7, base="HEAD^")
+                self.first_review(base="HEAD^")
                 self.assertEqual(self.checkpoint(decision, "One rule.", *mechanisms).returncode, 0)
                 self.assertEqual(self.loop()["next_action"], "fix")
                 self.assertIn("No checkpoint is due", self.checkpoint("continue", "Again.").stderr)
@@ -1488,7 +1490,7 @@ class CorrectnessReviewTests(unittest.TestCase):
                 self.assertEqual(self.loop()["next_action"], "stop")
 
     def test_an_early_checkpoint_that_stops_the_pass_refuses_the_next_review(self):
-        self.first_review(*["confirmed"] * 7)
+        self.first_review()
         self.assertEqual(self.checkpoint("stop", "The user stops.", decided_by="user").returncode, 0)
         self.commit("fixed\n", "Fix the value")
         saved = self.state_path.read_bytes()
@@ -1497,7 +1499,7 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.assert_refused_in_place(self.continue_review(), "pass has stopped", saved, 1)
 
     def test_another_trigger_at_the_first_review_runs_the_ordinary_checkpoint(self):
-        state = self.first_review(*["confirmed"] * 7)
+        state = self.first_review()
         self.verdict(state["run_id"], 1, reverses_fix=True)
 
         self.assertEqual(self.checkpoint("continue", "One rule.").returncode, 0)
@@ -1513,16 +1515,12 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.findings(*[FINDING] * 7)
         state = self.assert_success(self.run_review(*namespace))
         for n in range(1, 8):
-            result = self.invoke(
-                "verdict", *namespace, "--run", state["run_id"], "--finding", str(n), "--verdict", "confirmed",
-                "--reason", "It breaks.", "--mechanism", "value", "--origin", "new",
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.verdict(state["run_id"], n, namespace="address-pr-reviews")
 
         self.assertEqual(self.output(self.invoke("status", *namespace))["loop"]["next_action"], "fix")
 
     def test_a_pass_from_before_the_trial_gets_no_early_checkpoint(self):
-        self.first_review(*["confirmed"] * 7)
+        self.first_review()
         log = json.loads(self.fix_log_path.read_text())
         del log["early_checkpoint"], log["early_checkpoint_trial"]
         self.fix_log_path.write_text(json.dumps(log))
@@ -1535,19 +1533,18 @@ class CorrectnessReviewTests(unittest.TestCase):
             ((1, 2, 3, 4, 5), "fix"),
             ((1, 2, 3, 4, 123), "checkpoint"),
         ]
-        for number, (used, action) in enumerate(rows):
+        self.first_review()
+        for used, action in rows:
             with self.subTest(used=used):
                 for path in (self.root / "trial").glob("*.json"):
                     path.unlink()
                 self.use_trial(*used)
-                self.commit(f"row {number}\n", f"Row {number}")
-                self.first_review(*["confirmed"] * 7, base="HEAD^")
 
                 self.assertEqual(self.loop()["next_action"], action)
 
     def test_a_pass_that_started_before_the_fifth_use_gets_no_early_checkpoint_after_it(self):
         self.use_trial(1, 2, 3, 4)
-        self.first_review(*["confirmed"] * 7)
+        self.first_review()
         self.assertEqual(self.loop()["next_action"], "checkpoint")
 
         self.use_trial(5)
@@ -1557,13 +1554,12 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.commit("fixed\n", "Fix the value")
         self.assert_success(self.continue_review())
 
-    def test_an_unreadable_trial_record_counts_as_a_use_and_fails_no_review(self):
+    def test_an_unreadable_trial_record_counts_as_a_use(self):
+        self.first_review()
         self.use_trial(1, 2, 3, 4)
-        for number, contents in enumerate(("{", "[]", "{}", '{"pr_url": null}')):
+        for contents in ("{", "[]", "{}", '{"pr_url": null}'):
             with self.subTest(contents):
                 (self.root / "trial/broken.json").write_text(contents)
-                self.commit(f"row {number}\n", f"Row {number}")
-                self.first_review(*["confirmed"] * 7, base="HEAD^")
 
                 self.assertEqual(self.loop()["next_action"], "fix")
 
@@ -1589,7 +1585,7 @@ class CorrectnessReviewTests(unittest.TestCase):
         )
 
     def test_a_trial_record_that_cannot_be_written_keeps_the_decision_and_warns(self):
-        self.first_review(*["confirmed"] * 7)
+        self.first_review()
         (self.root / "trial").write_text("a file, not a folder")
 
         result = self.checkpoint("continue", "One rule.")
