@@ -15,7 +15,7 @@ Gather the unresolved items from the saved state and artifacts:
 - `## Blocked`, `## Flagged calls`, `## Declined prompt suggestions`, `## Open simplify findings`, `## Held comments`, and `## Test plan run` in the state file.
 - Judgment calls and skipped findings in the Fix Summary of the saved `review-code` review.
 - The `deferred`, `dismissed`, and `unresolved` lines under `## Correctness findings` in the state file, and each `fixed` line there that ends in `[untested: <reason>]`.
-- From `correctness-review.py status`, the checkpoint's decision, its reason, and who decided when `.loop.checkpoint` holds one, and each line of `.loop.warnings`.
+- From `correctness-review.py status`, the decision, the reason, and who decided for each checkpoint that `.loop.early_checkpoint` and `.loop.checkpoint` hold, and each line of `.loop.warnings`.
 - `.notes/review-skipped.md`, when an older `review-fix-cycle` run created it.
 - Replies that `address-pr-reviews` held for the user, and each fix it held because the person who asked for it is not an owner, member, or collaborator of the repository.
 

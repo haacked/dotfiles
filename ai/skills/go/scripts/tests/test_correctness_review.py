@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -223,6 +224,7 @@ class CorrectnessReviewTests(unittest.TestCase):
                 "REVIEW_TEST_CALLS": str(self.calls_file),
                 "REVIEW_TEST_PROMPTS": str(self.prompts_file),
                 "REVIEW_TEST_DESCENDANT": str(self.descendant_file),
+                "EARLY_CHECKPOINT_TRIAL_DIR": str(self.root / "trial"),
                 "REVIEW_TEST_PR_TITLE": "Fix the value",
                 "REVIEW_TEST_PR_BODY": "Makes app.txt hold the right value.",
                 "REVIEW_TEST_RESULT": json.dumps(
@@ -1401,6 +1403,331 @@ class CorrectnessReviewTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No checkpoint is due", result.stderr)
+
+    def first_review(self, *verdicts, base=None):
+        """Runs a first review with one finding per entry of verdicts, and records each verdict.
+
+        Without verdicts, it confirms as many findings as the early checkpoint needs.
+        """
+        verdicts = verdicts or ["confirmed"] * 7
+        self.findings(*(dict(FINDING, title=f"Finding {n}") for n in range(len(verdicts))))
+        state = self.assert_success(self.run_review(base=base))
+        for n, verdict in enumerate(verdicts, 1):
+            self.verdict(state["run_id"], n, verdict=verdict)
+        return state
+
+    def trial_records(self):
+        return [json.loads(path.read_text()) for path in sorted((self.root / "trial").glob("*.json"))]
+
+    def use_trial(self, *numbers):
+        """Writes the record of an earlier use of the trial for each pull request number."""
+        (self.root / "trial").mkdir(exist_ok=True)
+        for number in numbers:
+            record = {"pr_url": f"https://github.com/org/repo/pull/{number}"}
+            (self.root / f"trial/used-{len(self.trial_records())}.json").write_text(json.dumps(record))
+
+    def test_a_first_review_that_confirms_seven_findings_needs_the_early_checkpoint(self):
+        rows = [
+            (["confirmed"] * 6, "fix"),
+            (["confirmed"] * 7, "checkpoint"),
+            (["confirmed"] * 8, "checkpoint"),
+            (["confirmed"] * 6 + ["dismissed", "deferred", "dismissed"], "fix"),
+            (["confirmed"] * 7 + ["dismissed", "deferred"], "checkpoint"),
+        ]
+        for number, (verdicts, action) in enumerate(rows):
+            with self.subTest(verdicts=verdicts):
+                self.commit(f"row {number}\n", f"Row {number}")
+                self.first_review(*verdicts, base="HEAD^")
+
+                self.assertEqual(len(self.trial_records()), int(action == "checkpoint"))
+                loop = self.loop()
+                self.assertEqual(loop["next_action"], action, loop["reason"])
+                self.assertFalse(loop["converging"]["converging"])
+                if action == "checkpoint":
+                    self.assertIn(f"review 1 confirms {verdicts.count('confirmed')} findings", loop["reason"])
+
+    def test_a_later_review_that_confirms_seven_findings_needs_no_early_checkpoint(self):
+        self.chain([("low", "parser", "new")], [("low", "cache", "new")] * 7)
+
+        self.assertEqual(self.loop()["next_action"], "fix")
+
+    def test_the_early_checkpoint_must_run_before_the_next_review(self):
+        self.first_review()
+        self.commit("fixed\n", "Fix the value")
+        saved = self.state_path.read_bytes()
+
+        self.assertEqual(self.loop()["next_action"], "checkpoint")
+        self.assert_refused_in_place(self.continue_review(), "checkpoint has not run", saved, 1)
+
+        self.assertEqual(self.checkpoint("continue", "One rule.").returncode, 0)
+        self.assertEqual(self.loop()["next_action"], "review")
+        self.assert_success(self.continue_review())
+
+    def test_an_early_checkpoint_leaves_the_pass_its_later_checkpoint(self):
+        for decision, mechanisms in (("continue", ()), ("redesign", ("value",)), ("remove", ("value",))):
+            with self.subTest(decision):
+                self.commit(f"{decision}\n", "Change the value")
+                self.first_review(base="HEAD^")
+                self.assertEqual(self.checkpoint(decision, "One rule.", *mechanisms).returncode, 0)
+                self.assertEqual(self.loop()["next_action"], "fix")
+                self.assertIn("No checkpoint is due", self.checkpoint("continue", "Again.").stderr)
+                self.findings(FINDING)
+                for number, action in ((2, "fix"), (3, "checkpoint")):
+                    self.commit(f"{decision} fix {number}\n", "Fix the value")
+                    state = self.assert_success(self.continue_review())
+                    self.verdict(state["run_id"], origin="incomplete")
+                    self.assertEqual(self.loop()["next_action"], action)
+
+                self.assertEqual(self.checkpoint("redesign", "One table.", "value").returncode, 0)
+
+                loop = self.loop()
+                self.assertEqual((loop["early_checkpoint"]["review"], loop["early_checkpoint"]["decision"]), (1, decision))
+                self.assertEqual((loop["checkpoint"]["review"], loop["checkpoint"]["decision"]), (3, "redesign"))
+                self.assertIn(loop["checkpoint"], [record["checkpoint"] for record in self.trial_records()])
+                self.commit(f"{decision} redesign\n", "Redesign")
+                state = self.assert_success(self.continue_review())
+                prompt = self.reviews()[-1]["prompt"]
+                self.assertLess(prompt.index('"reason": "One rule."'), prompt.index('"reason": "One table."'))
+                self.assertIn("or the part of the pull request's change that the mechanism comes from", prompt)
+                self.verdict(state["run_id"], origin="incomplete")
+                self.assertEqual(self.loop()["next_action"], "stop")
+
+        self.assertEqual(
+            sorted(record["early_checkpoint"]["decision"] for record in self.trial_records()),
+            ["continue", "redesign", "remove"],
+        )
+
+    def test_an_early_checkpoint_that_stops_the_pass_refuses_the_next_review(self):
+        self.first_review()
+        self.assertEqual(self.checkpoint("stop", "The user stops.", decided_by="user").returncode, 0)
+        self.commit("fixed\n", "Fix the value")
+        saved = self.state_path.read_bytes()
+
+        self.assertIn("the checkpoint after review 1 stopped the pass", self.loop()["reason"])
+        self.assert_refused_in_place(self.continue_review(), "pass has stopped", saved, 1)
+
+    def test_another_trigger_at_the_first_review_runs_the_ordinary_checkpoint(self):
+        state = self.first_review()
+        self.verdict(state["run_id"], 1, reverses_fix=True)
+        self.assertEqual(self.trial_records(), [])
+
+        self.assertEqual(self.checkpoint("continue", "One rule.").returncode, 0)
+        self.verdict(state["run_id"], 1, reverses_fix=False)
+
+        loop = self.loop()
+        self.assertEqual(loop["next_action"], "fix")
+        self.assertEqual(loop["checkpoint"]["review"], 1)
+        self.assertIsNone(loop["early_checkpoint"])
+        self.assertEqual(self.trial_records(), [])
+
+    def test_another_namespace_gets_no_early_checkpoint(self):
+        namespace = ("--namespace", "address-pr-reviews")
+        self.findings(*[FINDING] * 7)
+        state = self.assert_success(self.run_review(*namespace))
+        for n in range(1, 8):
+            self.verdict(state["run_id"], n, namespace="address-pr-reviews")
+
+        self.assertEqual(self.output(self.invoke("status", *namespace))["loop"]["next_action"], "fix")
+
+    def test_a_pass_from_before_the_trial_gets_no_early_checkpoint(self):
+        run_id = self.first_review(*["confirmed"] * 6, "dismissed")["run_id"]
+        log = json.loads(self.fix_log_path.read_text())
+        del log["early_checkpoint"], log["early_checkpoint_trial"], log["early_checkpoint_due"]
+        self.fix_log_path.write_text(json.dumps(log))
+        self.verdict(run_id, 7)
+
+        self.assertEqual(self.loop()["next_action"], "fix")
+
+    def empty_trial(self):
+        for path in (self.root / "trial").glob("*.json"):
+            path.unlink()
+
+    def test_the_trial_ends_after_five_pull_requests(self):
+        rows = [
+            ((1, 2, 3, 4), "checkpoint"),
+            ((1, 2, 3, 4, 5), "fix"),
+            ((1, 1, 2, 3, 4), "checkpoint"),
+            ((1, 2, 3, 4, 123), "checkpoint"),
+        ]
+        run_id = self.first_review()["run_id"]
+        for used, action in rows:
+            with self.subTest(used=used):
+                self.verdict(run_id, 7, verdict="dismissed")
+                self.empty_trial()
+                self.use_trial(*used)
+                self.verdict(run_id, 7)
+
+                self.assertEqual(self.loop()["next_action"], action)
+
+    def test_an_unreadable_trial_record_counts_as_a_use(self):
+        run_id = self.first_review()["run_id"]
+        for contents in ("{", "[]", "{}", '{"pr_url": null}'):
+            with self.subTest(contents):
+                self.verdict(run_id, 7, verdict="dismissed")
+                self.empty_trial()
+                self.use_trial(1, 2, 3, 4)
+                (self.root / "trial/broken.json").write_text(contents)
+                self.verdict(run_id, 7)
+
+                self.assertEqual(self.loop()["next_action"], "fix")
+
+    def test_an_early_checkpoint_that_is_due_stays_due_when_other_pull_requests_use_up_the_trial(self):
+        self.use_trial(1, 2, 3, 4)
+        state = self.first_review()
+        self.use_trial(5, 6)
+        self.verdict(state["run_id"], 1, test="tests/test_value.py::test_value")
+
+        self.assertEqual(self.loop()["next_action"], "checkpoint")
+        self.assertEqual(self.checkpoint("stop", "The user stops.", decided_by="user").returncode, 0)
+        self.assertEqual(self.loop()["next_action"], "stop")
+
+    def test_a_later_verdict_does_not_change_whether_the_early_checkpoint_is_due(self):
+        trial = self.root / "trial"
+
+        def full():
+            self.empty_trial()
+            self.use_trial(1, 2, 3, 4, 5)
+
+        def reopened():
+            trial.chmod(0o700)
+            self.empty_trial()
+
+        def unwritable():
+            trial.mkdir(exist_ok=True)
+            self.empty_trial()
+            trial.chmod(0o500)
+
+        rows = {
+            "due, then full": (reopened, full, "checkpoint"),
+            "due, then unwritable": (reopened, lambda: trial.chmod(0o500), "checkpoint"),
+            "full, then open": (full, reopened, "fix"),
+            "unwritable, then writable": (unwritable, reopened, "fix"),
+        }
+        run_id = self.first_review()["run_id"]
+        self.addCleanup(trial.chmod, 0o700)
+        for name, (before, after, action) in rows.items():
+            with self.subTest(name):
+                trial.chmod(0o700)
+                self.verdict(run_id, 7, verdict="dismissed")
+                before()
+                self.verdict(run_id, 7)
+                self.assertEqual(self.loop()["next_action"], action)
+                after()
+
+                self.verdict(run_id, 1, test="tests/test_value.py::test_value")
+
+                self.assertEqual(self.loop()["next_action"], action)
+
+    def test_a_due_checkpoint_releases_the_trial_when_its_record_cannot_be_removed(self):
+        run_id = self.first_review()["run_id"]
+        (self.root / "trial").chmod(0o500)
+        self.addCleanup((self.root / "trial").chmod, 0o700)
+
+        self.verdict(run_id, 1, verdict="dismissed")
+
+        self.assertEqual(self.loop()["next_action"], "fix")
+
+    def test_a_decided_early_checkpoint_keeps_its_record_when_a_verdict_changes(self):
+        run_id = self.first_review()["run_id"]
+        self.assertEqual(self.checkpoint("continue", "One rule.").returncode, 0)
+
+        self.verdict(run_id, 1, verdict="dismissed")
+
+        (record,) = self.trial_records()
+        self.assertEqual(record["early_checkpoint"]["decision"], "continue")
+        self.assertEqual(record["reviews"][0]["confirmed"], 6)
+
+    def test_a_pass_past_its_first_review_does_not_use_the_trial(self):
+        self.use_trial(1, 2, 3, 4, 5)
+        self.first_review()
+        self.empty_trial()
+        self.findings(FINDING)
+        self.commit("fixed\n", "Fix the value")
+        state = self.assert_success(self.continue_review())
+
+        self.verdict(state["run_id"], origin="incomplete")
+
+        self.assertEqual(self.trial_records(), [])
+
+    def test_a_due_checkpoint_uses_the_trial_until_the_review_confirms_fewer_findings(self):
+        state = self.first_review()
+        (record,) = self.trial_records()
+        self.assertEqual((record["pr_url"], record["early_checkpoint"]), (PR_URL, None))
+
+        self.verdict(state["run_id"], 1, verdict="dismissed")
+
+        self.assertEqual(self.trial_records(), [])
+        self.assertEqual(self.loop()["next_action"], "fix")
+
+    def test_a_use_that_the_trial_cannot_record_gets_no_early_checkpoint(self):
+        trial = self.root / "trial"
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+
+        def read_only():
+            trial.mkdir()
+            trial.chmod(0o500)
+            self.addCleanup(trial.chmod, 0o700)
+
+        rows = {
+            "a file": lambda: trial.write_text("a file, not a folder"),
+            "a symlink": lambda: trial.symlink_to(elsewhere),
+            "a read-only folder": read_only,
+        }
+        run_id = self.first_review()["run_id"]
+        for name, make in rows.items():
+            with self.subTest(name):
+                self.verdict(run_id, 7, verdict="dismissed")
+                if trial.is_symlink() or trial.is_file():
+                    trial.unlink()
+                elif trial.exists():
+                    trial.rmdir()
+                make()
+
+                result = self.invoke(
+                    "verdict", "--run", run_id, "--finding", "7", "--verdict", "confirmed",
+                    "--reason", "It breaks.", "--mechanism", "value", "--origin", "new",
+                )
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("WARNING: cannot record this use of the early checkpoint trial", result.stderr)
+                self.assertEqual(self.loop()["next_action"], "fix")
+
+    def test_a_trial_use_is_recorded_outside_the_worktree_and_follows_the_pass(self):
+        del self.env["EARLY_CHECKPOINT_TRIAL_DIR"]
+        (self.root / "trial").symlink_to(self.home / ".local/state/early-checkpoint-trial")
+        first = self.first_review(*["confirmed"] * 7, "dismissed")
+
+        self.assertEqual(self.checkpoint("redesign", "One rule.", "value", decided_by="fable").returncode, 0)
+        self.findings(FINDING)
+        self.commit("redesign\n", "Redesign")
+        second = self.assert_success(self.continue_review())
+        self.assertEqual(
+            [(r["confirmed"], r["unverified"]) for r in self.trial_records()[0]["reviews"]], [(7, 0), (0, 1)]
+        )
+        self.verdict(second["run_id"], origin="incomplete")
+
+        shutil.rmtree(self.repo)
+        (record,) = self.trial_records()
+        self.assertEqual(record["pr_url"], PR_URL)
+        self.assertEqual(record["early_checkpoint"]["decision"], "redesign")
+        self.assertEqual(record["early_checkpoint"]["decided_by"], "fable")
+        self.assertIsNone(record["checkpoint"])
+        self.assertEqual(
+            [(r["run_id"], r["findings"], r["confirmed"], r["unverified"]) for r in record["reviews"]],
+            [(first["run_id"], 8, 7, 0), (second["run_id"], 1, 1, 0)],
+        )
+
+    def test_a_trial_record_that_cannot_be_written_keeps_the_decision_and_warns(self):
+        self.first_review()
+        (self.root / "trial").chmod(0o500)
+        self.addCleanup((self.root / "trial").chmod, 0o700)
+
+        result = self.checkpoint("continue", "One rule.")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARNING: cannot record this use of the early checkpoint trial", result.stderr)
+        self.assertEqual(self.loop()["early_checkpoint"]["decision"], "continue")
 
     def test_a_confirmed_finding_after_the_cap_stops_the_pass(self):
         first = self.assert_success(self.run_review("--max-fix-rounds", "1"))
