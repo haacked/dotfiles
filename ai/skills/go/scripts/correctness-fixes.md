@@ -22,7 +22,7 @@ python3 scripts/correctness-review.py verdict --namespace <namespace> --run <run
   - `--origin` is `regression` (the input worked before an earlier fix of this pass and breaks after it), `incomplete` (an earlier finding had the same root cause, and its fix handled only the reported input), `bad-test` (the test an earlier fix added does not test the fix, or the fix has no test), `pre-existing` (no fix of this pass introduced it), `again` (an earlier review raised it and the author dismissed or deferred it), or `new`. In the first review of a pass, use `new` or `pre-existing`, or the origin relative to the fix for a review comment when the pass reviews those fixes.
   - `--rule` and `--dimensions` are the rule and the input dimensions from **State the rule** below.
   - `--reverses-fix` marks a finding whose fix would undo an earlier fix of this pass, such as switching a decision back.
-- Add `--test` once the fix's table test exists, and `--changed-rows` with the list from **Compare behavior before and after** below.
+- Add `--test` once the fix's table test exists, and `--changed-rows` with the list from **Compare behavior before and after** and the reverted parts from **Test a table, not the reported input** below.
 - Recording the same verdict again for a finding keeps each field the call leaves out, so `--test` and `--changed-rows` can be added alone with `--reason`. `--no-reverses-fix` clears that mark. A different verdict replaces the whole record.
 
 The runner keeps these records in its fix log, which survives a context compaction. It puts every earlier review's findings, verdicts, reasons, and rules in the next review's prompt, so the reviewer does not raise a dismissed finding again without saying why the reason is wrong. It refuses the next review while a finding of the last one has no verdict. It records a verdict only for the last review of the pass, because the reviewer of each later review has read the earlier verdicts.
@@ -50,6 +50,8 @@ Write the test as a table over those dimensions, with one row per combination th
 The table keeps the input of every finding from every earlier review of this pass, confirmed or dismissed, with its expected result. A dismissed finding's row asserts the behavior the verdict said is correct. Run the whole table and the tests of every file the pass has touched before each fix commit. A fix that flips an earlier row then fails before the reviewer reads it.
 
 Run the table before the fix and see the rows for the finding fail. When a row passes before the fix, the row does not test the fix.
+
+That check reverts the whole fix, so it does not show that each part has a test. For each guard, lock and call site that the fix adds or changes, revert that one alone, run the table, see a row fail, and restore it. Revert the behavior and keep the code running: a row that fails on a missing import or a build error does not test the part. When every row passes, add a row that fails, or record why the part changes no result. List the parts you reverted, and what you did for each one that no row caught, at the end of the verdict's `--changed-rows`.
 
 ## Compare behavior before and after
 
