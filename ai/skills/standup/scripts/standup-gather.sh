@@ -12,8 +12,6 @@
 #   cutoff           the merge cutoff the searches used
 #   merged_authored  my PRs merged since the cutoff
 #   agent_authored   bot-authored PRs merged since the cutoff that I merged or approved
-#   shepherded       other people's PRs merged since the cutoff that I merged or
-#                    approved, minus feature-flags teammates' PRs
 #   open             my open PRs updated since <last_standup_date>, each with
 #                    review_requests
 #   carry_over       url, state, and merged_at of each carry-over PR
@@ -71,48 +69,36 @@ lookup() {
 
 merged_authored=$(search "author:haacked org:PostHog is:pr is:merged merged:>=${cutoff}")
 # involves: misses a PR I only reviewed. reviewed-by: misses a PR I only merged
-# or commented on. The candidates are the union of both.
+# or commented on. The candidates are the bot-authored PRs from either search.
 involved=$(search "org:PostHog is:pr is:merged merged:>=${cutoff} involves:haacked -author:haacked")
 reviewed=$(search "org:PostHog is:pr is:merged merged:>=${cutoff} reviewed-by:haacked -author:haacked")
 open=$(search "author:haacked org:PostHog is:pr is:open")
 
-candidates=$(jq -s 'add | unique_by(.url)' <<<"${involved}${reviewed}")
+candidates=$(jq -s 'add | unique_by(.url) | map(select(.author // "" | endswith("[bot]")))' <<<"${involved}${reviewed}")
 
 # Repos behind a merge queue record the queue bot as the merger. An APPROVED
 # review from me therefore also counts as landing the PR.
 verdicts=$(lookup mergedBy,reviews \
   '{merged_by: (.mergedBy.login // ""), approved: any(.reviews[]; .author.login == "haacked" and .state == "APPROVED")}' \
   "$(jq -r '.[].url' <<<"$candidates")")
-kept=$(jq --argjson v "$verdicts" '
-  map(select($v[.url] | .merged_by == "haacked" or .approved) | .bot = (.author | endswith("[bot]")))
-  | {bots: map(select(.bot) | del(.bot)), humans: map(select(.bot | not) | del(.bot))}' <<<"$candidates")
-
-roster='[]'
-if jq -e '.humans | length > 0' <<<"$kept" > /dev/null; then
-  roster=$(gh api orgs/PostHog/teams/team-feature-flags/members --paginate --jq '.[].login' | jq -Rn '[inputs]') || {
-    echo "Error: the feature-flags team roster call failed. It needs a token with read:org scope." >&2
-    exit 1
-  }
-fi
+agent_authored=$(jq --argjson v "$verdicts" \
+  'map(select($v[.url] | .merged_by == "haacked" or .approved))' <<<"$candidates")
 
 requests=$(lookup reviewRequests '[.reviewRequests[] | .login // .slug // .name]' \
   "$(jq -r '.[] | select(.draft | not) | .url' <<<"$open")")
 carry=$(lookup state,mergedAt '{state, merged_at: .mergedAt}' "$carry_urls")
 
 result=$(jq -n --arg cutoff "$cutoff" --arg last "$last_standup_date" --argjson merged "$merged_authored" \
-  --argjson kept "$kept" --argjson roster "$roster" --argjson open "$open" --argjson requests "$requests" \
+  --argjson agent "$agent_authored" --argjson open "$open" --argjson requests "$requests" \
   --argjson carry "$carry" '
-  $kept.bots as $agent
-  | ($kept.humans | map(select(.author | IN($roster[]) | not))) as $shepherded
-  | ($carry | to_entries | map({url: .key} + .value)) as $carry_over
+  ($carry | to_entries | map({url: .key} + .value)) as $carry_over
   | {
       cutoff: $cutoff,
       merged_authored: $merged,
       agent_authored: $agent,
-      shepherded: $shepherded,
       open: ($open | map(select(.updated_at >= $last) | . + {review_requests: ($requests[.url] // [])})),
       carry_over: $carry_over,
-      must_list: ([($merged + $agent + $shepherded)[].url, ($carry_over[] | select(.state == "MERGED") | .url)] | unique)
+      must_list: ([($merged + $agent)[].url, ($carry_over[] | select(.state == "MERGED") | .url)] | unique)
     }')
 
 mkdir -p "$(dirname "$STANDUP_GATHER")"

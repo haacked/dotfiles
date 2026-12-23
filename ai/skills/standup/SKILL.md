@@ -17,7 +17,6 @@ Every standup, you need to report:
 
 - **Completed**: core product (feature-flags domain) PRs I authored, merged since last standup
 - **Agent-authored (reviewed & landed by me)**: cloud-agent PRs (authored by `posthog[bot]`) that I reviewed, fixed up, and merged since last standup. Grouped separately so authorship is honest. Omit the section entirely when there are none.
-- **Shepherded (external PRs I reviewed & merged)**: outside contributors' PRs I shepherded to merge since last standup. Credit the contributor by handle. Excludes teammates on the feature-flags team, who report their own work in the same standup. Omit the section entirely when there are none.
 - **Working on**: PRs with recent activity + items from last standup not yet done
 - **Side quests**: work outside the team's core product domain (internal dev tooling, infra side-projects, or cross-team contributions), each labeled with its state (In progress / Completed). Omit the section entirely when there are none.
 - **Discussion**: Usually something playful ("Nothing", "Nada", "Ain't got a thing")
@@ -69,12 +68,11 @@ The script prints one JSON object:
 - `cutoff`: the merge cutoff. It is the previous notes file's modified time (`<posted_at>` from Step 2), so PRs merged after the last posting are picked up even when they landed the same day, and PRs merged before it aren't double-counted. It is `last_standup_date` when Step 2 returned "new".
 - `merged_authored`: my PRs merged since the cutoff. Split them into **Completed** (core feature-flags product work) and **Side quests** (internal dev tooling, infra side-projects, cross-team contributions) by judging each PR's repo and title; merged side quests get state **Completed**.
 - `agent_authored`: cloud-agent PRs (authored by `posthog[bot]`, with docs follow-ups by `inkeep[bot]`) merged since the cutoff that I merged or approved. They go in **Agent-authored (reviewed & landed by me)**.
-- `shepherded`: outside contributors' PRs merged since the cutoff that I merged or approved. Feature-flags teammates' PRs are already removed, because teammates report their own work in the same standup. They go in **Shepherded (external PRs I reviewed & merged)**.
 - `open`: my open PRs updated since `last_standup_date`, with `draft` and `review_requests`. Route them by domain: core (feature-flags domain) PRs go to **Working on**; non-core PRs go to **Side quests** with state **In progress**.
 - `carry_over`: the `state` and `merged_at` of each PR in the previous notes' "Working on" section. Step 4 applies these.
 - `must_list`: every PR URL the notes must contain, written as the full `https://github.com/...` URL exactly as it appears in the JSON. The save script in Step 4 refuses to save notes that leave one out.
 
-Neither `agent_authored` nor `shepherded` PRs go in Completed. Put each docs follow-up on the same line as the code PR it documents, and keep both PR URLs on that line, because the save script checks every URL in `must_list`.
+`agent_authored` PRs do not go in Completed. Put each docs follow-up on the same line as the code PR it documents, and keep both PR URLs on that line, because the save script checks every URL in `must_list`.
 
 ### Step 3b: Read Open Follow-ups
 
@@ -104,16 +102,9 @@ Build standup content and produce two outputs: a plain text archive file and HTM
 - List cloud-agent PRs merged by me since the cutoff (identified in Step 3), in the same format as Completed items
 - Omit the section entirely when there are none
 
-**Shepherded items:**
-
-- The section header is exactly `Shepherded (external PRs I reviewed & merged):` and it sits directly after Agent-authored (or after Completed when there are no agent PRs)
-- Outside contributors only. A PR whose author appears in the feature-flags team roster never lands here; it is dropped in Step 3
-- List other people's PRs merged by me since the cutoff (identified in Step 3), in the same format as Completed items, with the contributor credited by handle in a parenthetical: `(by @handle)`
-- Omit the section entirely when there are none
-
 **Combining related PRs:**
 
-- When several PRs form one logical unit (a feature plus its rollout, a change plus its follow-ups, a primary PR plus supporting infra), combine them into a single entry instead of one bullet per PR. This applies to Completed, Agent-authored, Shepherded, and Side-quest items alike.
+- When several PRs form one logical unit (a feature plus its rollout, a change plus its follow-ups, a primary PR plus supporting infra), combine them into a single entry instead of one bullet per PR. This applies to Completed, Agent-authored, and Side-quest items alike.
 - The entry's main description links to the primary PR. Weave the related PRs in as inline links on the words that describe them, and use parentheticals for sequential follow-ups (e.g., shadow, then enable).
 - In HTML each woven phrase is its own `<a>`; in the plain text archive place each link's URL in parentheses immediately after the phrase it belongs to.
 
