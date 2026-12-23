@@ -8,8 +8,8 @@
 # Writes one JSON object per line to $PERMISSION_PROMPT_LOG (default
 # ~/.local/state/permission-prompts/prompts.jsonl). A record holds the time,
 # repo, session ID, account, permission mode, tool name, and for Bash the name
-# of the first program. It never holds the command, its arguments, or any other
-# tool input, because those can hold secrets.
+# of the first program after any leading `cd`. It never holds the command, its
+# arguments, or any other tool input, because those can hold secrets.
 #
 # Best-effort by contract: every path exits 0 and prints nothing. Claude Code
 # reads this event's stdout as a permission decision.
@@ -23,15 +23,17 @@ command -v jq > /dev/null || exit 0
 
 INPUT=$(cat)
 
-# The word must end at whitespace, a separator, or the end of the command, so an
-# assignment such as TOKEN=x or a quoted word yields nothing.
+# The word is the first one after any leading `cd <folder> &&`, because an agent
+# often starts a command that way. It must end at whitespace, a separator, or
+# the end of the command, so an assignment such as TOKEN=x or a quoted word
+# yields nothing.
 # The unit separator keeps empty fields apart, which a tab in IFS would not.
 IFS=$'\x1f' read -r event tool word cwd < <(
     printf '%s' "$INPUT" | jq -r '
         [ .hook_event_name // "",
           .tool_name // "",
           (if .tool_name == "Bash"
-           then ((.tool_input.command // "") | capture("^\\s*(?<w>[A-Za-z0-9_.+/~-]+)(?=[\\s;|&]|$)").w) // ""
+           then ((.tool_input.command // "") | capture("^\\s*(cd\\s+[^\\s;|&]+\\s*(&&|;)\\s*)*(?<w>[A-Za-z0-9_.+/~-]+)(?=[\\s;|&]|$)").w) // ""
            else "" end),
           .cwd // ""
         ] | join("\u001f")'
@@ -64,7 +66,7 @@ account="${account%/}"
 log_file="${PERMISSION_PROMPT_LOG:-$HOME/.local/state/permission-prompts/prompts.jsonl}"
 
 umask 077
-mkdir -p "${log_file%/*}" || exit 0
+[ -d "${log_file%/*}" ] || mkdir -p "${log_file%/*}" || exit 0
 printf '%s' "$INPUT" | jq -c \
     --arg repo "$repo" \
     --arg account "${account##*/}" \

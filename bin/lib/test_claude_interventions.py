@@ -138,6 +138,11 @@ class ReportTest(unittest.TestCase):
             self.write(name, session(name, self.typed(name, 11, BROADCAST)))
         self.assertEqual(self.row(self.run_report(), "Typed follow-ups")[0], "0")
 
+    def test_counts_messages_typed_from_a_phone(self):
+        remote = {"entrypoint": "remote-control"}
+        self.write("a", [self.typed("a", 11, "Start", **remote), self.typed("a", 11, "Go on", **remote)])
+        self.assertEqual(self.row(self.run_report(), "Typed follow-ups")[0], "1")
+
     def test_counts_messages_that_only_start_alike(self):
         for name in ("a", "b", "c"):
             text = f"I posted it here, so please watch for a reply: https://example.com/{name}"

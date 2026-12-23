@@ -9,6 +9,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOOK="${SCRIPT_DIR}/../bin/log-permission-prompt.sh"
+# shellcheck source=bin/lib/test-helpers.sh
+source "${SCRIPT_DIR}/../../bin/lib/test-helpers.sh"
 TEST_ROOT=$(mktemp -d) || exit 1
 trap 'rm -rf "$TEST_ROOT"' EXIT
 
@@ -22,17 +24,6 @@ git init -q "$REPO"
 git -C "$REPO" remote add origin git@github.com:example-org/example-repo.git
 printf '#!/bin/sh\n' > "$REPO/tools/deploy"
 chmod +x "$REPO/tools/deploy"
-
-passes=0
-failures=0
-check_eq() { # description actual expected
-    if [ "$2" = "$3" ]; then
-        passes=$((passes + 1))
-    else
-        echo "FAIL: $1: got '$2', want '$3'"
-        failures=$((failures + 1))
-    fi
-}
 
 # Runs the hook on stdin with a fresh log. Any arguments are environment assignments.
 run_hook() { # case [VAR=value ...]
@@ -74,6 +65,11 @@ done <<'CASES'
   git status|git
 ls|ls
 ls;echo hunter2|ls
+cd hunter2 && git push|git
+cd hunter2; cd x && git push|git
+cd hunter2|cd
+cd hunter2 && TOKEN=hunter2 git push|cd
+cd "a hunter2" && git push|cd
 cat <<EOF\nhunter2\nEOF|cat
 tools/deploy hunter2|deploy
 tools/hunter2|none
@@ -106,5 +102,4 @@ mkdir "$TEST_ROOT/no-jq"
 ln -s "$(command -v bash)" "$TEST_ROOT/no-jq/bash"
 run_hook "no jq" PATH="$TEST_ROOT/no-jq" < <(request Bash "git push")
 
-echo "$passes passed, $failures failed"
-[ "$failures" -eq 0 ]
+print_results

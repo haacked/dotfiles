@@ -26,6 +26,7 @@ import re
 import subprocess
 
 WORKERS = 6
+BREAKDOWN_ROWS = 10
 DEFAULT_LOG = "~/.local/state/permission-prompts/prompts.jsonl"
 
 # A line without one of these strings holds nothing the report counts. The check
@@ -71,19 +72,20 @@ def scan(path):
     questions = set()
 
     def add(kind, entry, text=""):
+        # A print-mode run has no person in it.
+        if entry.get("entrypoint") == "sdk-cli":
+            return
+        text = text.strip()
         events.append(
             {
                 "id": entry.get("uuid"),
                 "ts": entry.get("timestamp", ""),
                 "session": entry.get("sessionId"),
                 "kind": kind,
-                "cli": entry.get("entrypoint") == "cli",
-                "command": "<command-name>" in text,
-                "blank": not text.strip(),
-                "automated": bool(AUTOMATED.match(text.strip())),
-                "long_text": text.strip() if len(text.strip()) >= BROADCAST_LENGTH else None,
+                "ignored": not text or "<command-name>" in text or bool(AUTOMATED.match(text)),
+                "long_text": text if len(text) >= BROADCAST_LENGTH else None,
                 "after_yes_no": ends_in_yes_no_question(reply),
-                "plain_yes": bool(PLAIN_YES.fullmatch(text.strip())),
+                "plain_yes": bool(PLAIN_YES.fullmatch(text)),
                 "tldr": bool(TLDR.search(text)),
             }
         )
@@ -142,7 +144,7 @@ def follow_ups_and_questions(events):
     for event in sorted(events, key=lambda e: e["ts"]):
         # Switchboard copies a transcript when it moves a session to another account.
         unique.setdefault((event["id"], event["kind"]), event)
-    events = [e for e in unique.values() if e["cli"]]
+    events = list(unique.values())
 
     opening = {}
     recipients = collections.defaultdict(set)
@@ -153,13 +155,8 @@ def follow_ups_and_questions(events):
                 recipients[event["long_text"]].add(event["session"])
 
     def typed(event):
-        return not (
-            event["kind"] != "human"
-            or event["blank"]
-            or event["command"]
-            or event["automated"]
-            or len(recipients.get(event["long_text"], ())) >= BROADCAST_SESSIONS
-        )
+        broadcast = len(recipients.get(event["long_text"], ())) >= BROADCAST_SESSIONS
+        return event["kind"] == "human" and not event["ignored"] and not broadcast
 
     follow_ups = [e for e in events if typed(e) and opening[e["session"]] != e["id"]]
     return follow_ups, [e for e in events if e["kind"] == "question"]
@@ -203,14 +200,14 @@ def read_permission_log(path):
     return sorted(rows, key=lambda r: r["ts"])
 
 
-def permission_count(log, start, end, partial):
-    """Count the logged prompts, or None when the log does not reach the period.
+def logged_prompts(log, start, end, partial):
+    """Return the period's logged prompts, or None when the log does not reach the period.
 
     With `partial`, a log that starts inside the period reaches it.
     """
     if not log or log[0]["ts"] >= utc(end) or (log[0]["ts"] > utc(start) and not partial):
         return None
-    return len(within(log, start, end))
+    return within(log, start, end)
 
 
 def ratio(count, total):
@@ -239,34 +236,34 @@ def change(now, before, style):
 
 def metrics(follow_ups, questions, prs, prompts):
     total = len(follow_ups)
-    after_yes_no, plain_yes, tldr = (
-        sum(e[key] for e in follow_ups) for key in ("after_yes_no", "plain_yes", "tldr")
-    )
     sessions = len({e["session"] for e in follow_ups})
-    return [
+    rows = [
         ("Typed follow-ups", total, "{:,}"),
         ("  sessions with one", sessions, "{:,}"),
         ("  per such session", ratio(total, sessions), "{:.1f}"),
         ("  per merged PR", ratio(total, prs), "{:.1f}"),
-        ("After a yes/no question", after_yes_no, "{:,}"),
-        ("  share of follow-ups", ratio(after_yes_no, total), SHARE),
-        ("Plain yes replies", plain_yes, "{:,}"),
-        ("  share of follow-ups", ratio(plain_yes, total), SHARE),
-        ("TL;DR requests", tldr, "{:,}"),
-        ("  share of follow-ups", ratio(tldr, total), SHARE),
+    ]
+    for name, key in (
+        ("After a yes/no question", "after_yes_no"),
+        ("Plain yes replies", "plain_yes"),
+        ("TL;DR requests", "tldr"),
+    ):
+        count = sum(e[key] for e in follow_ups)
+        rows += [(name, count, "{:,}"), ("  share of follow-ups", ratio(count, total), SHARE)]
+    return rows + [
         ("Question prompts", len(questions), "{:,}"),
-        ("Permission prompts", prompts, "{:,}"),
+        ("Permission prompts", None if prompts is None else len(prompts), "{:,}"),
         ("Merged PRs", prs, "{:,}"),
     ]
 
 
-def breakdown(title, key, now, before, before_known, limit=10):
+def breakdown(title, key, now, before):
     counts = collections.Counter(key(r) for r in now)
-    earlier = collections.Counter(key(r) for r in before)
+    earlier = collections.Counter(key(r) for r in before or [])
     names = sorted(counts | earlier, key=lambda n: (-counts[n], -earlier[n], n))
     rows = [(title, "This", "Before")]
-    rows += [(n, str(counts[n]), str(earlier[n]) if before_known else "n/a") for n in names[:limit]]
-    more = f"\n({len(names) - limit} more)" if len(names) > limit else ""
+    rows += [(n, str(counts[n]), "n/a" if before is None else str(earlier[n])) for n in names[:BREAKDOWN_ROWS]]
+    more = f"\n({len(names) - BREAKDOWN_ROWS} more)" if len(names) > BREAKDOWN_ROWS else ""
     return table(rows) + more
 
 
@@ -305,10 +302,10 @@ def main():
     log_path = os.environ.get("PERMISSION_PROMPT_LOG") or os.path.expanduser(DEFAULT_LOG)
     log = read_permission_log(log_path)
     # A partial count before a full one would look like an increase.
-    counts = [permission_count(log, *period, partial=period == periods[0]) for period in periods]
+    prompts = [logged_prompts(log, *period, partial=period == periods[0]) for period in periods]
     now, earlier = (
-        metrics(within(follow_ups, *p), within(questions, *p), pr, count)
-        for p, pr, count in zip(periods, prs, counts)
+        metrics(within(follow_ups, *p), within(questions, *p), pr, logged)
+        for p, pr, logged in zip(periods, prs, prompts)
     )
 
     day = "%b %d %H:%M"
@@ -318,11 +315,9 @@ def main():
         rows.append((name, number(value, style), number(old, style), change(value, old, style)))
     print(table(rows))
 
-    if counts[0]:
-        logged = [within(log, *period) for period in periods]
-        known = counts[1] is not None
-        print("\n" + breakdown("Permission prompts by tool", lambda r: " ".join(filter(None, (r["tool"], r.get("program")))), *logged, known))
-        print("\n" + breakdown("Permission prompts by repo", lambda r: r.get("repo") or "(no GitHub repo)", *logged, known))
+    if prompts[0]:
+        print("\n" + breakdown("Permission prompts by tool", lambda r: " ".join(filter(None, (r["tool"], r.get("program")))), *prompts))
+        print("\n" + breakdown("Permission prompts by repo", lambda r: r.get("repo") or "(no GitHub repo)", *prompts))
 
     print("\nMerged PRs are the ones you authored on GitHub. PRs that a cloud agent authored for you are not counted.")
     if None in prs:
