@@ -143,6 +143,8 @@ These scripts run pull request reviews through Claude Code or Codex. The `review
 | ------ | ------- |
 | [`check-disk-space`](bin/check-disk-space) | Disk space monitor with warning (85%) and critical (90%) macOS notifications. |
 | [`disk-cleanup`](bin/disk-cleanup) | Modular cleanup orchestrator (Docker, OrbStack, Homebrew, Node, Python, Rust, Xcode caches, orphaned and merged worktrees). |
+| [`posthog-dev-cleanup`](bin/posthog-dev-cleanup) | Drop local PostHog test databases (Postgres and ClickHouse) unused for 3 days, and terminate Mutagen syncs whose worktree is gone. It keeps any database whose last use it cannot show. `--dry-run` shows what it would remove, and `--scheduled` skips 07:30 to 17:59. |
+| [`posthog-dev-cleanup-service.sh`](bin/posthog-dev-cleanup-service.sh) | Manage the `posthog-dev-cleanup` macOS LaunchAgent, which runs the cleanup at 19:30 and 04:30 (install, start, stop, logs, run). |
 | [`kube-region`](bin/kube-region) | Switch `kubectl` context between PostHog environments with AWS SSO integration. |
 | [`copy-html-to-clipboard.swift`](bin/copy-html-to-clipboard.swift) | Pipe HTML on stdin to the macOS clipboard as rich text. |
 | [`set-defaults.sh`](bin/set-defaults.sh) | Apply macOS defaults from `macos/set-defaults.sh`. |

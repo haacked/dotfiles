@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.haacked.posthog-dev-cleanup</string>
+
+    <!--
+        The zsh login shell provides the PATH that finds docker and python3.
+        caffeinate keeps the Mac awake, because the drops can take many minutes.
+    -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-lc</string>
+        <string><![CDATA[
+log_dir="$HOME/.local/state/posthog-dev-cleanup"
+mkdir -p "$log_dir"
+exec caffeinate -i "$HOME/.dotfiles/bin/posthog-dev-cleanup" --scheduled >> "$log_dir/launchd.log" 2>&1
+]]></string>
+    </array>
+
+    <!--
+        Fire at 19:30 and 04:30 local time. If the Mac is asleep, launchd runs
+        the job on wake, and the scheduled mode exits when that wake falls
+        between 07:30 and 17:59. A drop can take 30 minutes, so none starts in
+        the half hour before work. The evening run covers a Mac that sleeps all
+        night.
+    -->
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict>
+            <key>Hour</key>
+            <integer>19</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>4</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+    </array>
+</dict>
+</plist>
