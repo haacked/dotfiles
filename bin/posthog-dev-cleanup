@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""posthog-dev-cleanup: remove local PostHog test leftovers that nothing uses.
+
+It drops Postgres and ClickHouse test databases unused for 3 days, and terminates
+Mutagen syncs whose worktree under ~/dev/worktrees is gone. pytest runs with
+--reuse-db, so every invented worker suffix leaves its databases behind.
+
+Usage: posthog-dev-cleanup [--dry-run] [--scheduled] [--verbose]
+
+A database whose last use cannot be shown is kept. Eligibility is read again right
+before each drop. The script never starts Docker, a container, or the Mutagen daemon.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Callable, Optional
+
+UNUSED_SECONDS = 3 * 24 * 60 * 60
+WORK_START_HOUR = 8
+WORK_END_HOUR = 18
+
+QUERY_TIMEOUT = 120
+DROP_TIMEOUT = 30 * 60
+
+POSTGRES_CONTAINER = "posthog-db-1"
+# Each drop waits for a checkpoint, and concurrent drops share one.
+POSTGRES_WORKERS = 6
+POSTGRES_NAME = re.compile(r"test_posthog[a-z0-9_]*")
+COMPANIONS = "persons|stamphog|visual_review|ui_customization|warehouse_sources_queue"
+# The databases that runs without an invented suffix share, and their companions.
+POSTGRES_SHARED = re.compile(rf"test_posthog(_gw[0-3](_.*)?)?|test_posthog_({COMPANIONS}).*")
+POSTGRES_COMPANION = re.compile(rf"(.+)_(?:{COMPANIONS})(_gw\d+)?")
+# Other sessions drop databases while this script reads them.
+DATABASE_GONE = re.compile(r'database "\w+" does not exist')
+
+CLICKHOUSE_CONTAINER = "posthog-clickhouse-1"
+# The shared database is posthog_test, which has no suffix and so does not match.
+CLICKHOUSE_NAME = re.compile(r"posthog_test_[a-z0-9_]+")
+# A log with no entry this recent may have stopped recording.
+QUERY_LOG_MAX_SILENCE_SECONDS = 60 * 60
+
+MUTAGEN = Path.home() / ".hogli/bin/mutagen"
+WORKTREES = Path.home() / "dev/worktrees"
+
+POSTGRES_CATALOG_SQL = """
+SELECT json_build_object(
+    'name', d.datname,
+    'created_age', extract(epoch FROM now() - f.modification),
+    'connections', (SELECT count(*) FROM pg_stat_activity a WHERE a.datname = d.datname))
+FROM pg_database d
+LEFT JOIN LATERAL pg_stat_file('base/' || d.oid || '/PG_VERSION', true) f ON true
+WHERE d.datname LIKE 'test\\_posthog%'
+"""
+
+# Autovacuum writes to a database's other files, so only sequences show when a test last ran.
+POSTGRES_SEQUENCES_SQL = """
+SELECT json_build_object(
+    'sequences', count(*),
+    'unreadable', count(*) FILTER (WHERE f.modification IS NULL),
+    'used_age', extract(epoch FROM now() - max(f.modification)))
+FROM pg_class c
+LEFT JOIN LATERAL pg_stat_file(pg_relation_filepath(c.oid), true) f ON true
+WHERE c.relkind = 'S'
+"""
+
+# join_use_nulls keeps a missing row NULL. Otherwise it reads as 1970, which looks unused.
+CLICKHOUSE_SQL = """
+WITH
+    uses AS (
+        SELECT arrayJoin(arrayPushBack(databases, current_database)) AS db, max(event_time) AS last
+        FROM system.query_log GROUP BY db),
+    changes AS (
+        SELECT database AS db, max(metadata_modification_time) AS last FROM system.tables GROUP BY db)
+SELECT
+    d.name AS name,
+    dateDiff('second', uses.last, now()) AS used_age,
+    dateDiff('second', changes.last, now()) AS changed_age,
+    (SELECT if(count() = 0, NULL, dateDiff('second', min(event_time), now())) FROM system.query_log) AS log_start_age,
+    (SELECT if(count() = 0, NULL, dateDiff('second', max(event_time), now())) FROM system.query_log) AS log_end_age
+FROM system.databases AS d
+LEFT JOIN uses ON uses.db = d.name
+LEFT JOIN changes ON changes.db = d.name
+WHERE startsWith(d.name, 'posthog_test')
+ORDER BY name
+SETTINGS join_use_nulls = 1, output_format_json_quote_64bit_integers = 0
+FORMAT JSONEachRow
+"""
+
+
+class CommandFailed(Exception):
+    pass
+
+
+class Unavailable(Exception):
+    """The tool or container is not running, so there is nothing to clean."""
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """notable marks a kept item that the log should name, because no later run will drop it either."""
+
+    drop: bool
+    reason: str
+    notable: bool = False
+
+
+def run(args: list[str], stdin: str = "", timeout: int = QUERY_TIMEOUT, env: Optional[dict] = None) -> str:
+    try:
+        result = subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        raise CommandFailed(f"{args[0]} did not finish within {timeout} seconds") from None
+    except OSError as error:
+        raise CommandFailed(str(error)) from None
+    if result.returncode != 0:
+        raise CommandFailed(result.stderr.strip() or f"{args[0]} exited {result.returncode}")
+    return result.stdout
+
+
+def json_lines(output: str) -> list[dict]:
+    return [json.loads(line) for line in output.splitlines() if line.strip()]
+
+
+def is_old(age: Optional[float]) -> bool:
+    return age is not None and age > UNUSED_SECONDS
+
+
+def require_container(name: str) -> None:
+    try:
+        running = run(["docker", "inspect", "--format", "{{.State.Running}}", name], timeout=30).strip()
+    except CommandFailed as error:
+        raise Unavailable(f"{name} is not available: {error}") from None
+    if running != "true":
+        raise Unavailable(f"{name} is not running")
+
+
+def psql(database: str, sql: str, timeout: int = QUERY_TIMEOUT) -> str:
+    return run(
+        ["docker", "exec", "-i", POSTGRES_CONTAINER, "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1"]
+        + ["-U", "posthog", "-d", database],
+        stdin=sql,
+        timeout=timeout,
+    )
+
+
+def base_of(name: str) -> str:
+    """A shared database is its own base, so it is never dropped as another database's companion."""
+    match = POSTGRES_COMPANION.fullmatch(name)
+    if match is None or POSTGRES_SHARED.fullmatch(name):
+        return name
+    return match[1] + (match[2] or "")
+
+
+def postgres_groups() -> dict[str, list[dict]]:
+    """Maps each base name to its databases, companions first. The base itself may not exist."""
+    groups: dict[str, list[dict]] = {}
+    for row in json_lines(psql("postgres", POSTGRES_CATALOG_SQL)):
+        base = base_of(row["name"])
+        group = groups.setdefault(base, [])
+        group.insert(len(group) if row["name"] == base else 0, row)
+    return groups
+
+
+def judge_postgres_group(base: str, members: list[dict], probe: Callable[[str], dict]) -> Verdict:
+    """Judges a base and its companions together. One run uses them all, so one recent member keeps the group."""
+    names = [member["name"] for member in members]
+    for name in [base, *names]:
+        if POSTGRES_SHARED.fullmatch(name):
+            return Verdict(False, "shared by every run")
+        if not POSTGRES_NAME.fullmatch(name):
+            return Verdict(False, f"{name} is not a name pytest makes", notable=True)
+    if base not in names:
+        return Verdict(False, f"its base database {base} does not exist", notable=True)
+    for member in members:
+        name = member["name"]
+        if member["created_age"] is None:
+            return Verdict(False, f"the creation time of {name} is unknown", notable=True)
+        if not is_old(member["created_age"]):
+            return Verdict(False, f"{name} was created in the last 3 days")
+        if member["connections"] != 0:
+            return Verdict(False, f"{name} has open connections")
+    for name in names:
+        facts = probe(name)
+        if facts["unreadable"] != 0:
+            return Verdict(False, f"the last use of {name} is unknown", notable=True)
+        if facts["sequences"] == 0:
+            # Some companions have no sequences. The base shows the last use for them.
+            if name == base:
+                return Verdict(False, f"{name} has no sequences to show its last use", notable=True)
+        elif not is_old(facts["used_age"]):
+            return Verdict(False, f"{name} was used in the last 3 days")
+    return Verdict(True, f"{', '.join(names)} unused for 3 days")
+
+
+def probe_sequences(name: str) -> dict:
+    return json_lines(psql(name, POSTGRES_SEQUENCES_SQL))[0]
+
+
+class Cleanup:
+    def __init__(self, dry_run: bool, scheduled: bool, verbose: bool, now=dt.datetime.now):
+        self.dry_run = dry_run
+        self.scheduled = scheduled
+        self.verbose = verbose
+        self.now = now
+        self.failed = False
+
+    def log(self, message: str) -> None:
+        print(f"{self.now():%Y-%m-%d %H:%M:%S} {message}", flush=True)
+
+    def fail(self, message: str) -> None:
+        self.failed = True
+        self.log(f"FAILED: {message}")
+
+    def in_work_hours(self) -> bool:
+        """Whether a removal that starts now could run in work hours. A drop can take up to DROP_TIMEOUT."""
+        now = self.now()
+        times = (now, now + dt.timedelta(seconds=DROP_TIMEOUT))
+        return self.scheduled and any(WORK_START_HOUR <= time.hour < WORK_END_HOUR for time in times)
+
+    def report(self, label: str, verdicts: dict[str, Verdict]) -> list[str]:
+        """Logs the verdicts and returns the names to remove."""
+        doomed = [name for name, verdict in verdicts.items() if verdict.drop]
+        self.log(f"{label}: {len(doomed)} to remove, {len(verdicts) - len(doomed)} to keep")
+        for name, verdict in verdicts.items():
+            if verdict.drop and self.dry_run:
+                self.log(f"  [dry run] would remove {name}: {verdict.reason}")
+            elif not verdict.drop and (verdict.notable or self.verbose):
+                self.log(f"  keeping {name}: {verdict.reason}")
+        return [] if self.dry_run else doomed
+
+    def remove(self, label: str, judge: Callable[[], Verdict], action: Callable[[], object]) -> bool:
+        """Runs action only when judge, called now, still allows it. Returns whether it ran."""
+        # The Mac can sleep during the check and wake in work hours, so the clock is read last.
+        verdict = judge()
+        if self.in_work_hours():
+            self.log(f"  too close to work hours, keeping {label}")
+            return False
+        if not verdict.drop:
+            self.log(f"  keeping {label}: {verdict.reason}")
+            return False
+        action()
+        self.log(f"  removed {label}")
+        return True
+
+    def clean_postgres(self) -> None:
+        require_container(POSTGRES_CONTAINER)
+
+        def judge(item: tuple[str, list[dict]]) -> Verdict:
+            try:
+                return judge_postgres_group(*item, probe_sequences)
+            except CommandFailed as error:
+                if not DATABASE_GONE.search(str(error)):
+                    self.fail(f"{item[0]}: {error}")
+                return Verdict(False, "could not read it", notable=True)
+
+        groups = postgres_groups()
+        with ThreadPoolExecutor(POSTGRES_WORKERS) as pool:
+            verdicts = dict(zip(groups, pool.map(judge, groups.items())))
+            doomed = self.report("Postgres base databases with their companions", verdicts)
+            list(pool.map(self.drop_postgres_group, doomed))
+
+    def drop_postgres_group(self, base: str) -> None:
+        try:
+            # The base goes last. Without it, no later run would drop the companions.
+            while True:
+                # A sequence's file changes only when a checkpoint writes it.
+                psql("postgres", "CHECKPOINT", DROP_TIMEOUT)
+                members = postgres_groups().get(base)
+                if not members:
+                    return
+                name = members[0]["name"]
+                removed = self.remove(
+                    name,
+                    lambda: judge_postgres_group(base, members, probe_sequences),
+                    lambda: psql("postgres", f'DROP DATABASE IF EXISTS "{name}"', DROP_TIMEOUT),
+                )
+                if not removed or name == base:
+                    return
+        except CommandFailed as error:
+            if "is being accessed by other users" in str(error):
+                self.log(f"  keeping {base}: a connection opened before the drop")
+            elif DATABASE_GONE.search(str(error)):
+                self.log(f"  keeping the rest of {base}: another process dropped a database")
+            else:
+                self.fail(f"{base}: {error}")
+
+    def clean_each(
+        self, label: str, judge_all: Callable[[], dict[str, Verdict]], action: Callable[[str], object]
+    ) -> None:
+        for name in self.report(label, judge_all()):
+            try:
+                self.remove(
+                    name,
+                    lambda: judge_all().get(name, Verdict(False, "already gone")),
+                    lambda: action(name),
+                )
+            except (CommandFailed, Unavailable) as error:
+                self.fail(f"{name}: {error}")
+
+    def clean_clickhouse(self) -> None:
+        require_container(CLICKHOUSE_CONTAINER)
+        self.clean_each(
+            "ClickHouse databases",
+            lambda: {row["name"]: judge_clickhouse(row) for row in clickhouse_rows()},
+            lambda name: clickhouse(f"DROP DATABASE IF EXISTS `{name}` SYNC", DROP_TIMEOUT),
+        )
+
+    def clean_mutagen(self) -> None:
+        self.clean_each(
+            "Mutagen syncs",
+            lambda: {sync["identifier"]: judge_sync(sync) for sync in mutagen_syncs()},
+            lambda identifier: mutagen("sync", "terminate", identifier),
+        )
+
+    def run(self) -> int:
+        if self.in_work_hours():
+            self.log("Skipping: a scheduled run removes nothing in or just before work hours.")
+            return 0
+        # Mutagen goes first because it takes seconds and the drops can take many minutes.
+        for section in (self.clean_mutagen, self.clean_postgres, self.clean_clickhouse):
+            try:
+                section()
+            except Unavailable as reason:
+                self.log(f"Skipping: {reason}")
+            except (CommandFailed, ValueError, KeyError, IndexError) as error:
+                self.fail(f"{section.__name__}: {error!r}")
+        return 1 if self.failed else 0
+
+
+def clickhouse(sql: str, timeout: int = QUERY_TIMEOUT) -> str:
+    return run(
+        ["docker", "exec", "-i", CLICKHOUSE_CONTAINER, "clickhouse-client", f"--receive_timeout={timeout}"],
+        stdin=sql,
+        timeout=timeout,
+    )
+
+
+def clickhouse_rows() -> list[dict]:
+    # The server writes the log every few seconds. A flush makes the latest queries visible.
+    clickhouse("SYSTEM FLUSH LOGS query_log")
+    return json_lines(clickhouse(CLICKHOUSE_SQL))
+
+
+def judge_clickhouse(row: dict) -> Verdict:
+    if not CLICKHOUSE_NAME.fullmatch(row["name"]):
+        return Verdict(False, "not a suffixed pytest database")
+    # An absence from the log means unused only when the log covers the whole period.
+    if not is_old(row["log_start_age"]):
+        return Verdict(False, "the query log does not cover the last 3 days", notable=True)
+    if row["log_end_age"] is None or row["log_end_age"] > QUERY_LOG_MAX_SILENCE_SECONDS:
+        return Verdict(False, "the query log has stopped recording", notable=True)
+    if row["changed_age"] is None:
+        return Verdict(False, "it has no tables to show when it last changed", notable=True)
+    if not is_old(row["changed_age"]):
+        return Verdict(False, "its tables changed in the last 3 days")
+    if row["used_age"] is not None and not is_old(row["used_age"]):
+        return Verdict(False, "queried in the last 3 days")
+    return Verdict(True, "unused for 3 days")
+
+
+def mutagen(*args: str) -> str:
+    return run([str(MUTAGEN), *args], env={**os.environ, "MUTAGEN_DISABLE_AUTOSTART": "1"})
+
+
+def mutagen_syncs() -> list[dict]:
+    if not MUTAGEN.exists():
+        raise Unavailable(f"{MUTAGEN} is not installed")
+    try:
+        return json.loads(mutagen("sync", "list", "--template", "{{json .}}")) or []
+    except CommandFailed as error:
+        if "unable to connect to daemon" in str(error):
+            raise Unavailable("the Mutagen daemon is not running") from None
+        raise
+
+
+def judge_sync(sync: dict) -> Verdict:
+    alpha = sync["alpha"]
+    path = alpha.get("path", "")
+    if alpha.get("protocol") != "local":
+        return Verdict(False, "its Alpha side is not a local folder")
+    if os.path.normpath(path) != path or not path.startswith(f"{WORKTREES}/"):
+        return Verdict(False, f"{path} is not under {WORKTREES}")
+    if not WORKTREES.is_dir():
+        return Verdict(False, f"{WORKTREES} does not exist", notable=True)
+    folder = Path(path)
+    # A build can delete a synced subfolder of a worktree that still exists.
+    parents = [parent for parent in folder.parents if WORKTREES in parent.parents]
+    for needed in [folder, *(parent / ".git" for parent in parents)]:
+        try:
+            os.lstat(needed)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            return Verdict(False, f"could not check {needed}: {error}", notable=True)
+        return Verdict(False, f"{needed} exists")
+    return Verdict(True, f"{path} is gone")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Remove local PostHog test databases and Mutagen syncs nothing uses.")
+    parser.add_argument("--dry-run", action="store_true", help="show what would be removed and remove nothing")
+    parser.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="remove nothing from 07:30 to 17:59, when launchd may run a job that the Mac slept through",
+    )
+    parser.add_argument("--verbose", action="store_true", help="also name each item that is kept because it is in use")
+    args = parser.parse_args()
+    return Cleanup(args.dry_run, args.scheduled, args.verbose).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
