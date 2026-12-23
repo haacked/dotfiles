@@ -70,7 +70,7 @@ Do these without asking only when all of this holds: the task changed files in t
 - Open a draft PR for that branch. Pass `--force` to `create-pr`, which skips its preview. When the branch starts from another branch whose work has not merged, with or without a PR, also pass `--parent <that branch>`, or the PR can open against the default branch.
 - Update that PR's title and description to match the code. When the PR is already ready, pass `--ready` to `create-pr`, or it turns the PR back into a draft.
 
-In every other case, push or change a PR only when I named that action or I invoked a skill whose steps make it, such as `/go`. Otherwise ask. A force push, marking a PR ready, merging, enqueuing, and posting a comment or reply keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to commit or push wins.
+In every other case, push or change a PR only when I named that action, or when I or these instructions invoked a skill whose steps make it, such as `/go`. Otherwise ask. A force push, marking a PR ready, merging, enqueuing, and posting a comment or reply keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to commit or push wins.
 
 ## GitHub Operations
 
