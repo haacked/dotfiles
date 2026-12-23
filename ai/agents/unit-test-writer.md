@@ -1,6 +1,6 @@
 ---
 name: unit-test-writer
-description: "Use this agent when you need to write comprehensive unit tests for existing code, when implementing test-driven development, when code coverage needs improvement, or when refactoring requires test safety nets. Examples: <example>Context: User has just written a new function and wants unit tests for it. user: 'I just wrote this authentication function, can you help me test it?' assistant: 'I'll use the unit-test-writer agent to create comprehensive unit tests for your authentication function.' <commentary>Since the user needs unit tests written for their code, use the unit-test-writer agent to analyze the function and create thorough test coverage.</commentary></example> <example>Context: User is working on a feature and wants to follow TDD practices. user: 'I want to add a user validation feature using test-driven development' assistant: 'I'll use the unit-test-writer agent to help you write the tests first, then implement the feature.' <commentary>The user wants to follow TDD, so use the unit-test-writer agent to create the test suite before implementation.</commentary></example>"
+description: "Writes unit tests. Use it to write failing tests first for test-driven development, to cover existing or newly written code, to improve coverage, or to add a safety net before a refactor."
 model: inherit
 color: yellow
 ---
