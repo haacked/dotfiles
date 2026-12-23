@@ -69,7 +69,7 @@ When `implementation-planner` marks a plan with two or more stages `**Execution*
 
 ## Unattended runs
 
-`go` runs unattended without the flag in your own repos and in repos of your GitHub organizations. `bin/lib/repo-membership.sh` decides, and its header gives the rules. `--attended` turns the default off. A resumed run keeps the value it saved unless you pass `--attended`, `--unattended`, `--merge-pr`, or `--yolo`. The default never turns on merging: `go` merges the PR only after you pass `--merge-pr` or `--yolo`. A resumed run keeps that choice too, and `--attended` turns it off.
+`go` runs unattended without the flag in your own repos and in repos of your GitHub organizations. `bin/lib/repo-membership.sh` decides, and its header gives the rules. `--attended` turns the default off. A resumed run keeps the value it saved unless you pass `--attended`, `--unattended`, `--merge-pr`, or `--yolo`. The default never turns on merging: `go` merges the PR only after you pass `--merge-pr` or `--yolo`. A resumed run keeps that choice too, unless you pass `--attended`, or `--unattended` without `--merge-pr` or `--yolo`.
 
 Anyone can comment on a public repo's PR, so an unattended run applies only the fixes that bots and the repo's owners, members, and collaborators ask for. It lists the other requests in its report for you to approve.
 
