@@ -386,14 +386,14 @@ check "${CASE_NAME}: no command in the brief runs" test ! -e "${CASE_DIR}/canary
 begin_case "--go"
 spawn --branch sb-go --go
 check_eq "${CASE_NAME}: exits 0" "$STATUS" "0"
-check_eq "${CASE_NAME}: the prompt runs /go on the brief file" "$(sb_option --prompt)" "/go --plan-file $(physical "$CASE_DIR")/brief.md"
+check_eq "${CASE_NAME}: the prompt runs /go on the brief file" "$(sb_option --prompt)" "/go --unattended --plan-file $(physical "$CASE_DIR")/brief.md"
 
 begin_case "--go with a relative --brief"
 mkdir -p "${CASE_DIR}/rel"
 cp "$BRIEF" "${CASE_DIR}/rel/b.md"
 CASE_CWD="${CASE_DIR}/rel" run_spawn --repo "$REPO" --branch sb-rel --brief b.md --go
 check_eq "${CASE_NAME}: exits 0" "$STATUS" "0"
-check_eq "${CASE_NAME}: the prompt names the absolute path" "$(sb_option --prompt)" "/go --plan-file $(physical "${CASE_DIR}/rel")/b.md"
+check_eq "${CASE_NAME}: the prompt names the absolute path" "$(sb_option --prompt)" "/go --unattended --plan-file $(physical "${CASE_DIR}/rel")/b.md"
 
 begin_case "--plan"
 spawn --branch sb-plan --plan
@@ -504,7 +504,7 @@ check_eq "${CASE_NAME}: adds no worktree" "$(worktrees)" "$WORKTREES_BEFORE"
 check_eq "${CASE_NAME}: sb new gets the worktree as its folder" "$(sb_arg 1)" "$EXISTING"
 check_eq "${CASE_NAME}: sb new gets no --branch" "$(sb_has --branch && echo yes || echo no)" "no"
 check_eq "${CASE_NAME}: the name is the worktree's folder" "$(sb_option --name)" "reuse-sb-worktree"
-check_eq "${CASE_NAME}: the prompt runs /go on the copied brief" "$(sb_option --prompt)" "/go --plan-file .notes/brief.md"
+check_eq "${CASE_NAME}: the prompt runs /go on the copied brief" "$(sb_option --prompt)" "/go --unattended --plan-file .notes/brief.md"
 
 begin_case "--existing without --go"
 git -C "$REPO" worktree add -q -b reuse-sb2 "${CASE_DIR}/reuse-sb2-worktree"

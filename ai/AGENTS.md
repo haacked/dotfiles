@@ -58,6 +58,20 @@ Edit files in your memory folder with the Write or Edit tool, never with a shell
   - Otherwise, run the language's formatter.
 - Use `code-reviewer` for a quality check.
 
+### Pushing and Draft PRs
+
+This is my standing request for the commits, pushes, and PR changes that this section allows, so it answers any instruction to make them only when the user asks. Asking stops the work until I return.
+
+In any repo, commit your work to the `haacked/*` branch you are on without asking. Pass `--force` to the `commit` skill, which skips its preview.
+
+Do these without asking only when all of this holds: the task changed files in the repo, `gh repo view --json visibility` reports `PRIVATE`, and the branch is the `haacked/*` branch you are on.
+
+- Push the `haacked/*` branch you are on, without force.
+- Open a draft PR for that branch. Pass `--force` to `create-pr`, which skips its preview. When the branch starts from another branch whose work has not merged, with or without a PR, also pass `--parent <that branch>`, or the PR can open against the default branch.
+- Update that PR's title and description to match the code. When the PR is already ready, pass `--ready` to `create-pr`, or it turns the PR back into a draft.
+
+In every other case, push or change a PR only when I named that action, or when I or these instructions invoked a skill whose steps make it, such as `/go`. Otherwise ask. A force push, marking a PR ready, merging, enqueuing, and posting a comment or reply keep the rules they already have. When a skill has its own stop before a push, that stop still applies. A task that says not to commit or push wins.
+
 ## GitHub Operations
 
 Write as the user in all public-facing content. Don't refer to yourself as an AI, and don't volunteer AI/LLM attribution, co-authorship notes, or agent-context sections in PRs, commits, or other public-facing content. Two exceptions win over that default: when a repo's PR template asks about agent involvement (e.g. an "Agent context" section), follow the template and fill it honestly as the agent; and attribution the coding tool itself mandates (e.g. PostHog Code's commit trailers and PR footer) is fine to add and keep.
@@ -81,7 +95,7 @@ See the `posthog-context` skill for repo-specific workflow, full database access
   - Branch off main/master, named `haacked/<slug>` or `haacked/<issue#>-<slug>`.
   - Place worktrees in `~/dev/worktrees/<repo-name>/<branch-name>`.
 - Never nest worktrees or place them within the main repo. Never use two worktrees on the same branch simultaneously.
-- When done: prompt to commit, then `git worktree remove <path>`.
+- When done: commit, then ask before `git worktree remove <path>`.
 - Occasionally audit with `git worktree list` and `git worktree prune`.
 
 ## Coding
@@ -122,10 +136,12 @@ See the `posthog-context` skill for repo-specific workflow, full database access
 
 These rules govern every response, chat replies included. The `plain-writing` skill owns the full rule set; what follows is only what must hold when no skill runs.
 
-- Lead with the answer, result, or decision.
+- Lead with the answer, result, or decision, except where the end-of-turn rule below sets the opening.
 - Describe concrete behavior instead of inventing labels, metaphors, or jargon.
 - Never use an em dash or an en dash. Use a comma, colon, semicolon, parenthesis, or a second sentence.
 - Start concise. Add detail only when it affects a decision or prevents a mistake.
+- When a turn ends with a result, a question, or a stop, open the reply for a reader who has been away and has forgotten the task. In five lines or fewer, say what the work is for, where it stands, and what you need from me, or that you don't need anything. Include any caveat that would change my decision. Put the rest below. Skip this opening when the reply only answers a question I just asked, or when a subagent reports to its caller. When a skill sets how a message opens, such as `Blocked:`, use that first.
+- Say what a finding number, step name, or internal name refers to the first time a reply uses it, in direct answers too, or leave it out.
 - Keep text sent as me short: the point, the ask, and at most one reason. Hedge suggestions and ask questions instead of giving orders, because that leaves room for me being wrong.
 
 Before writing a PR description, review comment, report, design doc, or a message sent on my behalf, apply `plain-writing`. Skip it for commit messages, code comments, and chat replies, and skip it when the active skill already applies `plain-writing` itself, as `create-pr` does. Code comments skip the full pass but not the naming rule under Style: don't leave a label the reader has to decode.
