@@ -39,6 +39,27 @@ class YesNoQuestionTest(unittest.TestCase):
                 self.assertFalse(report.ends_in_yes_no_question(reply))
 
 
+class ChangeTest(unittest.TestCase):
+    def test_change(self):
+        for now, before, style, expected in (
+            (2, 1, "{:,}", "+100%"),
+            (0, 2, "{:,}", "-100%"),
+            (2, 0, "{:,}", "n/a"),
+            (0, 0, "{:,}", "n/a"),
+            (None, 2, "{:,}", "n/a"),
+            (2, None, "{:,}", "n/a"),
+            (3.0, 2.0, "{:.1f}", "+50%"),
+            (3.0, 0.0, "{:.1f}", "n/a"),
+            (0.5, 0.0, report.SHARE, "+50.0 pts"),
+            (0.0, 0.5, report.SHARE, "-50.0 pts"),
+            (0.0, 0.0, report.SHARE, "+0.0 pts"),
+            (None, 0.0, report.SHARE, "n/a"),
+            (0.5, None, report.SHARE, "n/a"),
+        ):
+            with self.subTest(now=now, before=before, style=style):
+                self.assertEqual(report.change(now, before, style), expected)
+
+
 class ReportTest(unittest.TestCase):
     """Runs the script on an invented home directory with a stub gh."""
 
@@ -68,7 +89,7 @@ class ReportTest(unittest.TestCase):
         }
 
     def typed(self, session, day, text, **fields):
-        return self.entry(session, day, "user", text, origin={"kind": "human"}, **fields)
+        return self.entry(session, day, "user", text, **{"origin": {"kind": "human"}, **fields})
 
     def reply(self, session, day, text):
         return self.entry(session, day, "assistant", [{"type": "text", "text": text}])
@@ -168,6 +189,45 @@ class ReportTest(unittest.TestCase):
             for name in names:
                 self.write(name, [self.typed(name, 11, "Start"), self.typed(name, 11, text)])
         self.assertEqual(self.row(self.run_report(), "Typed follow-ups")[0], "5")
+
+    def test_a_question_belongs_to_the_first_message_typed_after_it(self):
+        def tool():
+            return self.entry("a", 11, "assistant", [{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}])
+
+        def queued(text, origin="human"):
+            attachment = {"type": "queued_command", "prompt": text, "origin": {"kind": origin}}
+            return self.entry("a", 11, "attachment", None, attachment=attachment)
+
+        def typed(text, **fields):
+            return self.typed("a", 11, text, **fields)
+
+        def asked():
+            return self.reply("a", 11, "Built. Want me to push it?")
+
+        command = "<command-name>/go</command-name>"
+        cases = {
+            "one answer": (lambda: [asked(), typed("Yes.")], 1),
+            "a second message": (lambda: [asked(), typed("Yes."), typed("And the docs")], 1),
+            "a second message after a tool call": (lambda: [asked(), typed("Yes."), tool(), queued("And the docs")], 1),
+            "a queued answer": (lambda: [asked(), tool(), queued("Yes."), typed("And the docs")], 1),
+            "a slash command answers": (lambda: [asked(), typed(command), typed("And the docs")], 0),
+            "an automated message does not answer": (lambda: [asked(), typed("Switchboard: passed"), typed("Yes.")], 1),
+            "a blank message does not answer": (lambda: [asked(), typed(""), typed("Yes.")], 1),
+            "a broadcast does not answer": (lambda: [asked(), typed(BROADCAST), typed("Yes.")], 1),
+            "a queued message from another session does not answer": (
+                lambda: [asked(), queued("Done", "peer"), typed("Yes.")],
+                1,
+            ),
+            "another session does not answer": (lambda: [asked(), typed("Done", origin={"kind": "peer"}), typed("Yes.")], 1),
+            "a new question": (lambda: [asked(), typed("Yes."), asked(), typed("No.")], 2),
+            "a new statement": (lambda: [asked(), self.reply("a", 11, "Pushed."), typed("Thanks")], 0),
+        }
+        for other in ("b", "c"):
+            self.write(other, [self.typed(other, 10, "Start"), self.typed(other, 11, BROADCAST)])
+        for name, (entries, expected) in cases.items():
+            with self.subTest(name):
+                self.write("a", [self.typed("a", 10, "Start"), *entries()])
+                self.assertEqual(self.row(self.run_report(), "After a yes/no question")[0], str(expected))
 
     def test_counts_messages_typed_from_a_phone(self):
         remote = {"entrypoint": "remote-control"}

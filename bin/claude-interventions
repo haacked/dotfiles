@@ -71,6 +71,7 @@ def scan(path):
     """Return one transcript's messages from people and other sessions, and its answered question prompts."""
     events = []
     reply = ""
+    reply_id = None
     questions = set()
 
     def add(kind, entry, text=""):
@@ -84,9 +85,10 @@ def scan(path):
                 "ts": entry.get("timestamp", ""),
                 "session": entry.get("sessionId"),
                 "kind": kind,
-                "ignored": not text or "<command-name>" in text or bool(AUTOMATED.match(text)),
+                "automated": not text or bool(AUTOMATED.match(text)),
+                "command": "<command-name>" in text,
                 "long_text": text if len(text) >= BROADCAST_LENGTH else None,
-                "after_yes_no": ends_in_yes_no_question(reply),
+                "yes_no_reply": reply_id if ends_in_yes_no_question(reply) else None,
                 "plain_yes": bool(PLAIN_YES.fullmatch(text)),
                 "tldr": bool(TLDR.search(text)),
             }
@@ -114,7 +116,8 @@ def scan(path):
             content = (entry.get("message") or {}).get("content")
             blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
             if kind == "assistant":
-                reply = text_of(content) if text_of(content).strip() else reply
+                if text_of(content).strip():
+                    reply, reply_id = text_of(content), entry.get("uuid")
                 questions.update(b.get("id") for b in blocks if b.get("name") == "AskUserQuestion")
                 continue
             if any(b.get("type") == "tool_result" and b.get("tool_use_id") in questions for b in blocks):
@@ -158,11 +161,18 @@ def follow_ups_and_questions(events):
             if event["long_text"]:
                 recipients[event["long_text"]].add(event["session"])
 
-    def typed(event):
+    follow_ups = []
+    answered = set()
+    for event in events:
         broadcast = len(recipients.get(event["long_text"], ())) >= BROADCAST_SESSIONS
-        return event["kind"] == "human" and not event["ignored"] and not broadcast
-
-    follow_ups = [e for e in events if typed(e) and opening[e["session"]] != e["id"]]
+        if event["kind"] != "human" or event["automated"] or broadcast:
+            continue
+        # The first message a person sends after a reply answers its question.
+        question = (event["session"], event["yes_no_reply"])
+        event["after_yes_no"] = event["yes_no_reply"] is not None and question not in answered
+        answered.add(question)
+        if not event["command"] and opening[event["session"]] != event["id"]:
+            follow_ups.append(event)
     return follow_ups, [e for e in events if e["kind"] == "question"]
 
 
@@ -235,10 +245,12 @@ def number(value, style="{:,}"):
 
 
 def change(now, before, style):
-    if now is None or not before:
+    if now is None or before is None:
         return "n/a"
     if style == SHARE:
         return f"{100 * (now - before):+.1f} pts"
+    if not before:
+        return "n/a"
     return f"{100 * (now - before) / before:+.0f}%"
 
 
