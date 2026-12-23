@@ -43,9 +43,15 @@ Persist decisions and references as they arise: the original task or brief, user
 
 ## Restoring options
 
-When none of `--unattended`, `--merge-pr`, `--yolo`, and `--attended` is present and Determine position resumes, `MERGE_PR` and `UNATTENDED` come from the state file's `merge-pr` and `unattended`, whatever other options the invocation passes. A saved `unattended: false` stays false, because it can record an earlier `--attended`. A new cycle starts with `MERGE_PR` false, because the earlier task's opt-in to merging does not extend to the next task.
+When any of `--unattended`, `--merge-pr`, `--yolo`, and `--attended` is present, the options set `MERGE_PR` and `UNATTENDED` as Parse arguments describes. When none is present and Determine position resumes, each comes from the state file's `merge-pr` or `unattended` field, whatever other options the invocation passes. A saved `unattended: false` stays false, because it can record an earlier `--attended`.
 
-When none of those four options is present, the membership check sets `UNATTENDED` on a new cycle, on a branch with no state file, and on a resume whose state file has no `unattended` field. The check is `repo-membership.sh`, which Determine position's first command runs. `UNATTENDED` is true only when it printed `repo-membership exit: 0`, which means that the user owns the repo the PR targets or is an active member of the organization that owns it. Any other exit, including a check that failed or did not run, sets it to false. The check never sets `MERGE_PR`.
+When no option and no saved field gives a value, as on a new cycle or without a state file for this branch, `MERGE_PR` is false and the membership check sets `UNATTENDED`. An earlier task's opt-in to merging does not extend to the next task. The check is `repo-membership.sh`, which Determine position's first command runs, and its exit code decides:
+
+- 0: the user owns the repo the PR targets, or is an active member of the organization that owns it. `UNATTENDED` is true.
+- 3: neither holds. `UNATTENDED` is false.
+- Any other code, or no result: the check could not tell. `UNATTENDED` is false for this run. Leave `unattended` out of the state file, so the next `/go` checks again.
+
+When the check sets `UNATTENDED`, the position report starts with one line that gives the result, the reason the check printed, and the flag that changes it, such as "Unattended: PostHog/posthog: active member of the PostHog organization. `--attended` turns this off." or "Attended: acme/widgets: not a member of the acme organization. `--unattended` turns it on."
 
 When none of `--unattended`, `--merge-pr`, `--yolo`, `--attended`, and `--skip-ci` is present and Determine position resumes, `SKIP_CI` comes from the state file's `skip-ci`. A new cycle starts with it false. So `/go --skip-ci` on a resume keeps a saved `merge-pr: true`, and `/go --yolo` on a resume turns off a saved `skip-ci: true`. After those values are settled, when `SKIP_CI` is true and `MERGE_PR` is false, set `SKIP_CI` to false and say in the position report: "--skip-ci needs --yolo or --merge-pr; ignoring it, so /go waits for CI and does not merge." When `--max-fix-rounds` is not present, `MAX_FIX_ROUNDS` comes from the state file's `max-fix-rounds` on a resume, and is 5 on a new cycle or when the state file has none. Once Determine position has decided between a resume and a new cycle, write the resulting values back to the state file's header.
 

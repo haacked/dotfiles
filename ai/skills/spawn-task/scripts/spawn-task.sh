@@ -12,12 +12,12 @@
 #                    ~/claude-work. Without it, sb new picks the account
 #   --plan           Ask the session to plan and wait for approval before it
 #                    edits a file. sb new has no plan mode, so nothing enforces this
-#   --go             Start the session with /go --unattended on the brief
+#   --go             Start the session with /go on the brief
 #
 # --branch has `sb new` make the branch and its worktree under
 # ~/dev/worktrees/<name of the repo's main checkout folder>/<branch>, and start
 # claude with the brief as its first prompt. With --go, the prompt is
-# `/go --unattended --plan-file <brief>`, where <brief> is the --brief file's absolute path,
+# `/go --plan-file <brief>`, where <brief> is the --brief file's absolute path,
 # because the worktree does not exist yet. --branch refuses a branch that
 # already exists locally or on origin, and refuses when origin cannot be
 # reached. Without --base, the branch starts at the remote default branch after
@@ -139,7 +139,7 @@ if [ -n "$branch" ]; then
         git -C "$repo" fetch --quiet origin "${base#origin/}" || die "cannot fetch $base."
     fi
     if [ "$mode" = go ]; then
-        prompt="/go --unattended --plan-file $(cd "$(dirname "$brief")" && pwd -P)/$(basename "$brief")"
+        prompt="/go --plan-file $(cd "$(dirname "$brief")" && pwd -P)/$(basename "$brief")"
     else
         prompt=$(cat "$brief")
     fi
@@ -165,7 +165,7 @@ if [ ! "$brief" -ef "$worktree/.notes/brief.md" ]; then
 fi
 
 if [ "$mode" = go ]; then
-    prompt="/go --unattended --plan-file .notes/brief.md"
+    prompt="/go --plan-file .notes/brief.md"
 else
     prompt="Read .notes/brief.md and carry out the task it describes."
 fi

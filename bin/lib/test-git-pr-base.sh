@@ -70,14 +70,9 @@ M1_SHA=$(git -C "$WORK" rev-parse origin/main~1)
 # carry headRefName, the shim keeps the PRs of the queried head and runs the
 # helper's own --jq filter over them. The shim appends each --head it gets to
 # $GH_LOG.
-# Some images, such as GitHub's Ubuntu runner, install the real gh in /usr/bin.
-# The test therefore links the system tools into a directory that leaves gh out.
 SYS_BIN="$TESTTMP/sysbin"
-mkdir -p "$TESTTMP/bin" "$SYS_BIN"
-for tool in /usr/bin/* /bin/*; do
-  name=${tool##*/}
-  [[ $name == gh || -e $SYS_BIN/$name || -L $SYS_BIN/$name ]] || ln -s "$tool" "$SYS_BIN/$name"
-done
+mkdir -p "$TESTTMP/bin"
+link_system_tools_without_gh "$SYS_BIN"
 SHIM_PATH="$TESTTMP/bin:$SYS_BIN"
 GH_LOG="$TESTTMP/gh-heads"
 export GH_LOG

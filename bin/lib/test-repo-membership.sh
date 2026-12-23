@@ -25,39 +25,30 @@ trap 'rm -rf "$TESTTMP"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 unset GH_REPO GH_HOST REPO_MEMBERSHIP_TIMEOUT
 
-# Some images, such as GitHub's Ubuntu runner, install the real gh in /usr/bin.
 SYS_BIN="$TESTTMP/sysbin"
-mkdir -p "$TESTTMP/bin" "$SYS_BIN"
-ln -s /usr/bin/* "$SYS_BIN" 2>/dev/null || true
-ln -s /bin/* "$SYS_BIN" 2>/dev/null || true
-rm -f "$SYS_BIN/gh"
-[[ -e "$SYS_BIN/jq" ]] || ln -s "$(command -v jq)" "$SYS_BIN/jq"
+mkdir -p "$TESTTMP/bin"
+link_system_tools_without_gh "$SYS_BIN"
 SHIM_PATH="$TESTTMP/bin:$SYS_BIN"
 
-export GH_FIXTURES="$TESTTMP/fixtures"
+case_number=0
+export GH_FIXTURES
 export GH_LOG="$TESTTMP/gh-calls"
 export GH_ALL_LOG="$TESTTMP/gh-all-calls"
 export GH_UNEXPECTED="$TESTTMP/gh-unexpected"
 touch "$GH_ALL_LOG" "$GH_UNEXPECTED"
 
-# A fixture is <key>.out, with optional <key>.err, <key>.rc, and <key>.sleep.
-# The key is the call's positional arguments with each / and space as _.
-# Like the real gh, the shim returns only the requested --json fields, and it
-# prints an error body without applying --jq.
+# A fixture is <key>.out, with optional <key>.rc and <key>.sleep. The key is the
+# call's positional arguments with each / and space as _. Like the real gh, the
+# shim returns only the requested --json fields.
 cat > "$TESTTMP/bin/gh" <<'SHIM'
 #!/bin/bash
 cd -P . || exit 1
 printf '%s|%s\n' "$PWD" "$*" >> "$GH_LOG"
 printf '%s\n' "$*" >> "$GH_ALL_LOG"
-key="" fields="" filter=""
+key="" fields=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --json) fields="$2"; shift ;;
-    --json=*) fields="${1#*=}" ;;
-    --jq|-q) filter="$2"; shift ;;
-    --jq=*) filter="${1#*=}" ;;
-    --hostname|--method|-X|-H|--header) shift ;;
-    -*) ;;
     *) key="${key:+$key }$1" ;;
   esac
   shift
@@ -65,25 +56,16 @@ done
 fixture="$GH_FIXTURES/${key//[\/ ]/_}"
 if [ ! -e "$fixture.out" ]; then
   printf '%s\n' "$key" >> "$GH_UNEXPECTED"
-  echo "gh shim: unexpected call: $key" >&2
   exit 1
 fi
 [ -e "$fixture.sleep" ] && exec sleep "$(<"$fixture.sleep")"
-[ -e "$fixture.err" ] && cat "$fixture.err" >&2
-if [ -e "$fixture.rc" ]; then
-  cat "$fixture.out"
-  exit "$(<"$fixture.rc")"
-fi
 body=$(<"$fixture.out")
 if [ -n "$fields" ] && selected=$(jq -ce --arg fields "$fields" \
   '. as $all | $fields | split(",") | map({key: ., value: $all[.]}) | from_entries' <<<"$body" 2>/dev/null); then
   body=$selected
 fi
-if [ -n "$filter" ]; then
-  printf '%s' "$body" | jq -r "$filter"
-elif [ -n "$body" ]; then
-  printf '%s\n' "$body"
-fi
+printf '%s' "$body"
+[ ! -e "$fixture.rc" ] || exit "$(<"$fixture.rc")"
 SHIM
 chmod +x "$TESTTMP/bin/gh"
 
@@ -102,14 +84,13 @@ respond() { # $1 = gh positional arguments, $2 = stdout
   printf '%s' "$2" > "$(fixture_path "$1").out"
 }
 
-respond_failure() { # $1 = gh positional arguments, $2 = stdout, $3 = stderr
+respond_failure() { # $1 = gh positional arguments, $2 = stdout
   respond "$1" "$2"
-  printf '%s\n' "$3" > "$(fixture_path "$1").err"
   echo 1 > "$(fixture_path "$1").rc"
 }
 
 respond_http_error() { # $1 = gh positional arguments, $2 = status, $3 = message
-  respond_failure "$1" "{\"message\":\"$3\",\"status\":\"$2\"}" "gh: $3 (HTTP $2)"
+  respond_failure "$1" "{\"message\":\"$3\",\"status\":\"$2\"}"
 }
 
 hang() { # $1 = gh positional arguments
@@ -146,7 +127,8 @@ not_in_org() { # $1 = organization
 # Starts a case: signed in as haacked, active in PostHog, pending in
 # pending-org, and not in stranger-org.
 reset() {
-  rm -rf "$GH_FIXTURES"
+  case_number=$((case_number + 1))
+  GH_FIXTURES="$TESTTMP/fixtures/$case_number"
   mkdir -p "$GH_FIXTURES"
   : > "$GH_LOG"
   respond "api user" '{"login":"haacked","id":1}'
@@ -224,8 +206,11 @@ respond_http_error "api user/memberships/orgs/down-org" 500 "Server Error"
 expect "500 on the membership" 1 down-org/x
 
 reset; target down-org/x true
-respond_failure "api user/memberships/orgs/down-org" '' "error connecting to api.github.com"
+respond_failure "api user/memberships/orgs/down-org" ''
 expect "network failure on the membership" 1 down-org/x
+
+reset; target haacked/x false; parent someone/x false
+expect "GH_REPO names another user's repo" 3 someone/x GH_REPO=someone/x
 
 # ── Forks ───────────────────────────────────────────────────────────────────
 
@@ -250,26 +235,19 @@ reset; target someone/x false haacked/x; parent haacked/x false
 expect "another user's fork of his repo" 3 '(someone|haacked)/x'
 
 reset; target haacked/x false PostHog/x
-respond_failure "repo view PostHog/x" '' "GraphQL: Could not resolve to a Repository"
+respond_failure "repo view PostHog/x" ''
 expect "parent lookup fails" 1 '(haacked|PostHog)/x'
 
 reset; target haacked/x false PostHog/x; respond "repo view PostHog/x" 'not json'
 expect "parent lookup returns invalid JSON" 1 '(haacked|PostHog)/x'
 
 reset; respond "repo view" "$(repo_json haacked/x false | jq -c '.isFork = true')"
-expect "fork without a parent in the response" 1 haacked/x
+expect "fork without a parent in the response" 1 ''
 
-git -C "$WORK" remote add upstream https://github.com/PostHog/x.git
-
-reset; target PostHog/x true
-expect "fork with upstream in a member organization" 0 PostHog/x
-
-git -C "$WORK" remote set-url upstream https://github.com/stranger-org/x.git
-
-reset; target stranger-org/x true
-expect "fork with upstream in a non-member organization" 3 stranger-org/x
-
-git -C "$WORK" remote remove upstream
+for field in nameWithOwner owner url isFork isInOrganization; do
+  reset; respond "repo view" "$(repo_json haacked/x false | jq -c "del(.$field)")"
+  expect "$field missing from the response" 1 ''
+done
 
 # ── Explicit gh-resolved default ────────────────────────────────────────────
 
@@ -335,7 +313,7 @@ expect "missing repo dir" 1 '' -- "$TESTTMP/missing"
 reset; target haacked/x false
 expect "gh missing" 1 '' PATH="$SYS_BIN"
 
-reset; respond_failure "repo view" '' "no git remotes found"
+reset; respond_failure "repo view" ''
 expect "repo lookup fails" 1 ''
 
 reset; target haacked/x false

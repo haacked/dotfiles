@@ -113,6 +113,18 @@ mkreadonlydir() {
     printf '%s\n' "$dir"
 }
 
+# Links every system tool except gh into directory $1, so a suite can put a gh
+# shim on PATH or leave gh out. Some images, such as GitHub's Ubuntu runner,
+# install the real gh in /usr/bin.
+link_system_tools_without_gh() {
+    mkdir -p "$1"
+    # ln reports the names that both directories hold and links the rest.
+    ln -s /usr/bin/* "$1" 2>/dev/null || true
+    ln -s /bin/* "$1" 2>/dev/null || true
+    rm -f "$1/gh"
+    [[ -e "$1/jq" ]] || ln -s "$(command -v jq)" "$1/jq"
+}
+
 assert() {
     local description="$1"
     shift

@@ -69,7 +69,7 @@ When `implementation-planner` marks a plan with two or more stages `**Execution*
 
 ## Unattended runs
 
-`go` runs unattended without the flag when `bin/lib/repo-membership.sh` exits 0: the PR targets a repo that you own, or one that belongs to a GitHub organization you are an active member of. When the target could be a fork or its parent, both must pass. Collaborator access does not count, and a check that fails leaves the run attended. `--attended` turns the default off, and a resumed run keeps the value it saved. An unattended run does not merge the PR without `--merge-pr` or `--yolo`.
+`go` runs unattended without the flag in your own repos and in repos of your GitHub organizations. `bin/lib/repo-membership.sh` decides, and its header gives the rules. `--attended` turns the default off. A resumed run keeps the value it saved unless you pass `--attended`, `--unattended`, `--merge-pr`, or `--yolo`. An unattended run does not merge the PR without `--merge-pr` or `--yolo`.
 
 ## Fresh review processes
 
