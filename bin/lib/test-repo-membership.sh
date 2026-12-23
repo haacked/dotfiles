@@ -168,7 +168,7 @@ assert "the script is executable" test -x "$BIN"
 # ── Personal repos ──────────────────────────────────────────────────────────
 
 reset; target haacked/x false
-expect "own repo" 0 haacked/x
+expect "own repo" 0 '^haacked/x: owned by you$'
 
 reset; target Haacked/x false
 expect "own repo, owner in different case" 0 Haacked/x
@@ -177,7 +177,7 @@ reset; target haacked/x false; respond "api user" '{"login":"HAACKED"}'
 expect "own repo, login in different case" 0 haacked/x
 
 reset; target someone/x false
-expect "collaborator with admin on another user's repo" 3 someone/x
+expect "collaborator with admin on another user's repo" 3 '^someone/x: owned by someone, not by you$'
 
 reset; target haacked-evil/x false
 expect "owner whose login starts with his" 3 haacked-evil/x
@@ -188,10 +188,10 @@ reset; target PostHog/posthog true
 expect "active organization member" 0 PostHog/posthog
 
 reset; target pending-org/x true
-expect "pending organization member" 3 pending-org/x
+expect "pending organization member" 3 '^pending-org/x: membership in the pending-org organization is pending$'
 
 reset; target stranger-org/x true
-expect "404 on the membership with admin on the repo" 3 stranger-org/x
+expect "404 on the membership with admin on the repo" 3 '^stranger-org/x: not a member of the stranger-org organization$'
 
 reset; target sso-org/x true
 respond_http_error "api user/memberships/orgs/sso-org" 403 "Resource protected by organization SAML enforcement"
@@ -226,7 +226,7 @@ reset; target haacked/x false pending-org/x; parent pending-org/x true
 expect "own fork, parent in a pending organization" 3 '(haacked|pending-org)/x'
 
 reset; target haacked/x false PostHog/x; parent PostHog/x true
-expect "own fork, parent in a member organization" 0 '(haacked|PostHog)/x'
+expect "own fork, parent in a member organization" 0 '^PostHog/x: active member of the PostHog organization \(parent of haacked/x, which passes too\)$'
 
 reset; target PostHog/x true stranger-org/x; parent stranger-org/x true
 expect "member-organization fork, parent in a non-member organization" 3 '(PostHog|stranger-org)/x'
@@ -304,6 +304,11 @@ check_eq "absolute repo dir: gh runs in it" "$(repo_view_dirs)" "$OTHER"
 reset; target haacked/x false
 expect "relative repo dir" 0 haacked/x -- "../other repo"
 check_eq "relative repo dir: gh runs in it" "$(repo_view_dirs)" "$OTHER"
+
+mkdir -p "$TESTTMP/cdpath/sub" "$WORK/sub"
+reset; target haacked/x false
+expect "relative repo dir with CDPATH set" 0 haacked/x CDPATH="$TESTTMP/cdpath" -- sub
+check_eq "relative repo dir with CDPATH set: gh runs in it" "$(repo_view_dirs)" "$WORK/sub"
 
 reset; target haacked/x false
 expect "missing repo dir" 1 '' -- "$TESTTMP/missing"
