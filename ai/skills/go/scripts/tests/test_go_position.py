@@ -160,33 +160,36 @@ class SkillLayoutTest(unittest.TestCase):
                 with self.subTest(file=path.name, section=section):
                     self.assertRegex(skill, rf"(?m)^(#+ |\*\*){re.escape(section)}")
 
-    def test_linked_sections_exist(self):
-        reference = re.compile(r"\b[Tt]he ([A-Z][\w ]+?) sections? of \[[^]]*\]\(([^)#\s]+\.md)\)")
+    def skill_files(self):
+        return [self.SKILL_DIR / "SKILL.md", *(self.SKILL_DIR / "references").rglob("*.md")]
+
+    def assert_linked_names_exist(self, reference, split_names, definition):
         checked = 0
-        for path in [self.SKILL_DIR / "SKILL.md", *(self.SKILL_DIR / "references").rglob("*.md")]:
-            for names, target in reference.findall(path.read_text()):
+        for path in self.skill_files():
+            for names, target in re.findall(reference, path.read_text()):
                 text = (path.parent / target).read_text()
-                for name in re.split(r" and (?=[A-Z])", names):
+                for name in split_names(names):
                     checked += 1
-                    with self.subTest(file=path.name, section=name, target=target):
-                        self.assertRegex(text, rf"(?m)^#+ {re.escape(name)}$")
+                    with self.subTest(file=path.name, name=name, target=target):
+                        self.assertRegex(text, definition.format(re.escape(name)))
         self.assertGreater(checked, 0)
+
+    def test_linked_sections_exist(self):
+        self.assert_linked_names_exist(
+            r"\b[Tt]he ([A-Z][\w ]+?) sections? of \[[^]]*\]\(([^)#\s]+\.md)\)",
+            lambda names: re.split(r" and (?=[A-Z])", names),
+            r"(?m)^#+ {}$",
+        )
 
     def test_linked_rules_exist(self):
-        reference = re.compile(r"((?:(?:\*\*|\")[A-Z][\w ]+(?:\*\*|\")(?: and )?)+) are in \[[^]]*\]\(([^)#\s]+\.md)\)")
-        checked = 0
-        for path in [self.SKILL_DIR / "SKILL.md", *(self.SKILL_DIR / "references").rglob("*.md")]:
-            for names, target in reference.findall(path.read_text()):
-                text = (path.parent / target).read_text()
-                for name in re.findall(r"[A-Z][\w ]+(?=\*\*|\")", names):
-                    checked += 1
-                    with self.subTest(file=path.name, rule=name, target=target):
-                        self.assertRegex(text, rf"(?m)^\*\*{re.escape(name)}\.")
-        self.assertGreater(checked, 0)
+        self.assert_linked_names_exist(
+            r"([^.\n]+) are in \[[^]]*\]\(([^)#\s]+\.md)\)",
+            lambda names: re.findall(r'(?:\*\*|")([A-Z][\w ]+)', names),
+            r"(?m)^\*\*{}\.",
+        )
 
     def test_relative_links_resolve(self):
-        files = [self.SKILL_DIR / "SKILL.md", *(self.SKILL_DIR / "references").rglob("*.md")]
-        for path in files:
+        for path in self.skill_files():
             for target in re.findall(r"\]\(((?!https?:)[^)#\s]+\.md)[^)]*\)", path.read_text()):
                 with self.subTest(file=path.name, target=target):
                     self.assertTrue((path.parent / target).is_file())

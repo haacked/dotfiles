@@ -8,7 +8,7 @@ argument-hint: "<task description> [--skip-planner] [--skip-reviewhog] [--plan-f
 
 `/go` takes a task from plan to a PR that is ready to merge. This file holds the options, the state, and how to find the current step. Each step's instructions are in its own file.
 
-**After a compaction, read this file again, then [references/state-file.md](references/state-file.md), and then the current step's file.** Claude Code can cut or drop a skill when it compacts, and a summary of a step is not the step. Take the current step from the summary. When the summary does not name it, `active-stage: review-code` with `next-action: address-reviews` means Address reviews. Otherwise use the command under Compute the resume point, which prints both the position and the step's file.
+**After a compaction, read this file again, then [references/state-file.md](references/state-file.md), and then the current step's file.** Claude Code can cut or drop a skill when it compacts, and a summary of a step is not the step. Take the current step from the summary, because the command under Compute the resume point can name an earlier step when the current step has committed. When the summary does not name a step, use that command, which prints both the position and the step's file.
 
 The run ends with a PR that the user can merge when CI is green and stamphog approves it, or keep working on when either is not. When the base branch requires code-owner review and the PR touches a path that CODEOWNERS assigns to a team or person, the run reports the PR as waiting on that code owner instead. Without `--merge-pr`, `/go` never merges or enqueues the PR. The options below say what `--merge-pr` and `--skip-ci` change.
 
