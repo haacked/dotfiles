@@ -99,6 +99,11 @@ FIX_ORIGINS = {"regression", "incomplete", "bad-test"}
 # When it confirms a finding, the pass needs the checkpoint before it fixes anything.
 CHECKPOINT_REVIEW = 3
 CHECKPOINT_DECISIONS = ["continue", "redesign", "remove", "stop"]
+# A trial for five pull requests: a first review that confirms this many findings needs an early checkpoint.
+# `go` owns the trial, so a pass of another namespace never gets one.
+EARLY_CHECKPOINT_FINDINGS = 7
+EARLY_CHECKPOINT_PULL_REQUESTS = 5
+EARLY_CHECKPOINT_NAMESPACE = "go"
 
 PREFIX = "correctness-review"
 # The runner wrote its files under this name before it ran reviewers other than Codex.
@@ -265,6 +270,88 @@ def checkpoint_triggers(reviews):
     return reasons
 
 
+def due_checkpoint(log, reviews):
+    """The fix log's key for the checkpoint that the last of reviews needs, and why it needs one. The key is None when none is due.
+
+    An early checkpoint does not use up the checkpoint that a later review of the pass can need.
+    """
+    if log.get("checkpoint"):
+        return None, []
+    reasons = checkpoint_triggers(reviews)
+    if reasons:
+        return "checkpoint", reasons
+    count = len(confirmed(reviews[-1]))
+    if (
+        log.get("early_checkpoint_trial")
+        and not log.get("early_checkpoint")
+        and len(reviews) == 1
+        and count >= EARLY_CHECKPOINT_FINDINGS
+        and early_checkpoint_trial_open(log["pr_url"])
+    ):
+        return "early_checkpoint", [
+            f"review 1 confirms {count} findings, and the early checkpoint trial starts at {EARLY_CHECKPOINT_FINDINGS}"
+        ]
+    return None, []
+
+
+def recorded_checkpoints(log):
+    """The checkpoints that ran in the pass, in the order they ran."""
+    return [log[key] for key in ("early_checkpoint", "checkpoint") if log.get(key)]
+
+
+def trial_directory():
+    """Where the early checkpoint trial keeps its records, outside every worktree, so they outlive the one that wrote them."""
+    default = Path.home() / ".local/state/early-checkpoint-trial"
+    return Path(os.environ.get("EARLY_CHECKPOINT_TRIAL_DIR") or default)
+
+
+def early_checkpoint_trial_open(pr_url):
+    """Whether the pull request already used the trial, or fewer than EARLY_CHECKPOINT_PULL_REQUESTS did."""
+    used = set()
+    for path in trial_directory().glob("*.json"):
+        try:
+            used.add(json.loads(path.read_text())["pr_url"].lower())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            # An unreadable record still counts as a use, because an error here would stop every pass in the trial.
+            used.add(path.name)
+    return pr_url.lower() in used or len(used) < EARLY_CHECKPOINT_PULL_REQUESTS
+
+
+def record_trial(log):
+    """Writes the trial's record of a pass whose early checkpoint ran, replacing the record from before the last change to the pass.
+
+    A record that cannot be written only prints a warning, because the fix log already holds the change.
+    """
+    if not log.get("early_checkpoint"):
+        return
+    path = trial_directory() / f"{log['rounds'][0]['run_id']}.json"
+    record = {name: log.get(name) for name in ("pr_url", "start_sha", "early_checkpoint", "checkpoint")}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        save(path, record | {"reviews": trend(log["rounds"])})
+    except OSError as error:
+        print(f"WARNING: cannot record this use of the early checkpoint trial: {error}", file=sys.stderr)
+
+
+def trend(reviews):
+    """The confirmed count and the top severity of each review, and the lines that the fixes before it changed."""
+    result = []
+    for number, review in enumerate(reviews, 1):
+        found = confirmed(review)
+        entry = {
+            "review": number,
+            "run_id": review["run_id"],
+            "findings": len(review["findings"]),
+            "confirmed": len(found),
+            "unverified": len(unverified(review)),
+            "top_severity": severity_name(top_severity(found)),
+        }
+        if "fix_lines_changed" in review:
+            entry["fix_lines_changed"] = review["fix_lines_changed"]
+        result.append(entry)
+    return result
+
+
 def mechanisms(reviews):
     """The confirmed findings of reviews grouped by the mechanism the verdict named."""
     groups = {}
@@ -332,18 +419,19 @@ def stop_reason(log, reviews):
     number = len(reviews)
     if number - 1 >= log["cap"]:
         return f"review {number} confirms findings after {number - 1} fix commits, and the cap is {log['cap']}"
+    for checkpoint in recorded_checkpoints(log):
+        if checkpoint["decision"] == "stop" and number >= checkpoint["review"]:
+            return f"the checkpoint after review {checkpoint['review']} stopped the pass: {checkpoint['reason']}"
     checkpoint = log.get("checkpoint")
     if not checkpoint:
         return None
-    if checkpoint["decision"] == "stop" and number >= checkpoint["review"]:
-        return f"the checkpoint after review {checkpoint['review']} stopped the pass: {checkpoint['reason']}"
     if checkpoint["decision"] in ("redesign", "remove") and number > checkpoint["review"]:
         covered = checkpoint.get("mechanisms") or None
         failing = [f["n"] for f in found if covered is None or f.get("mechanism") in covered]
         if failing:
             return (
                 f"review {number} confirms findings {', '.join(str(n) for n in failing)} "
-                f"in a mechanism after the checkpoint's {checkpoint['decision']}, and the checkpoint runs once"
+                f"in a mechanism after the checkpoint's {checkpoint['decision']}, and no other checkpoint follows it"
             )
     return None
 
@@ -382,19 +470,7 @@ def loop_status(root, log):
         and not git(root, "diff", "--cached", "--name-only", last["input_sha"], "--", ".", ":(exclude).notes")
     )
     rewritten = not moved and not reviewed_code_present
-    trend = []
-    for number, review in enumerate(reviews, 1):
-        found = confirmed(review)
-        entry = {
-            "review": number,
-            "run_id": review["run_id"],
-            "findings": len(review["findings"]),
-            "confirmed": len(found),
-            "top_severity": severity_name(top_severity(found)),
-        }
-        if "fix_lines_changed" in review:
-            entry["fix_lines_changed"] = review["fix_lines_changed"]
-        trend.append(entry)
+    due, due_reasons = due_checkpoint(log, reviews)
     result = {
         "pr_url": log["pr_url"],
         "start_sha": log["start_sha"],
@@ -403,10 +479,12 @@ def loop_status(root, log):
         "cap": log["cap"],
         "next_base": None,
         "fixes_run": None,
+        "early_checkpoint": log.get("early_checkpoint"),
         "checkpoint": log.get("checkpoint"),
-        "checkpoint_due": [] if log.get("checkpoint") else checkpoint_triggers(reviews),
+        "due": due,
+        "checkpoint_due": due_reasons,
         "converging": converging(reviews),
-        "trend": trend,
+        "trend": trend(reviews),
         "mechanisms": mechanisms(reviews),
         "warnings": [r["fixer_warning"] for r in reviews if r.get("fixer_warning")],
     }
@@ -504,8 +582,8 @@ def check_continuation(log, earlier):
     stop = stop_reason(log, earlier)
     if stop:
         raise ValueError(f"The pass has stopped: {stop}")
-    triggers = checkpoint_triggers(earlier)
-    if triggers and not checkpoint:
+    _, triggers = due_checkpoint(log, earlier)
+    if triggers:
         raise ValueError("The checkpoint has not run: " + "; ".join(triggers))
 
 
@@ -545,6 +623,8 @@ def updated_log(args, root, log, earlier, state, result):
             "pr_url": args.pr_url,
             "start_sha": state["base_sha"],
             "cap": args.max_fix_rounds or DEFAULT_MAX_FIX_ROUNDS,
+            "early_checkpoint_trial": args.namespace == EARLY_CHECKPOINT_NAMESPACE,
+            "early_checkpoint": None,
             "checkpoint": None,
             "rounds": [review],
         }
@@ -570,6 +650,7 @@ def editing_log(paths, reason):
             raise ValueError("No fix log exists; run a review first")
         yield log
         save(paths.fix_log, log)
+        record_trial(log)
 
 
 def record_verdict(args, paths):
@@ -620,7 +701,7 @@ def record_checkpoint(args, root, paths):
                     f"--mechanism {mechanism!r} names no mechanism of a confirmed finding in this pass. "
                     f"The mechanisms are: {', '.join(repr(name) for name in known)}"
                 )
-        log["checkpoint"] = {
+        log[current["due"]] = {
             "review": current["review"],
             "decision": args.decision,
             "reason": args.reason,
@@ -859,8 +940,8 @@ def intent_text(intent):
 VERDICT_FIELDS = ["verdict", "reason", "rule", "origin", "mechanism"]
 
 
-def fixes_text(reviews, checkpoint):
-    """Tells the reviewer every earlier review of this pass, with the author's verdict on each finding, and the checkpoint's decision."""
+def fixes_text(reviews, checkpoints):
+    """Tells the reviewer every earlier review of this pass, with the author's verdict on each finding, and each checkpoint's decision."""
     if reviews is None:
         return ""
     earlier = [
@@ -903,7 +984,9 @@ def fixes_text(reviews, checkpoint):
             f"<decisions>\n{listed}\n</decisions>"
         )
     # status asks what the last review of the pass was shown, and a checkpoint recorded after that review was not in its prompt.
-    if checkpoint and checkpoint["review"] <= len(reviews):
+    for checkpoint in checkpoints:
+        if checkpoint["review"] > len(reviews):
+            continue
         decision = json.dumps(
             {name: checkpoint[name] for name in ("review", "decision", "mechanisms", "reason")}, indent=2
         )
@@ -1030,7 +1113,7 @@ def run(args, root, paths, legacy):
                 log["cap"] = args.max_fix_rounds
                 save(paths.fix_log, log)
             cap = log["cap"]
-        fixes = fixes_text(earlier, log and log.get("checkpoint"))
+        fixes = fixes_text(earlier, recorded_checkpoints(log) if log else [])
         if (
             previous["phase"] == "reviewed"
             and not before["dirty"]
@@ -1158,6 +1241,7 @@ def review_attempt(args, root, paths, locks, before, base_sha, chain):
         save_in_directory(attempt_descriptor, "findings.json", findings)
         log = updated_log(args, root, log, earlier, state, result)
         save_in_directory(notes_descriptor, paths.fix_log.name, log)
+        record_trial(log)
         state.update(
             phase="reviewed",
             next_action="verify-findings",

@@ -73,6 +73,16 @@ The runner sets `next_action` to `checkpoint` once per pass, before any fix, at 
 - A review confirms a `regression` in a mechanism that already had a confirmed `regression` in an earlier review.
 - A confirmed finding is marked `--reverses-fix`.
 
+In a trial, the runner also sets `next_action` to `checkpoint` after the first review of a `go` pass that confirms 7 or more findings. Dismissed and deferred findings do not count. This early checkpoint has these rules:
+
+- It never converges, because one review shows no trend, so it always asks a second model for the options below. No fix of this pass exists yet, so pick the strongest model other than this session's. **Remove** then drops the part of the PR's change that a mechanism comes from, and **Continue** states the rule that the first fix must follow.
+- It does not use up the pass's checkpoint. A later review still triggers that one as the list above says, and `.loop.early_checkpoint` and `.loop.checkpoint` hold the two decisions apart.
+- A finding that a later review confirms in a mechanism that the early redesign or removal covered does not stop the pass. The pass's own checkpoint judges that mechanism if it comes due. An early `stop` ends the pass.
+- When the first review already triggers the pass's checkpoint, that one runs in place of the early one, and it is not a use of the trial.
+- The trial ends once the early checkpoint has a recorded decision on five pull requests. A later pass of one of those five can still run it.
+
+The runner writes each use to `~/.local/state/early-checkpoint-trial/<run id of the first review>.json`, or to the directory that `EARLY_CHECKPOINT_TRIAL_DIR` names. The record holds the pull request, both decisions, and the findings confirmed and still unverified in each review, and the runner updates it with every later verdict and review of the pass. It survives the removal of the worktree.
+
 `status` prints the pass's confirmed findings grouped by mechanism under `.loop.mechanisms`, with the reviews each group spans and how many of its findings this pass's fixes caused. It prints the confirmed count and top severity per review, and the lines each fix commit changed, under `.loop.trend`, and its own answer to the converging test under `.loop.converging`.
 
 `.loop.converging` applies the converging test, and `.loop.converging.reasons` names each condition that failed. The fixes are converging when three things hold:
@@ -107,4 +117,4 @@ python3 scripts/correctness-review.py checkpoint --namespace <namespace> --decis
 
 `stop` ends the pass with the findings unresolved, as when the user chooses to stop or an unattended run cannot ask.
 
-A redesign or a removal is one fix commit, and it follows every rule above. The whole table runs against it. The next review reads it with every earlier review and every rule in its prompt, and with the checkpoint's decision, mechanisms, and reason as recorded, so write in the checkpoint's `--reason` each earlier rule that the decision changes or drops. The checkpoint runs once in a pass. When a review after a redesign or a removal still confirms a finding in a mechanism it covered, the runner says `stop`, and the finding is unresolved.
+A redesign or a removal is one fix commit, and it follows every rule above. The whole table runs against it. The next review reads it with every earlier review and every rule in its prompt, and with the checkpoint's decision, mechanisms, and reason as recorded, so write in the checkpoint's `--reason` each earlier rule that the decision changes or drops. The checkpoint runs once in a pass, besides the trial's early one. When a review after its redesign or removal still confirms a finding in a mechanism it covered, the runner says `stop`, and the finding is unresolved.
