@@ -1424,7 +1424,7 @@ class CorrectnessReviewTests(unittest.TestCase):
         (self.root / "trial").mkdir(exist_ok=True)
         for number in numbers:
             record = {"pr_url": f"https://github.com/org/repo/pull/{number}"}
-            (self.root / f"trial/used-{number}.json").write_text(json.dumps(record))
+            (self.root / f"trial/used-{len(self.trial_records())}.json").write_text(json.dumps(record))
 
     def test_a_first_review_that_confirms_seven_findings_needs_the_early_checkpoint(self):
         rows = [
@@ -1482,10 +1482,12 @@ class CorrectnessReviewTests(unittest.TestCase):
                 loop = self.loop()
                 self.assertEqual((loop["early_checkpoint"]["review"], loop["early_checkpoint"]["decision"]), (1, decision))
                 self.assertEqual((loop["checkpoint"]["review"], loop["checkpoint"]["decision"]), (3, "redesign"))
+                self.assertIn(loop["checkpoint"], [record["checkpoint"] for record in self.trial_records()])
                 self.commit(f"{decision} redesign\n", "Redesign")
                 state = self.assert_success(self.continue_review())
                 prompt = self.reviews()[-1]["prompt"]
                 self.assertLess(prompt.index('"reason": "One rule."'), prompt.index('"reason": "One table."'))
+                self.assertIn("or the part of the pull request's change that the mechanism comes from", prompt)
                 self.verdict(state["run_id"], origin="incomplete")
                 self.assertEqual(self.loop()["next_action"], "stop")
 
@@ -1532,6 +1534,7 @@ class CorrectnessReviewTests(unittest.TestCase):
             ((1, 2, 3, 4), "checkpoint"),
             ((1, 2, 3, 4, 5), "fix"),
             ((1, 2, 3, 4, 123), "checkpoint"),
+            ((1, 1, 2, 3, 4), "checkpoint"),
         ]
         self.first_review()
         for used, action in rows:
@@ -1564,6 +1567,8 @@ class CorrectnessReviewTests(unittest.TestCase):
                 self.assertEqual(self.loop()["next_action"], "fix")
 
     def test_a_trial_use_is_recorded_outside_the_worktree_and_follows_the_pass(self):
+        del self.env["EARLY_CHECKPOINT_TRIAL_DIR"]
+        (self.root / "trial").symlink_to(self.home / ".local/state/early-checkpoint-trial")
         first = self.first_review(*["confirmed"] * 7, "dismissed")
         self.assertEqual(self.trial_records(), [])
 
@@ -1571,6 +1576,9 @@ class CorrectnessReviewTests(unittest.TestCase):
         self.findings(FINDING)
         self.commit("redesign\n", "Redesign")
         second = self.assert_success(self.continue_review())
+        self.assertEqual(
+            [(r["confirmed"], r["unverified"]) for r in self.trial_records()[0]["reviews"]], [(7, 0), (0, 1)]
+        )
         self.verdict(second["run_id"], origin="incomplete")
 
         shutil.rmtree(self.repo)
