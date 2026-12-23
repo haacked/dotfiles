@@ -1,6 +1,6 @@
 ---
 name: investigator
-description: "Investigates one operational hypothesis with production metrics, logs, dashboards, and PostHog product data (Grafana, Prometheus, PostHog Logs, the PostHog data warehouse). Use when observability data answers the question, not code, such as 'Did the Redis cache hit rate drop at 11:30 UTC?' or 'Did the p99 step-change line up with a deploy?'. Spawn one instance per hypothesis, in parallel. Read-only: do NOT use it to write any change, to read source code (use Explore), or to trace a code-level defect (use bug-root-cause-analyzer)."
+description: "Investigates one operational hypothesis with production metrics, logs, dashboards, and PostHog product data (Grafana, Prometheus, PostHog Logs, the PostHog data warehouse). Use when observability data answers the question, not code, such as 'Did the Redis cache hit rate drop at 11:30 UTC?' or 'Did the p99 step-change line up with a deploy?'. Spawn one instance per hypothesis, in parallel. Read-only. Do NOT use it to read source code (use Explore) or to trace a code-level defect (use bug-root-cause-analyzer)."
 model: sonnet
 color: blue
 mcpServers: [{"grafana": {"type": "http", "url": "https://grafana-mcp-prod-us.hedgehog-kitefin.ts.net/mcp"}}, {"grafana-eu": {"type": "http", "url": "https://grafana-mcp-prod-eu.hedgehog-kitefin.ts.net/mcp"}}]

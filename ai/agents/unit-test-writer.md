@@ -1,6 +1,6 @@
 ---
 name: unit-test-writer
-description: "Writes unit tests. Use it to write failing tests first for test-driven development, to cover existing or newly written code, to improve coverage, or to add a safety net before a refactor."
+description: "Writes unit tests. Use it to write failing tests first for test-driven development, to cover existing or newly written code, or to add a safety net before a refactor."
 model: inherit
 color: yellow
 ---
