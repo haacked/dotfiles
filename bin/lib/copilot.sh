@@ -43,6 +43,12 @@ COPILOT_REVIEWER="copilot-pull-request-reviewer[bot]"
 # array is also a jq literal, so the file's text sits inside the filter as is.
 COPILOT_LOGIN_JQ="(ascii_downcase as \$login | $(<"$_copilot_lib_dir/copilot-logins.json") | any(.[]; . == \$login))"
 
+# jq sub-filter: true when the piped-in author association is one that the
+# repository's owner granted. Any GitHub account can comment on a public repository's
+# PR, so every other value, a missing one included, is false. go's merge-gate.py
+# keeps the same list as TRUSTED_ASSOCIATIONS.
+TRUSTED_ASSOCIATION_JQ='IN("OWNER", "MEMBER", "COLLABORATOR")'
+
 # jq transform: GraphQL reviewThread nodes -> the inline-comment shape the rest of
 # the toolchain consumes. Keeps only unresolved threads, takes each thread's root
 # comment, and tags it with the author login and an is_bot flag so callers can
@@ -55,6 +61,10 @@ COPILOT_LOGIN_JQ="(ascii_downcase as \$login | $(<"$_copilot_lib_dir/copilot-log
 # on). OR'd with the Copilot login check so Copilot always counts as a bot even if
 # its author type ever changes. A human whose handle merely contains "copilot" is a
 # "User", so they stay on the human path.
+#
+# trusted says whether an unattended run may apply the fix that the comment asks for.
+# A GitHub App can comment only where a maintainer installed it. trusted ignores the
+# Copilot login fallback, because a login does not prove that a comment is a bot's.
 # Exposed as a constant so the unit test exercises the exact same program.
 UNRESOLVED_COMMENTS_JQ='
   [ .[]
@@ -68,7 +78,8 @@ UNRESOLVED_COMMENTS_JQ='
         body: $c.body,
         diff_hunk: $c.diffHunk,
         author: ($c.author.login // "unknown"),
-        is_bot: ((($c.author.__typename // "") == "Bot") or (($c.author.login // "") | '"$COPILOT_LOGIN_JQ"'))
+        is_bot: ((($c.author.__typename // "") == "Bot") or (($c.author.login // "") | '"$COPILOT_LOGIN_JQ"')),
+        trusted: ((($c.author.__typename // "") == "Bot") or ($c.authorAssociation | '"$TRUSTED_ASSOCIATION_JQ"'))
       }
   ]
 '
@@ -281,7 +292,7 @@ fetch_review_comments() {
 
 # Fetch every unresolved inline review comment on the PR, regardless of author
 # (Copilot, humans, other bots). Returns a JSON array of the root comment of each
-# unresolved thread: {id, path, line, body, diff_hunk, author, is_bot}.
+# unresolved thread: {id, path, line, body, diff_hunk, author, is_bot, trusted}.
 # Walks reviewThreads via GraphQL with pagination. Only the thread's first comment
 # is emitted; replies are context, not separate action items.
 fetch_unresolved_review_comments() {
@@ -303,6 +314,7 @@ fetch_unresolved_review_comments() {
                   body
                   diffHunk
                   author { login __typename }
+                  authorAssociation
                 }
               }
             }
