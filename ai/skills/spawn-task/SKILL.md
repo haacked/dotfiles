@@ -21,7 +21,7 @@ When this session runs under Switchboard (`SB_SESSION_ID` is set), the new sessi
 - `--plan`: ask the session to write a plan and wait for approval before it edits a file. `sb new` has no plan mode, so the request lives only in the prompt and nothing enforces it.
 - `--go`: start the session with `/go --unattended`, using the brief as its plan. The run opens the PR, marks it ready, and watches CI. It does not merge.
 
-Pass `--go` by default only when all of this holds: the task should end in a PR that changes code, the user named neither `--plan` nor another way to finish, you create the branch with `--branch` and no `--base`, and `gh repo view --json visibility`, run in the checkout you pass as `--repo`, reports `PRIVATE`. In every other case, including `--existing`, `--stack`, and a failed check, pass `--go` only when the user asked for `/go`, because the run pushes and marks the PR ready.
+Pass `--go` by default only when all of this holds: the task should end in a PR that changes code, the user named neither `--plan` nor another way to finish, you create the branch with `--branch` and no `--base`, and `gh repo view --json visibility`, run in the checkout you pass as `--repo`, reports `PRIVATE`. In every other case, including `--existing`, `--stack`, and a failed check, pass `--go` only when the user asked for `/go`, because the run pushes and marks the PR ready. A rerun with `--existing` that finishes a failed spawn keeps the first run's `--go` or `--plan`.
 
 Every new session starts in auto permission mode unless Switchboard's `autoMode` setting is false.
 
