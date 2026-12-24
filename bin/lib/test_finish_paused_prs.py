@@ -216,7 +216,7 @@ class FinishPausedPRsTest(unittest.TestCase):
     def picks(self, usage):
         board = FakeSwitchboard()
         options = script.parse_args([])
-        return [s["id"] for s in script.plan([board.add("a")], usage, [], NIGHT, options)[0]]
+        return [s["id"] for s in script.plan([board.add("a")], usage, {}, NIGHT, options)[0]]
 
     def test_starts_the_oldest_release_first_up_to_the_running_limit(self):
         for name, hours in (("newest", 1), ("oldest", 9), ("middle", 5)):
@@ -254,6 +254,59 @@ class FinishPausedPRsTest(unittest.TestCase):
         self.assertEqual(self.err.getvalue().count("Could not resume"), 2)
         self.assertIn("Skipped c (o/r#1): 2 sessions that this script started are running", output)
 
+    def test_a_failed_resume_takes_a_slot_only_when_the_session_may_have_started(self):
+        refused, timed_out = "the folder is gone", subprocess.TimeoutExpired("sb", script.RESUME_TIMEOUT)
+        ended = {"pause": None, "live": False}
+        live = {"pause": None, "live": True}
+        cases = [
+            ("refused, still paused", refused, {}, ["c"]),
+            ("refused, pause ended, needs you", refused, {**ended, "state": "needs_you"}, ["c"]),
+            ("refused, pause ended, checks run", refused, {**ended, "state": "waiting"}, ["c"]),
+            ("refused, pause ended, a wait", refused, {**ended, "state": "ready_for_review", "waits": [{}]}, ["c"]),
+            ("refused, already working", refused, {**live, "state": "working"}, []),
+            ("refused, already live, old state shows", refused, {**live, "state": "needs_you"}, []),
+            ("timed out, still paused", timed_out, {}, []),
+            ("timed out, old state shows", timed_out, {**ended, "state": "needs_you"}, []),
+            ("timed out, and it works", timed_out, {**live, "state": "working"}, []),
+        ]
+        for name, failure, after, expected in cases:
+            with self.subTest(name):
+                self.setUp()
+                for session_id in "abc":
+                    self.board.add(session_id)
+
+                def run(command, **kwargs):
+                    if command[1] == "resume" and command[2] in "ab":
+                        next(s for s in self.board.sessions if s["id"] == command[2]).update(after)
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return subprocess.CompletedProcess(command, 1, "", failure)
+                    return self.board.run(command, **kwargs)
+
+                with mock.patch.object(script.subprocess, "run", side_effect=run):
+                    self.run_script()
+                self.assertEqual(self.err.getvalue().count("Could not resume"), 2)
+                self.assertEqual(self.resumed(), expected)
+
+    def test_a_refused_attempt_takes_no_slot_in_a_later_run(self):
+        hour_ago = NIGHT - dt.timedelta(hours=1)
+        for live in (False, True):
+            session = {"id": "a", "state": "waiting", "live": live}
+            with self.subTest(live=live):
+                self.assertFalse(script.takes_slot(session, {("a", hour_ago): True}, NIGHT))
+                self.assertTrue(script.takes_slot(session, {("a", hour_ago): False}, NIGHT))
+
+    def test_a_refused_attempt_counts_once_toward_the_nightly_limit(self):
+        for name in "abcde":
+            self.board.add(name)
+        self.board.fail["resume"] = "the folder is gone"
+        self.run_script()
+        self.assertEqual(self.err.getvalue().count("Could not resume"), 4)
+
+    def test_the_script_stops_waiting_before_sb_gives_up(self):
+        sb_resume_timeout = 300
+        self.assertLess(script.RESUME_TIMEOUT, sb_resume_timeout)
+
     def test_which_sessions_take_a_slot(self):
         hour, day = dt.timedelta(hours=1), dt.timedelta(hours=25)
         cases = [
@@ -277,13 +330,13 @@ class FinishPausedPRsTest(unittest.TestCase):
         for extra, age, expected in cases:
             with self.subTest(extra=extra, age=age):
                 session = {"id": "a", **extra}
-                self.assertEqual(script.takes_slot(session, [("a", NIGHT - age)], NIGHT), expected)
-                self.assertFalse(script.takes_slot(session, [], NIGHT))
+                self.assertEqual(script.takes_slot(session, {("a", NIGHT - age): False}, NIGHT), expected)
+                self.assertFalse(script.takes_slot(session, {}, NIGHT))
 
     def test_the_latest_attempt_decides_whether_a_session_takes_a_slot(self):
         for state, latest in (("waiting", dt.timedelta(hours=1)), ("needs_you", dt.timedelta())):
             with self.subTest(state):
-                attempts = [("a", NIGHT - dt.timedelta(hours=25)), ("a", NIGHT - latest)]
+                attempts = {("a", NIGHT - dt.timedelta(hours=25)): False, ("a", NIGHT - latest): False}
                 self.assertTrue(script.takes_slot({"id": "a", "state": state}, attempts, NIGHT))
 
     def test_the_nightly_limit_spans_midnight_and_resets_the_next_evening(self):

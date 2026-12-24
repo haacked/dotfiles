@@ -37,8 +37,9 @@ RESUME_MESSAGE = "/go --unattended"
 
 STATE_DIR = Path.home() / ".local/state/finish-paused-prs"
 READ_TIMEOUT = 60
-# sb gives sbd up to 300 seconds, because a resume can recreate a worktree.
-RESUME_TIMEOUT = 330
+# A resume can recreate a worktree. sb exits nonzero after 300 seconds without an answer, and sbd can still
+# start the session then. This shorter limit keeps that case apart from a resume that sbd refused.
+RESUME_TIMEOUT = 298
 USAGE_MAX_AGE = dt.timedelta(hours=2)
 # A session can wait for a person for days. After this time, only a working session keeps its slot.
 RUNNING_MAX_AGE = dt.timedelta(hours=24)
@@ -52,10 +53,16 @@ class Failure(Exception):
     pass
 
 
+class NoAnswer(Failure):
+    pass
+
+
 def sb(*args, timeout=READ_TIMEOUT):
     try:
         result = subprocess.run(["sb", *args], capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired as error:
+        raise NoAnswer(f"sb {args[0]}: {error}") from error
+    except OSError as error:
         raise Failure(f"sb {args[0]}: {error}") from error
     if result.returncode != 0:
         raise Failure(f"sb {args[0]} exited {result.returncode}: {result.stderr.strip()}")
@@ -99,18 +106,20 @@ def night_of(time, hours):
 
 
 def read_attempts(path):
+    """Returns whether sbd refused the resume, for each session id and time of an attempt."""
     if not path.exists():
-        return []
+        return {}
     try:
         rows = [json.loads(line) for line in path.read_text().splitlines()]
-        return [(row["session"], dt.datetime.fromisoformat(row["time"])) for row in rows]
+        # The row of a refusal follows the row of its attempt and replaces it.
+        return {(row["session"], dt.datetime.fromisoformat(row["time"])): row.get("refused", False) for row in rows}
     except (ValueError, KeyError, TypeError) as error:
         raise Failure(f"cannot read {path}: {error!r}") from error
 
 
-def record_attempt(path, session_id, now):
+def record_attempt(path, session_id, now, refused=False):
     with path.open("a") as file:
-        file.write(json.dumps({"session": session_id, "time": now.isoformat()}) + "\n")
+        file.write(json.dumps({"session": session_id, "time": now.isoformat(), "refused": refused}) + "\n")
 
 
 def release_note(session):
@@ -190,6 +199,9 @@ def takes_slot(session, attempts, now):
     if not times:
         return False
     age = now - max(times)
+    if attempts[session["id"], max(times)]:
+        # A session that something else resumed first refuses the resume, and claude runs in it.
+        return age < START_GRACE and bool(session.get("live"))
     # sbd reports the state from before the resume until claude reads the message.
     if age < START_GRACE:
         return True
@@ -240,6 +252,8 @@ def finish(options, now, state_dir):
             sb("resume", session["id"], "--message", RESUME_MESSAGE, timeout=RESUME_TIMEOUT)
         except Failure as error:
             failed = True
+            if not isinstance(error, NoAnswer):
+                record_attempt(log, session["id"], now, refused=True)
             print(f"Could not resume {describe(session)}: {error}", file=sys.stderr)
             continue
         started += 1
