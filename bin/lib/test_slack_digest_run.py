@@ -359,6 +359,47 @@ class SlackDigestTest(unittest.TestCase):
                     read.append(self.claude.fetches[before])
                 self.assertEqual(read, [start, start, int(morning[1].timestamp() - script.OVERLAP)])
 
+    def test_the_first_read_after_a_long_break_is_searched_again_once(self):
+        back = [NOW + dt.timedelta(days=20, hours=n) for n in range(4)]
+        starts = [int(when.timestamp() - script.LONGEST_READ) for when in back[:2]]
+        # Each row lists the runs before the break, where 2 is an incomplete one. A catch-up that is not searched
+        # again leaves a saved start four days back, and a later run leaves one an hour back.
+        for before_break in ((0, 0), (0, 2), (2,), (2, 2)):
+            with self.subTest(before_break=before_break):
+                self.setUp()
+                for n, incomplete in enumerate(before_break):
+                    self.claude.short_fetches = incomplete
+                    self.run_at(NOW + dt.timedelta(hours=n))
+                read = []
+                for incomplete, when in zip((2, 2, 0, 0), back):
+                    self.claude.short_fetches = incomplete
+                    before = len(self.claude.fetches)
+                    self.run_at(when)
+                    read.append(self.claude.fetches[before])
+                self.assertEqual(read, [*starts, *(int(when.timestamp() - script.OVERLAP) for when in back[1:3])])
+
+    def test_one_incomplete_run_a_day_does_not_widen_the_catch_up(self):
+        days = [NOW + dt.timedelta(days=n) for n in range(4)]
+        for when in days:
+            self.claude.short_fetches = 2
+            self.run_at(when)
+        first, third = (int(when.timestamp() - script.CATCHUP) for when in (days[0], days[2]))
+        self.assertEqual(self.claude.fetches[::2], [first, first, third, third])
+
+    def test_one_incomplete_run_a_day_after_a_break_returns_to_a_four_day_catch_up(self):
+        for days_off in (13, 20):
+            with self.subTest(days_off=days_off):
+                self.setUp()
+                self.run_at(NOW)
+                windows = []
+                for n in range(6):
+                    when = NOW + dt.timedelta(days=days_off + n)
+                    self.claude.short_fetches = 2
+                    before = len(self.claude.fetches)
+                    self.run_at(when)
+                    windows.append(round((when.timestamp() - self.claude.fetches[before]) / 86400))
+                self.assertEqual(windows, [min(days_off, 14), 14, 4, 5, 4, 5])
+
     def test_a_search_that_is_never_read_in_full_does_not_widen_the_catch_up(self):
         for days in range(3):
             for hours in range(3):

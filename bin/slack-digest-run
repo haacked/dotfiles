@@ -520,11 +520,13 @@ def run(now, dry_run=False):
     state = load_state()
     today = f"{now:%Y-%m-%d}"
     catchup = state.get("catchup") != today
-    again = state.get("search_again_from")
-    since = state.get("read_until", now.timestamp()) - OVERLAP if again is None else again
+    read_until, again = state.get("read_until", now.timestamp()), state.get("search_again_from")
+    since = read_until - OVERLAP if again is None else again
     if catchup:
         since = min(since, now.timestamp() - CATCHUP)
     since = max(since, now.timestamp() - LONGEST_READ)
+    # A catch-up can start before the period that the last run left incomplete, or after a long break, past it.
+    is_second_read = again is not None and again <= since <= read_until
 
     messages, incomplete = fetch(since)
     if incomplete:
@@ -563,7 +565,7 @@ def run(now, dry_run=False):
         "read_until": now.timestamp(),
         # The next run searches an incomplete period again, but only once. A search with more results than
         # MAX_PAGES holds never completes, and the period would grow with every run.
-        "search_again_from": since if incomplete and (again is None or since < again) else None,
+        "search_again_from": since if incomplete and not is_second_read else None,
         "seen": recent(seen, now),
         "queued": recent(queued, now),
         "unsent": unsent,
