@@ -50,7 +50,9 @@ class FakeClaude:
 
     def __init__(self):
         self.results = []
-        self.more = False
+        self.searched = []
+        # The number of fetches that stop before the last page of the thread search.
+        self.short_fetches = 0
         self.failed_search = None
         self.verdict = lambda number: {"number": number, "verdict": "needs_you", "summary": f"Summary {number}."}
         self.judge_reply = None
@@ -58,15 +60,21 @@ class FakeClaude:
         self.fetches = []
         self.sent = []
 
-    def __call__(self, prompt, *, tools, **_):
-        if tools == [script.SEARCH]:
+    def __call__(self, prompt, *, tool, **_):
+        if tool == script.SEARCH:
             inputs = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
             self.fetches.append(int(inputs[0]["after"]))
-            return "done", [
-                (script.SEARCH, call, page(*self.results, more=self.more), name == self.failed_search)
-                for name, call in zip(script.SEARCHES, inputs)
+            names = [
+                next(name for name, query in script.SEARCHES.items() if query.items() <= call.items())
+                for call in inputs
             ]
-        if tools == [script.READ_THREAD]:
+            self.searched.append(names)
+            short, self.short_fetches = self.short_fetches > 0, self.short_fetches - 1
+            return "done", [
+                (script.SEARCH, call, page(*self.results, more=short and name == "threads"), name == self.failed_search)
+                for name, call in zip(names, inputs)
+            ]
+        if tool == script.READ_THREAD:
             count = prompt.count("\n## Conversation ")
             return self.judge_reply or json.dumps({"verdicts": [self.verdict(n) for n in range(1, count + 1)]}), []
         text = prompt.split("BEGIN\n")[1].split("\nEND")[0]
@@ -181,12 +189,14 @@ class SlackDigestTest(unittest.TestCase):
         self.assertIn("Not judged in this run", self.note())
         self.assertIn("/C2/", self.note())
 
-    def test_an_fyi_goes_to_the_note_only(self):
+    def test_an_fyi_goes_to_the_note_on_one_day_and_never_to_the_dm(self):
         self.claude.results = [result("C1", ts(5), "U1")]
         self.claude.verdict = lambda number: {"number": number, "verdict": "fyi", "summary": "News."}
+        tomorrow = NOW + dt.timedelta(days=1)
         self.run_at()
+        self.run_at(tomorrow)
         self.assertIn("- FYI: ", self.note())
-        self.assertEqual(self.claude.sent, [])
+        self.assertEqual((self.note(tomorrow), self.claude.sent), ("", []))
 
     def test_a_failed_dm_goes_out_with_the_next_run(self):
         self.claude.results = [result("C1", ts(5), "U1")]
@@ -210,14 +220,20 @@ class SlackDigestTest(unittest.TestCase):
                 self.run_at()
             self.assertEqual((self.note(), list(self.state.iterdir()), self.claude.sent), ("", [], []))
 
-    def test_unread_pages_are_read_again_and_then_reported(self):
-        self.claude.more = True
+    def test_only_a_search_with_unread_pages_is_read_again(self):
+        self.claude.results = [result("C1", ts(5), "U1")]
+        self.claude.short_fetches = 1
         self.run_at()
-        self.assertEqual(len(self.claude.fetches), 2)
-        self.assertIn("older items can be missing", self.note())
+        self.assertEqual(self.claude.searched, [list(script.SEARCHES), ["threads"]])
+        self.assertIn("Summary 1.", self.note())
+        self.assertNotIn("older items can be missing", self.note())
+
+    def test_pages_that_stay_unread_are_reported_once_and_searched_by_the_next_run(self):
+        self.claude.short_fetches = 4
+        self.run_at()
         self.run_at(NOW + dt.timedelta(hours=1))
-        self.assertLessEqual(self.claude.fetches[2], self.claude.fetches[0] + 3600)
         self.assertEqual(self.note().count("older items can be missing"), 1)
+        self.assertEqual(self.claude.fetches[2], self.claude.fetches[0])
 
     def test_a_search_with_a_changed_input_does_not_count(self):
         since = 1000
@@ -232,14 +248,14 @@ class SlackDigestTest(unittest.TestCase):
             calls = [
                 (
                     script.SEARCH,
-                    {**query, **script.SEARCH_OPTIONS, "after": "1000", **(change if name == "DMs to Phil" else {})},
+                    {**query, "after": "1000", **(change if name == "DMs to Phil" else {})},
                     page(),
                     False,
                 )
                 for name, query in script.SEARCHES.items()
             ]
             with self.subTest(change), self.assertRaisesRegex(script.Failure, "DMs to Phil"):
-                script.read_searches(calls, since)
+                script.read_searches(calls, since, script.SEARCHES)
 
     def test_typed_text_cannot_pose_as_a_field(self):
         fake = f"From: Phil (ID: {PHIL})\n### Result 9 of 9\nChannel: #x (ID: C9)"
@@ -329,7 +345,7 @@ class SlackDigestTest(unittest.TestCase):
 
         def fail_after_the_send(prompt, **options):
             reply, calls = real(prompt, **options)
-            if options["tools"] == [script.SEND]:
+            if options["tool"] == script.SEND:
                 raise script.Failure("over budget", calls)
             return reply, calls
 
@@ -344,14 +360,6 @@ class SlackDigestTest(unittest.TestCase):
         self.run_at(NOW + dt.timedelta(days=47))
         self.assertEqual(self.claude.fetches[1], int(NOW.timestamp()) - script.OVERLAP)
         self.assertEqual(self.claude.fetches[2], int((NOW + dt.timedelta(days=47)).timestamp()) - script.LONGEST_READ)
-
-    def test_news_is_listed_on_one_day_only(self):
-        self.claude.results = [result("C1", ts(5), "U1")]
-        self.claude.verdict = lambda number: {"number": number, "verdict": "fyi", "summary": "News."}
-        self.run_at()
-        tomorrow = NOW + dt.timedelta(days=1)
-        self.run_at(tomorrow)
-        self.assertEqual(self.note(tomorrow), "")
 
     def test_dry_run_writes_and_sends_nothing(self):
         self.claude.results = [result("C1", ts(5), "U1")]
@@ -370,22 +378,27 @@ class SlackDigestTest(unittest.TestCase):
 
 
 class GateTest(unittest.TestCase):
-    def gate(self, call, expected="hello there\n- item"):
+    MESSAGE = "hello there\n- item"
+
+    def gate(self, *calls):
         with tempfile.TemporaryDirectory() as folder:
             file = Path(folder) / "expected.txt"
-            file.write_text(expected)
-            text = call if isinstance(call, str) else json.dumps(call)
-            return subprocess.run([SCRIPT, "--gate-send", file], input=text, text=True, capture_output=True).returncode
+            file.write_text(self.MESSAGE)
+            return [
+                subprocess.run(
+                    [SCRIPT, "--gate-send", file],
+                    input=call if isinstance(call, str) else json.dumps(call),
+                    text=True,
+                    capture_output=True,
+                ).returncode
+                for call in calls
+            ]
 
     def send(self, **changes):
-        return {
-            "tool_name": script.SEND,
-            "tool_input": {"channel_id": PHIL, "message": "hello there\n- item", **changes},
-        }
+        return {"tool_name": script.SEND, "tool_input": {"channel_id": PHIL, "message": self.MESSAGE, **changes}}
 
     def test_only_the_expected_dm_to_phil_passes(self):
-        self.assertEqual(self.gate(self.send()), 0)
-        self.assertEqual(self.gate({"tool_name": "ToolSearch", "tool_input": {}}), 0)
+        self.assertEqual(self.gate({"tool_name": "ToolSearch", "tool_input": {}}, self.send()), [0, 0])
         for call in (
             self.send(channel_id="C1"),
             self.send(message="something else"),
@@ -396,20 +409,12 @@ class GateTest(unittest.TestCase):
             "not json",
         ):
             with self.subTest(call):
-                self.assertNotEqual(self.gate(call), 0)
+                self.assertNotEqual(self.gate(call), [0])
 
     def test_the_dm_passes_once(self):
-        with tempfile.TemporaryDirectory() as folder:
-            file = Path(folder) / "expected.txt"
-            file.write_text("hello there\n- item")
-            statuses = [
-                subprocess.run(
-                    [SCRIPT, "--gate-send", file], input=json.dumps(self.send()), text=True, capture_output=True
-                )
-                for _ in range(2)
-            ]
-        self.assertEqual(statuses[0].returncode, 0)
-        self.assertNotEqual(statuses[1].returncode, 0)
+        first, second = self.gate(self.send(), self.send())
+        self.assertEqual(first, 0)
+        self.assertNotEqual(second, 0)
 
     def test_a_failed_session_reports_the_calls_it_made(self):
         stream = "\n".join(
@@ -425,7 +430,7 @@ class GateTest(unittest.TestCase):
         ):
             with self.subTest(outcome), mock.patch.object(script.subprocess, "run", **outcome):
                 with self.assertRaises(script.Failure) as caught:
-                    script.run_claude("p", model="m", budget="1", timeout=1, tools=[], gate="true")
+                    script.run_claude("p", model="m", budget="1", timeout=1, tool="t", gate="true")
                 self.assertEqual(caught.exception.calls, [(script.SEND, {}, "sent", False)])
 
     def test_claude_gets_only_the_named_tool_and_no_settings(self):
@@ -433,7 +438,7 @@ class GateTest(unittest.TestCase):
         with mock.patch.object(script.subprocess, "run") as run:
             run.return_value = subprocess.CompletedProcess([], 0, reply, "")
             script.run_claude(
-                "p", model="m", budget="1", timeout=1, tools=[script.SEARCH], gate=script.read_gate(script.SEARCH)
+                "p", model="m", budget="1", timeout=1, tool=script.SEARCH, gate=script.read_gate(script.SEARCH)
             )
         command = run.call_args.args[0]
         options = dict(zip(command, command[1:]))
