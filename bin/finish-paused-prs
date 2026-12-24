@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""finish-paused-prs: resume paused Switchboard sessions that you released, and let /go finish their PRs.
+
+To release a paused session, add the note "finish" to it in the Switchboard app. The script
+resumes the session with `/go --unattended`, which gets the PR ready to merge and does not merge it.
+
+Run it every hour as a Switchboard script loop. The loop's shell does not have ~/.dotfiles/bin on its
+PATH, and two slow resumes can pass the default timeout of 10 minutes:
+
+  sb schedule <session> --every 1h --timeout 15m --script '~/.dotfiles/bin/finish-paused-prs'
+
+Outside --hours it does nothing. --dry-run ignores the hours, resumes nothing, and prints what a run
+would do and why it skips each released session.
+
+A note counts only when you wrote it in the app after the current pause began. sbd records a note
+that `sb note` adds as Claude's, from your own terminal too. Each session gets one attempt a night.
+The oldest release goes first. A session is skipped when its account's weekly usage is at the limit
+or cannot be read. The weekly usage is the limit for all models, not the one for a single model.
+A session is also skipped while its account's 5-hour limit is used up.
+A session that holds queued messages is skipped, because one of them can tell Claude to merge.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+RELEASE_NOTE = "finish"
+# --unattended also makes /go ignore a `merge-pr: true` that an earlier run saved in its state file.
+RESUME_MESSAGE = "/go --unattended"
+
+STATE_DIR = Path.home() / ".local/state/finish-paused-prs"
+READ_TIMEOUT = 60
+# A resume can recreate a worktree. sb exits nonzero after 300 seconds without an answer, and sbd can still
+# start the session then. This shorter limit keeps that case apart from a resume that sbd refused.
+RESUME_TIMEOUT = 298
+USAGE_MAX_AGE = dt.timedelta(hours=2)
+# A session can wait for a person for days. After this time, only a working session keeps its slot.
+RUNNING_MAX_AGE = dt.timedelta(hours=24)
+START_GRACE = dt.timedelta(minutes=5)
+STOPPED_STATES = {"needs_you", "ready_to_merge", "done", "stale"}
+# Switchboard also gives these states to a session whose waits continue.
+IDLE_STATES = {"ready_for_review", "can_continue"}
+
+
+class Failure(Exception):
+    pass
+
+
+class NoAnswer(Failure):
+    pass
+
+
+def sb(*args, timeout=READ_TIMEOUT):
+    try:
+        result = subprocess.run(["sb", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise NoAnswer(f"sb {args[0]}: {error}") from error
+    except OSError as error:
+        raise Failure(f"sb {args[0]}: {error}") from error
+    if result.returncode != 0:
+        raise Failure(f"sb {args[0]} exited {result.returncode}: {result.stderr.strip()}")
+    return result.stdout
+
+
+def sb_list(*args):
+    try:
+        rows = json.loads(sb(*args, "--json"))
+    except json.JSONDecodeError as error:
+        raise Failure(f"sb {args[0]} printed no JSON: {error}") from error
+    if not isinstance(rows, list):
+        raise Failure(f"sb {args[0]} printed no list")
+    return rows
+
+
+def from_ms(value):
+    return dt.datetime.fromtimestamp(value / 1000)
+
+
+def parse_hours(text):
+    try:
+        start, end = (int(part) for part in text.split("-"))
+    except ValueError:
+        raise argparse.ArgumentTypeError("give two hours, such as 18-5") from None
+    if not (0 <= start <= 23 and 0 <= end <= 23) or start == end:
+        raise argparse.ArgumentTypeError("give two different hours from 0 to 23, such as 18-5")
+    return start, end
+
+
+def in_hours(now, hours):
+    start, end = hours
+    if start < end:
+        return start <= now.hour < end
+    return now.hour >= start or now.hour < end
+
+
+def night_of(time, hours):
+    """The date on which the night that `time` falls in began."""
+    return (time - dt.timedelta(hours=hours[1])).date()
+
+
+def read_attempts(path):
+    """Returns whether sbd refused the resume, for each session id and time of an attempt."""
+    if not path.exists():
+        return {}
+    try:
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        # The row of a refusal follows the row of its attempt and replaces it.
+        return {(row["session"], dt.datetime.fromisoformat(row["time"])): row.get("refused", False) for row in rows}
+    except (ValueError, KeyError, TypeError) as error:
+        raise Failure(f"cannot read {path}: {error!r}") from error
+
+
+def record_attempt(path, session_id, now, refused=False):
+    with path.open("a") as file:
+        file.write(json.dumps({"session": session_id, "time": now.isoformat(), "refused": refused}) + "\n")
+
+
+def release_note(session):
+    pause = session.get("pause")
+    if not pause:
+        return None
+    notes = [
+        note
+        for note in session.get("notes") or []
+        if note["by"] == "you"
+        and (note.get("kind") or "note") == "note"
+        and note["text"].strip().lower() == RELEASE_NOTE
+        and note["t"] >= pause["since"]
+    ]
+    return min(notes, key=lambda note: note["t"], default=None)
+
+
+def is_used(limit, percent, now):
+    resets = limit.get("resetsAt")
+    # The reading can be older than the reset.
+    return limit["percent"] >= percent and (resets is None or from_ms(resets) > now)
+
+
+def quota_problem(session, usage, now, max_percent):
+    account = session.get("account")
+    if not account:
+        return "its account is unknown"
+    folder = os.path.realpath(account)
+    row = next((r for r in usage if r.get("folder") and os.path.realpath(r["folder"]) == folder), {})
+    name = row.get("name", account)
+    limit = next((item for item in row.get("limits") or [] if item["kind"] == "weekly_all"), None)
+    if limit is None or not row.get("checked"):
+        return f"the weekly usage of account {name} is unknown"
+    if now - from_ms(row["checked"]) > USAGE_MAX_AGE:
+        return f"the weekly usage of account {name} is out of date"
+    if is_used(limit, max_percent, now):
+        return f"account {name} has used {limit['percent']}% of its week"
+    if any(item["kind"] == "session" and is_used(item, 100, now) for item in row["limits"]):
+        return f"account {name} has used its 5-hour limit"
+    return None
+
+
+def problem(session, usage, attempted, now, max_percent):
+    if session.get("agent") != "claude":
+        return "it is not a Claude session"
+    if session.get("host"):
+        return "it runs on a remote host"
+    if session.get("markedDone"):
+        return "it is marked done"
+    if session.get("permissionMode") != "auto":
+        return "it is not in auto mode"
+    if session.get("openPrompt") or session.get("cards"):
+        return "it waits for your answer to a prompt"
+    if session.get("heldMessages"):
+        return "queued messages would follow /go, so read them and resume it yourself"
+    if (session.get("pr") or {}).get("state") != "OPEN":
+        return "it has no open PR"
+    if session["id"] in attempted:
+        return "it was already tried tonight"
+    return quota_problem(session, usage, now, max_percent)
+
+
+def is_running(session):
+    """A state that the script does not know counts as running."""
+    if session.get("pause") or session.get("markedDone"):
+        return False
+    # An hour after the turn ends, Switchboard shows the PR's state even while background work runs.
+    if session.get("backgroundJobs") or session.get("subagents"):
+        return True
+    if session["state"] in IDLE_STATES:
+        return bool(session.get("waits"))
+    return session["state"] not in STOPPED_STATES
+
+
+def takes_slot(session, attempts, now):
+    times = [time for session_id, time in attempts if session_id == session["id"]]
+    if not times:
+        return False
+    age = now - max(times)
+    if attempts[session["id"], max(times)]:
+        # A session that something else resumed first refuses the resume, and claude runs in it.
+        return age < START_GRACE and bool(session.get("live"))
+    # sbd reports the state from before the resume until claude reads the message.
+    if age < START_GRACE:
+        return True
+    return is_running(session) and (session["state"] == "working" or age < RUNNING_MAX_AGE)
+
+
+def plan(sessions, usage, attempts, now, options):
+    """Returns the sessions to resume, in order, and a line for each released session that it skips."""
+    night = night_of(now, options.hours)
+    attempted = [session_id for session_id, time in attempts if night_of(time, options.hours) == night]
+    running = sum(takes_slot(session, attempts, now) for session in sessions)
+
+    released = [(note["t"], session) for session in sessions if (note := release_note(session))]
+    picks, skips = [], []
+    for _, session in sorted(released, key=lambda pair: pair[0]):
+        reason = problem(session, usage, attempted, now, options.max_weekly_percent)
+        if reason is None and running + len(picks) >= options.max_running:
+            reason = f"{options.max_running} sessions that this script started are running"
+        if reason is None and len(attempted) + len(picks) >= options.max_per_night:
+            reason = f"{options.max_per_night} sessions were started tonight"
+        if reason is None:
+            picks.append(session)
+        else:
+            skips.append(f"Skipped {describe(session)}: {reason}")
+    return picks, skips
+
+
+def describe(session):
+    pr = session.get("pr")
+    return f"{session['name']} ({pr['repo']}#{pr['number']})" if pr else session["name"]
+
+
+def finish(options, now, state_dir):
+    """Resumes the released sessions and returns the exit status."""
+    log = state_dir / "attempts.jsonl"
+    failed = False
+    started = 0
+    usage = sb_list("usage")
+    while True:
+        # Each pass reads the sessions again, so a session that you resumed or paused meanwhile gets no /go.
+        picks, skips = plan(sb_list("ls"), usage, read_attempts(log), now, options)
+        if options.dry_run or not picks:
+            break
+        session = picks[0]
+        # A resume that times out can still have started the session, so the attempt counts before it runs.
+        record_attempt(log, session["id"], now)
+        try:
+            sb("resume", session["id"], "--message", RESUME_MESSAGE, timeout=RESUME_TIMEOUT)
+        except Failure as error:
+            failed = True
+            if not isinstance(error, NoAnswer):
+                record_attempt(log, session["id"], now, refused=True)
+            print(f"Could not resume {describe(session)}: {error}", file=sys.stderr)
+            continue
+        started += 1
+        print(f"Resumed {describe(session)}")
+        try:
+            sb("note", session["id"], "--rm", release_note(session)["id"])
+        except Failure as error:
+            print(f"Could not remove the release note of {describe(session)}: {error}", file=sys.stderr)
+
+    for line in skips:
+        print(line)
+    for session in picks:
+        print(f"Would resume {describe(session)}")
+    # Switchboard shows a run's last line in its Loops view.
+    print(f"{'Would start' if options.dry_run else 'Started'} {len(picks) + started}, skipped {len(skips)}")
+    return 1 if failed else 0
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dry-run", action="store_true", help="print what a run would do, at any hour")
+    parser.add_argument("--hours", type=parse_hours, default="18-5", metavar="START-END",
+                        help="local hours in which it resumes sessions (default: %(default)s)")
+    parser.add_argument("--max-running", type=int, default=2, metavar="N",
+                        help="most sessions started by this script that run at once (default: %(default)s)")
+    parser.add_argument("--max-per-night", type=int, default=4, metavar="N",
+                        help="most resumes to try in a night, failed ones included (default: %(default)s)")
+    parser.add_argument("--max-weekly-percent", type=int, default=80, metavar="N",
+                        help="skip an account that has used this much of its week (default: %(default)s)")
+    return parser.parse_args(argv)
+
+
+def main(argv=None, now=None, state_dir=STATE_DIR):
+    options = parse_args(argv)
+    now = now or dt.datetime.now()
+    if not options.dry_run and not in_hours(now, options.hours):
+        print("Outside the hours, so nothing ran")
+        return 0
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with (state_dir / "lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another run is in progress")
+            return 0
+        try:
+            return finish(options, now, state_dir)
+        except Failure as error:
+            print(error, file=sys.stderr)
+            return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
