@@ -1,5 +1,5 @@
 #!/bin/sh
-# PreToolUse hook for bin/daily-brief-run.
+# PreToolUse hook for bin/daily-brief-run and bin/slack-digest-run.
 #
 # Usage: daily-brief-tool-gate.sh <allowed-tool>...
 #
@@ -14,5 +14,5 @@ if [ -n "$tool" ]; then
     [ "$tool" = "$allowed" ] && exit 0
   done
 fi
-echo "The daily brief may call only $*; ${tool:-an unnamed tool} is blocked." >&2
+echo "This session may call only $*; ${tool:-an unnamed tool} is blocked." >&2
 exit 2

@@ -172,6 +172,12 @@ The `daily-brief` LaunchAgent runs at 05:30. It reads Gmail through the claude.a
 | [`daily-brief-run`](bin/daily-brief-run) | Write today's brief. A failed run keeps any earlier note for the day, and a second good run replaces it. `--scheduled` skips work hours. |
 | [`daily-brief-service.sh`](bin/daily-brief-service.sh) | Manage the `daily-brief` macOS LaunchAgent (install, start, stop, logs, run). |
 
+#### Slack digest
+
+| Script | Purpose |
+| ------ | ------- |
+| [`slack-digest-run`](bin/slack-digest-run) | List the DMs, mentions, and threads that still need you in `PostHog/Slack Digests/Slack Digest YYYY-MM-DD.md` in the notes vault, and send yourself a DM when something new does. Run it every hour as a Switchboard script loop with the command `~/.dotfiles/bin/slack-digest-run` and a 30m timeout. It acts on weekdays from 08:00 to 17:59. The first run of a day covers at least the last 4 days, and later runs cover what is new. A conversation where you wrote last is left out, even when you still owe an answer there. Tick an item to keep it out of later digests until someone writes again. The sessions that read Slack can call only the Slack read tools, and the one that sends can send only the digest, only to you. `--dry-run` prints the digest and writes and sends nothing. |
+
 ### Shell, git, and OS configuration
 
 | Path | What's in it |
