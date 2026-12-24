@@ -2,6 +2,7 @@
 
 import contextlib
 import datetime as dt
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
@@ -59,8 +60,12 @@ class FakeClaude:
         self.send_fails = False
         self.fetches = []
         self.sent = []
+        self.prompts = {}
+        self.gates = {}
+        self.send_gate = None
 
-    def __call__(self, prompt, *, tool, **_):
+    def __call__(self, prompt, *, tool, gate, **_):
+        self.prompts[tool], self.gates[tool] = prompt, gate
         if tool == script.SEARCH:
             inputs = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
             self.fetches.append(int(inputs[0]["after"]))
@@ -78,6 +83,12 @@ class FakeClaude:
             count = prompt.count("\n## Conversation ")
             return self.judge_reply or json.dumps({"verdicts": [self.verdict(n) for n in range(1, count + 1)]}), []
         text = prompt.split("BEGIN\n")[1].split("\nEND")[0]
+        call = {"tool_name": tool, "tool_input": {"channel_id": PHIL, "message": text}}
+        # The expected file is gone after the session, so the gate runs here.
+        self.send_gate = [
+            subprocess.run(["sh", "-c", gate], input=given, text=True, capture_output=True).returncode
+            for given in ("not json", json.dumps(call))
+        ]
         if not self.send_fails:
             self.sent.append(text)
         return "done", [(script.SEND, {}, "", self.send_fails)]
@@ -111,6 +122,25 @@ class SlackDigestTest(unittest.TestCase):
         self.assertIn(f"- [ ] [#team]({link}) **Name U1:** Summary 1.", self.note())
         self.assertEqual(len(self.claude.sent), 1)
         self.assertIn(link, self.claude.sent[0])
+        self.assertIn('"hello"', self.claude.prompts[script.READ_THREAD])
+        self.assertEqual(self.claude.send_gate, [2, 0])
+        for tool in (script.SEARCH, script.READ_THREAD):
+            self.assertEqual(self.claude.gates[tool], script.read_gate(tool))
+
+    def test_slack_text_is_cleaned_in_the_note_and_the_dm(self):
+        self.claude.results = [
+            result("C1", ts(5), "U1", label="#t<!channel>").replace("Name U1", "[x](https://evil.example)")
+        ]
+        self.claude.verdict = lambda number: {
+            "number": number,
+            "verdict": "needs_you",
+            "summary": "<!channel> https://evil.example",
+        }
+        self.run_at()
+        for text in (self.note(), self.claude.sent[0]):
+            self.assertIn("/C1/", text)
+            self.assertNotIn("evil", text)
+            self.assertNotIn("<!", text)
 
     def test_first_run_of_a_day_reads_four_days_and_later_runs_read_from_the_last_run(self):
         later = NOW + dt.timedelta(hours=1)
@@ -135,6 +165,20 @@ class SlackDigestTest(unittest.TestCase):
         tomorrow = NOW + dt.timedelta(days=1)
         self.run_at(tomorrow)
         self.assertEqual(self.note(tomorrow).count("- [ ]"), 1)
+        self.assertEqual(len(self.claude.sent), 1)
+
+    def test_a_verdict_that_changes_to_needs_you_sends_one_dm(self):
+        for verdict in ("fyi", "skip"):
+            with self.subTest(verdict):
+                self.setUp()
+                self.claude.results = [result("C1", ts(5), "U1")]
+                needs_you = self.claude.verdict
+                self.claude.verdict = lambda number: {"number": number, "verdict": verdict, "summary": "x"}
+                self.run_at()
+                self.claude.verdict = needs_you
+                for days in (1, 2):
+                    self.run_at(NOW + dt.timedelta(days=days))
+                self.assertEqual(len(self.claude.sent), 1)
 
     def test_a_skipped_conversation_is_not_judged_again_the_same_day(self):
         self.claude.results = [result("C1", ts(5), "U1")]
@@ -188,6 +232,7 @@ class SlackDigestTest(unittest.TestCase):
         self.run_at()
         self.assertIn("Not judged in this run", self.note())
         self.assertIn("/C2/", self.note())
+        self.assertEqual(len(self.claude.sent), 1)
 
     def test_an_fyi_goes_to_the_note_on_one_day_and_never_to_the_dm(self):
         self.claude.results = [result("C1", ts(5), "U1")]
@@ -226,13 +271,46 @@ class SlackDigestTest(unittest.TestCase):
         self.run_at()
         self.assertEqual(self.claude.searched, [list(script.SEARCHES), ["threads"]])
         self.assertIn("Summary 1.", self.note())
-        self.assertNotIn("older items can be missing", self.note())
+        self.assertNotIn("items can be missing", self.note())
+
+    def test_the_second_read_adds_to_the_first(self):
+        question = result("C1", ts(9), "U1", thread=ts(60))
+        answer = result("C1", ts(5), PHIL, thread=ts(60))
+        for name, second, listed in (("an answer", [answer], False), ("nothing", [], True)):
+            with self.subTest(second_read=name):
+                self.setUp()
+                self.claude.results, self.claude.short_fetches = [question], 1
+                real = self.claude
+
+                def second_read_differs(prompt, **options):
+                    if options["tool"] == script.SEARCH and real.fetches:
+                        real.results = second
+                    return real(prompt, **options)
+
+                with mock.patch.object(script, "run_claude", second_read_differs):
+                    self.run_at()
+                self.assertEqual(len(real.fetches), 2)
+                self.assertEqual("/C1/" in self.note(), listed)
+
+    def test_every_page_of_a_search_counts(self):
+        query = {**script.SEARCHES["threads"], "after": "1000"}
+        first = (script.SEARCH, query, page(result("C1", ts(9), "U1"), more=True), False)
+        last = (script.SEARCH, {**query, "cursor": "x"}, page(result("C2", ts(5), "U1")), False)
+        rejected = (script.SEARCH, query, json.dumps({"results": "## New format"}), False)
+        for name, calls, channels, incomplete in (
+            ("all pages", [first, last], {"C1", "C2"}, []),
+            ("a rejected page", [rejected, last], {"C2"}, ["threads"]),
+            ("a rejected page that a retry read", [rejected, first, last], {"C1", "C2"}, []),
+        ):
+            with self.subTest(name):
+                messages, unread = script.read_searches(calls, 1000, ["threads"])
+                self.assertEqual(({channel for channel, _ in messages}, unread), (channels, incomplete))
 
     def test_pages_that_stay_unread_are_reported_once_and_searched_by_the_next_run(self):
         self.claude.short_fetches = 4
         self.run_at()
         self.run_at(NOW + dt.timedelta(hours=1))
-        self.assertEqual(self.note().count("older items can be missing"), 1)
+        self.assertEqual(self.note().count("items can be missing"), 1)
         self.assertEqual(self.claude.fetches[2], self.claude.fetches[0])
 
     def test_a_search_with_a_changed_input_does_not_count(self):
@@ -338,6 +416,8 @@ class SlackDigestTest(unittest.TestCase):
             self.run_at()
         self.run_at()
         self.assertEqual((len(self.claude.sent), self.note().count("- [ ]")), (1, 1))
+        self.run_at(NOW + dt.timedelta(days=1))
+        self.assertEqual(len(self.claude.sent), 1)
 
     def test_a_dm_that_went_out_before_the_session_failed_is_not_sent_again(self):
         self.claude.results = [result("C1", ts(5), "U1")]
@@ -370,6 +450,21 @@ class SlackDigestTest(unittest.TestCase):
         text = script.dm_text(["x" * 900] * 9)
         self.assertLess(len(text), 5000)
         self.assertTrue(text.endswith("- 5 more in today's Slack Digest note"), text[-60:])
+
+    def test_main_reports_a_failed_run_and_skips_an_overlapping_one(self):
+        with (
+            mock.patch.object(script.sys, "argv", ["slack-digest-run", "--now"]),
+            mock.patch.object(script.os, "umask"),
+            mock.patch.object(script, "run", side_effect=script.Failure("no")) as run,
+            contextlib.redirect_stderr(io.StringIO()) as errors,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(script.main(), 1)
+            self.assertIn("no", errors.getvalue())
+            with (self.state / "lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(script.main(), 0)
+            self.assertEqual(run.call_count, 1)
 
     def test_work_hours(self):
         for day, hour, expected in ((23, 7, False), (23, 8, True), (23, 17, True), (23, 18, False), (26, 9, False)):
@@ -422,6 +517,13 @@ class GateTest(unittest.TestCase):
             for block in (
                 {"type": "tool_use", "id": "1", "name": script.SEND, "input": {}},
                 {"type": "tool_result", "tool_use_id": "1", "content": "sent"},
+                {"type": "tool_use", "id": "2", "name": script.SEND, "input": {}},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "2",
+                    "content": [{"type": "text", "text": "blocked"}],
+                    "is_error": True,
+                },
             )
         )
         for outcome in (
@@ -431,14 +533,16 @@ class GateTest(unittest.TestCase):
             with self.subTest(outcome), mock.patch.object(script.subprocess, "run", **outcome):
                 with self.assertRaises(script.Failure) as caught:
                     script.run_claude("p", model="m", budget="1", timeout=1, tool="t", gate="true")
-                self.assertEqual(caught.exception.calls, [(script.SEND, {}, "sent", False)])
+                self.assertEqual(
+                    caught.exception.calls, [(script.SEND, {}, "sent", False), (script.SEND, {}, "blocked", True)]
+                )
 
     def test_claude_gets_only_the_named_tool_and_no_settings(self):
         reply = json.dumps({"type": "result", "result": "done"})
         with mock.patch.object(script.subprocess, "run") as run:
             run.return_value = subprocess.CompletedProcess([], 0, reply, "")
             script.run_claude(
-                "p", model="m", budget="1", timeout=1, tool=script.SEARCH, gate=script.read_gate(script.SEARCH)
+                "private", model="m", budget="1", timeout=1, tool=script.SEARCH, gate=script.read_gate(script.SEARCH)
             )
         command = run.call_args.args[0]
         options = dict(zip(command, command[1:]))
@@ -447,6 +551,11 @@ class GateTest(unittest.TestCase):
         self.assertEqual(options["--permission-mode"], "dontAsk")
         self.assertEqual(options["--setting-sources"], "")
         self.assertIn("--no-session-persistence", command)
+        self.assertNotIn("private", command)
+        self.assertEqual(run.call_args.kwargs["input"], "private")
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(script.CONFIG_DIR))
+        self.assertEqual(env["MCP_CONNECTION_NONBLOCKING"], "0")
         gate = json.loads(options["--settings"])["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         for tool, status in ((script.SEARCH, 0), (script.SEND, 2), ("Bash", 2)):
             done = subprocess.run(

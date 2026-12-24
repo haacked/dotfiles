@@ -62,7 +62,7 @@ SEND_SESSION = {"model": "haiku", "budget": "0.50", "timeout": 180}
 DM_LIMIT = 4000
 SUMMARY_LIMIT = 300
 TEXT_LIMIT = 1500
-UNREAD_LINE = "Slack had more results than this run read, so older items can be missing"
+INCOMPLETE_LINE = "This run could not read all of the Slack results, so items can be missing"
 
 DIRECT, CHANNELS = "im,mpim", "public_channel,private_channel"
 SEARCHES = {
@@ -143,14 +143,15 @@ def run_claude(prompt, *, model, budget, timeout, tool, gate):
         "claude", "--print", "--verbose", "--output-format", "stream-json", "--no-session-persistence",
         "--setting-sources", "", "--settings", json.dumps(settings), "--permission-mode", "dontAsk",
         "--tools", "ToolSearch", "--allowedTools", tool,
-        "--model", model, "--max-budget-usd", budget, "--", prompt,
+        "--model", model, "--max-budget-usd", budget,
     ]  # fmt: skip
     # Without MCP_CONNECTION_NONBLOCKING=0 the first request goes out before the Slack connector connects.
     env = {**os.environ, "CLAUDE_CONFIG_DIR": str(CONFIG_DIR), "MCP_CONNECTION_NONBLOCKING": "0"}
     try:
+        # The prompt holds private messages, and every local process can read an argument list.
         # The state folder has no CLAUDE.md to load.
         done = subprocess.run(
-            command, cwd=STATE_DIR, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout
+            command, cwd=STATE_DIR, env=env, input=prompt, capture_output=True, text=True, timeout=timeout
         )
     except subprocess.TimeoutExpired as error:
         output = error.stdout or ""
@@ -222,8 +223,8 @@ def parse_search(text):
 
 
 def read_searches(calls, since, searches):
-    """Returns the messages that the named searches found, and the searches with unread pages."""
-    messages, unread = {}, {}
+    """Returns the messages that the named searches found, and the searches that were not read in full."""
+    messages, has_more, rejected = {}, {}, set()
     for name, call, text, failed in calls:
         if name != SEARCH or failed:
             continue
@@ -231,13 +232,19 @@ def read_searches(calls, since, searches):
         query = {field: value for field, value in call.items() if field not in ("after", "cursor", "limit", "sort")}
         search = next((key for key in searches if SEARCHES[key] == query), None)
         page = parse_search(text)
-        if search is None or page is None or not covers(call.get("after"), since):
+        if search is None or not covers(call.get("after"), since):
             continue
-        found, unread[search] = page
+        if page is None:
+            rejected.add((search, call.get("cursor")))
+            continue
+        # A retry of the same page can succeed.
+        rejected.discard((search, call.get("cursor")))
+        found, has_more[search] = page
         messages.update({(message.channel, message.ts): message for message in found})
-    if missing := [search for search in searches if search not in unread]:
+    if missing := [search for search in searches if search not in has_more]:
         raise Failure(f"these Slack searches did not succeed: {', '.join(missing)}")
-    return messages, [search for search, more in unread.items() if more]
+    incomplete = {search for search, _ in rejected} | {search for search, more in has_more.items() if more}
+    return messages, [search for search in searches if search in incomplete]
 
 
 def covers(after, since):
@@ -390,11 +397,11 @@ def read_gate(tool):
     return f"{shlex.quote(str(SCRIPT.parent / 'lib/daily-brief-tool-gate.sh'))} ToolSearch {tool} || exit 2"
 
 
-def note_section(items, unread, now):
+def note_section(items, incomplete, now):
     lines = [f"- [ ] {item.line}" for item in items if item.needs_you]
     lines += [f"- FYI: {item.line}" for item in items if not item.needs_you]
-    if unread:
-        lines.append(f"- {UNREAD_LINE}: {', '.join(unread)}.")
+    if incomplete:
+        lines.append(f"- {INCOMPLETE_LINE}: {', '.join(incomplete)}.")
     return f"\n## {now:%H:%M}\n\n" + "\n".join(lines) + "\n" if lines else ""
 
 
@@ -478,6 +485,36 @@ def save_state(state):
     temporary.replace(path)
 
 
+def is_new(message, *, seen, ticked, listed, catchup):
+    """Returns whether this run judges the conversation that ends with the message."""
+    return (
+        not is_ticked(message, ticked)
+        and (message.channel, message.ts, message.thread) not in listed
+        and (catchup or message.ts > seen.get(message.key, ""))
+    )
+
+
+def pending_dms(state, items, messages, ticked):
+    """Returns the items that still need a DM, and the ts of the last message queued for one, by conversation."""
+    unsent, queued = {}, dict(state.get("queued", {}))
+    for saved in state.get("unsent", []):
+        message = Message(**saved["message"])
+        if not is_ticked(message, ticked) and not is_answered(message, messages):
+            unsent[message.key] = saved
+    for item in items:
+        key = item.message.key
+        # A catch-up lists old items in the note again. "seen" cannot tell which had a DM, because it also
+        # holds conversations that were judged fyi or skip.
+        if item.needs_you and (key in unsent or item.message.ts > queued.get(key, "")):
+            unsent[key] = {"message": item.message._replace(text="")._asdict(), "line": item.line}
+            queued[key] = item.message.ts
+    return list(unsent.values()), queued
+
+
+def recent(times, now):
+    return {key: ts for key, ts in times.items() if float(ts) > now.timestamp() - 30 * 24 * 3600}
+
+
 def run(now, dry_run=False):
     state = load_state()
     today = f"{now:%Y-%m-%d}"
@@ -487,11 +524,11 @@ def run(now, dry_run=False):
         since = min(since, now.timestamp() - CATCHUP)
     since = max(since, now.timestamp() - LONGEST_READ)
 
-    messages, unread = fetch(since)
-    if unread:
+    messages, incomplete = fetch(since)
+    if incomplete:
         # With pages missing, a conversation that Phil answered can look open.
-        echo(f"Some pages were not read ({', '.join(unread)}); reading again")
-        more, unread = fetch(since, unread)
+        echo(f"Some pages were not read ({', '.join(incomplete)}); reading again")
+        more, incomplete = fetch(since, incomplete)
         messages |= more
     seen, ticked = state.get("seen", {}), ticked_items()
     path = NOTE_DIR / f"Slack Digest {today}.md"
@@ -500,41 +537,32 @@ def run(now, dry_run=False):
     conversations = [
         conversation
         for conversation in open_conversations(messages)
-        for last in [conversation[-1]]
-        if not is_ticked(last, ticked)
-        and (last.channel, last.ts, last.thread) not in listed
-        and (catchup or last.ts > seen.get(last.key, ""))
+        if is_new(conversation[-1], seen=seen, ticked=ticked, listed=listed, catchup=catchup)
     ]
     items = judge(conversations, now) if conversations else []
     # A catch-up repeats what still needs Phil. It does not repeat news.
     items = [item for item in items if item.needs_you or item.message.ts > seen.get(item.message.key, "")]
-    section = note_section(items, [] if UNREAD_LINE in note else unread, now)
+    section = note_section(items, [] if INCOMPLETE_LINE in note else incomplete, now)
 
-    unsent = {}
-    for saved in state.get("unsent", []):
-        message = Message(**saved["message"])
-        if not is_ticked(message, ticked) and not is_answered(message, messages):
-            unsent[message.key] = saved
-    for item in items:
-        if item.needs_you:
-            unsent[item.message.key] = {"message": item.message._replace(text="")._asdict(), "line": item.line}
-    lines = [saved["line"] for saved in unsent.values()]
+    unsent, queued = pending_dms(state, items, messages, ticked)
+    lines = [saved["line"] for saved in unsent]
     if dry_run:
         print(section or "Nothing new.")
         print("\nDM:\n" + dm_text(lines) if lines else "\nNo DM.")
         return
 
     # An item in the note is not listed again, so its DM is saved first in case the run stops between the two.
-    save_state({**state, "unsent": list(unsent.values())})
+    save_state({**state, "unsent": unsent, "queued": queued})
     if section:
         append_note(path, section, now)
     seen.update({conversation[-1].key: conversation[-1].ts for conversation in conversations})
     state = {
         "catchup": today,
         # An incomplete read keeps the old start, so the next run searches the same period again.
-        "read_until": since + OVERLAP if unread else now.timestamp(),
-        "seen": {key: ts for key, ts in seen.items() if float(ts) > now.timestamp() - 30 * 24 * 3600},
-        "unsent": list(unsent.values()),
+        "read_until": since + OVERLAP if incomplete else now.timestamp(),
+        "seen": recent(seen, now),
+        "queued": recent(queued, now),
+        "unsent": unsent,
     }
     save_state(state)
     echo(f"Listed {len(items)} items in {path}" if items else "Nothing new")
