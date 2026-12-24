@@ -130,9 +130,9 @@ def quota_problem(session, usage, now, max_percent):
     if not account:
         return "its account is unknown"
     folder = os.path.realpath(account)
-    row = next((r for r in usage if r.get("folder") and os.path.realpath(r["folder"]) == folder), None)
-    name = row["name"] if row else account
-    limit = next((item for item in (row or {}).get("limits") or [] if item["kind"] == "weekly_all"), None)
+    row = next((r for r in usage if r.get("folder") and os.path.realpath(r["folder"]) == folder), {})
+    name = row.get("name", account)
+    limit = next((item for item in row.get("limits") or [] if item["kind"] == "weekly_all"), None)
     if limit is None or not row.get("checked"):
         return f"the weekly usage of account {name} is unknown"
     if now - from_ms(row["checked"]) > USAGE_MAX_AGE:
@@ -175,10 +175,11 @@ def takes_slot(session, attempts, now):
     times = [time for session_id, time in attempts if session_id == session["id"]]
     if not times:
         return False
+    age = now - max(times)
     # sbd reports the state from before the resume until claude reads the message.
-    if now - max(times) < START_GRACE:
+    if age < START_GRACE:
         return True
-    return is_running(session) and (session["state"] == "working" or now - max(times) < RUNNING_MAX_AGE)
+    return is_running(session) and (session["state"] == "working" or age < RUNNING_MAX_AGE)
 
 
 def plan(sessions, usage, attempts, now, options):
