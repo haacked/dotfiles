@@ -128,6 +128,12 @@ def release_note(session):
     return min(notes, key=lambda note: note["t"], default=None)
 
 
+def is_used(limit, percent, now):
+    resets = limit.get("resetsAt")
+    # The reading can be older than the reset.
+    return limit["percent"] >= percent and (resets is None or from_ms(resets) > now)
+
+
 def quota_problem(session, usage, now, max_percent):
     account = session.get("account")
     if not account:
@@ -140,13 +146,10 @@ def quota_problem(session, usage, now, max_percent):
         return f"the weekly usage of account {name} is unknown"
     if now - from_ms(row["checked"]) > USAGE_MAX_AGE:
         return f"the weekly usage of account {name} is out of date"
-    if limit["percent"] >= max_percent:
+    if is_used(limit, max_percent, now):
         return f"account {name} has used {limit['percent']}% of its week"
-    for item in row["limits"]:
-        resets = item.get("resetsAt")
-        # The reading can be older than the reset.
-        if item["kind"] == "session" and item["percent"] >= 100 and (resets is None or from_ms(resets) > now):
-            return f"account {name} has used its 5-hour limit"
+    if any(item["kind"] == "session" and is_used(item, 100, now) for item in row["limits"]):
+        return f"account {name} has used its 5-hour limit"
     return None
 
 

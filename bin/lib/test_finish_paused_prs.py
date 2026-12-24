@@ -113,7 +113,7 @@ class FinishPausedPRsTest(unittest.TestCase):
         return [session_id for session_id, _ in self.board.resumed]
 
     def test_resumes_a_released_session_without_letting_go_merge(self):
-        other = {**note("check the docs"), "id": "n0"}
+        other = note("check the docs", id="n0")
         session = self.board.add("a", [other, note()])
         output = self.run_script()
         self.assertEqual(self.board.resumed, [("a", "/go --unattended")])
@@ -167,8 +167,13 @@ class FinishPausedPRsTest(unittest.TestCase):
         account = FakeSwitchboard.account
         no_check = account()
         del no_check["checked"]
+        before_reset, after_reset = account(percent=80), account(percent=80)
+        before_reset["limits"][0]["resetsAt"] = ms(NIGHT + dt.timedelta(hours=1))
+        after_reset["limits"][0]["resetsAt"] = ms(NIGHT - dt.timedelta(hours=1))
         cases = {
             "at the limit": (account(percent=80), []),
+            "at the limit before the reset": (before_reset, []),
+            "at the limit in a reading from before the reset": (after_reset, ["a"]),
             "below the limit": (account(percent=79), ["a"]),
             "old reading": (account(checked=NIGHT - dt.timedelta(hours=3)), []),
             "no reading time": (no_check, []),
@@ -202,14 +207,11 @@ class FinishPausedPRsTest(unittest.TestCase):
         ]
         for args, expected in cases:
             with self.subTest(args):
-                board = FakeSwitchboard()
+                self.setUp()
                 for name in "abc":
-                    board.add(name)
-                state_dir = self.state_dir / "-".join(args)
-                with mock.patch.object(script.subprocess, "run", side_effect=board.run):
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        script.main(args, now=NIGHT, state_dir=state_dir)
-                self.assertEqual([session_id for session_id, _ in board.resumed], expected)
+                    self.board.add(name)
+                self.run_script(*args)
+                self.assertEqual(self.resumed(), expected)
 
     def picks(self, usage):
         board = FakeSwitchboard()
