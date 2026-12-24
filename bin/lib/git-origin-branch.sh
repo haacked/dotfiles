@@ -41,3 +41,20 @@ origin_default_branch() {
         refs/remotes/origin/?*) printf '%s\n' "${target#refs/remotes/origin/}" ;;
     esac
 }
+
+# fetch_if_missing <sha> <branch> -> fetches origin's <branch> when <sha> is not
+# in the local repo. It fails when <sha> is still missing afterward.
+fetch_if_missing() {
+    git cat-file -e "$1^{commit}" 2>/dev/null ||
+        git fetch --quiet origin "refs/heads/$2" 2>/dev/null || true
+    git cat-file -e "$1^{commit}" 2>/dev/null
+}
+
+# origin_tip <branch> -> prints the sha of origin's <branch>, and nothing when
+# origin has no such branch. It fails when origin can't be read. The ref name
+# is compared because ls-remote also lists refs that end with the same path.
+origin_tip() {
+    local lines
+    lines=$(git ls-remote origin "refs/heads/$1" 2>/dev/null) || return 1
+    awk -v ref="refs/heads/$1" '$2 == ref { print $1 }' <<<"$lines"
+}

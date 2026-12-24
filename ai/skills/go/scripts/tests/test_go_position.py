@@ -38,6 +38,7 @@ def done_entries(**changes):
         "final-simplify": H,
         "correctness-review": H,
         "correctness-fix-review": H,
+        "sync-branch": H,
         "ci-started": H,
         "veria": H,
         "test-plan": f"{H} passed",
@@ -63,7 +64,7 @@ def entries_before(key, **changes):
     return {name: value for name, value in done_entries(**changes).items() if name in kept or name.replace("-", "_") in changes}
 
 
-def facts(entries=None, header=None, dirty=False, review=None, correctness=None, subject="Some commit", parents=None, ancestor=False, state=True):
+def facts(entries=None, header=None, dirty=False, review=None, correctness=None, subject="Some commit", parents=None, ancestor=False, state=True, rewrote=False):
     return {
         "state": {"header": {"branch": "feature", "plan": "brief", **(header or {})}, "entries": done_entries() if entries is None else entries} if state else None,
         "branch": "feature",
@@ -73,6 +74,7 @@ def facts(entries=None, header=None, dirty=False, review=None, correctness=None,
         "head_subject": subject,
         "head_parents": [PARENT] if parents is None else parents,
         "ci_started_is_ancestor": ancestor,
+        "sync_rewrote": rewrote,
         "review": review or {"phase": "pending"},
         "correctness": correctness or {"phase": "pending"},
     }
@@ -463,6 +465,26 @@ class PositionTest(unittest.TestCase):
         self.assert_next(data, "CI")
 
     VERIA_OUTCOMES = ("clean", "fixed", "timed-out", "not-started", "unchecked")
+
+    def test_sync_branch_runs_once_between_the_fix_review_and_ci(self):
+        self.assert_next(facts(entries_before("sync-branch")), "Sync branch")
+        self.assert_next(facts(entries_before("ci-started")), "CI")
+        self.assert_next(facts(entries_before("ci-started", sync_branch="skipped (stacked)")), "CI")
+        self.assert_next(facts(entries_before("ci-started", sync_branch=O)), "CI")
+
+    def test_sync_branch_is_done_in_a_state_file_that_already_reached_ci(self):
+        self.assert_next(facts(entries_before("veria", sync_branch=None, ci_started=O)), "CI")
+
+    def test_after_correctness_fix_review_returns_sync_branch(self):
+        self.assert_next(facts(entries_before("sync-branch")), "Sync branch", after="correctness-fix-review")
+
+    def test_sync_branch_rewrite_without_bookkeeping_resumes_in_the_step(self):
+        stale = {"review_code": O, "correctness_review": O, "correctness_fix_review": O}
+        header = {"active-stage": "sync-branch"}
+        self.assert_next(facts(entries_before("sync-branch", **stale), header, rewrote=True), "Sync branch", "finish-or-undo")
+        self.assert_next(facts(entries_before("sync-branch", **stale), header), "Review")
+        self.assert_next(facts(entries_before("sync-branch", **stale), rewrote=True), "Review")
+        self.assert_next(facts(entries_before("ci-started", correctness_review=O), header, rewrote=True), "Correctness review")
 
     def test_veria_skipped_or_at_head_with_any_outcome_completes(self):
         for value in ("skipped", *(f"{H} {outcome}" for outcome in self.VERIA_OUTCOMES)):
@@ -1015,6 +1037,31 @@ class EndToEndTest(unittest.TestCase):
         self.write_state(entries, header=["active-stage: veria-review", "next-action: address-veria"])
         code, result = self.run_script()
         self.assertEqual((code, result["next"], result["substep"]), (0, "Veria review", "bookkeeping"), result)
+
+    def test_sync_branch_rewrite_is_read_from_git(self):
+        self.git("checkout", "-qb", "rewritten", self.old)
+        self.addCleanup(self.git, "branch", "-qD", "rewritten")
+        self.addCleanup(self.git, "checkout", "-qf", "feature")
+        self.commit("two again")
+        entries = {"implement": "done", "simplify-commit": self.head[:7], "pr": "7", "reviewhog-requested": "skipped"}
+        for sync_from, expected in ((f"{self.head} origin/main", ("Sync branch", "finish-or-undo")), (f"{self.old} origin/main", ("Review", None)), ("f" * 40, ("Review", None)), ("junk", ("Review", None))):
+            with self.subTest(sync_from=sync_from):
+                self.write_state(entries, branch="rewritten", header=["active-stage: sync-branch", f"sync-from: {sync_from}"])
+                code, result = self.run_script()
+                self.assertEqual((code, result["next"], result["substep"]), (0, *expected), result)
+
+    def test_rebase_in_progress_exits_1(self):
+        marker = self.repo / ".git/rebase-merge"
+        marker.mkdir()
+        self.addCleanup(marker.rmdir)
+        self.git("checkout", "-q", "--detach")
+        self.addCleanup(self.git, "checkout", "-q", "feature")
+        for stage in ("sync-branch", "review-code"):
+            with self.subTest(stage=stage):
+                self.write_state({"implement": "done"}, header=[f"active-stage: {stage}"])
+                code, result = self.run_script()
+                self.assertEqual(code, 1)
+                self.assertIn("git rebase --abort", result["error"])
 
     def test_after_veria_review_is_accepted(self):
         self.write_state({key: value for key, value in self.done().items() if key != "test-plan"})
