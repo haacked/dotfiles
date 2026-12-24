@@ -46,6 +46,10 @@ def page(*results, more=False):
     )
 
 
+def judge_as(verdict, summary):
+    return lambda number: {"number": number, "verdict": verdict, "summary": summary}
+
+
 class FakeClaude:
     """Answers the fetch, judge, and send calls that the script makes."""
 
@@ -62,6 +66,8 @@ class FakeClaude:
         self.sent = []
         self.prompts = {}
         self.gates = {}
+        # Each check starts Python twice, so only the test of the gate turns it on.
+        self.check_send_gate = False
         self.send_gate = None
 
     def __call__(self, prompt, *, tool, gate, **_):
@@ -83,12 +89,13 @@ class FakeClaude:
             count = prompt.count("\n## Conversation ")
             return self.judge_reply or json.dumps({"verdicts": [self.verdict(n) for n in range(1, count + 1)]}), []
         text = prompt.split("BEGIN\n")[1].split("\nEND")[0]
-        call = {"tool_name": tool, "tool_input": {"channel_id": PHIL, "message": text}}
-        # The expected file is gone after the session, so the gate runs here.
-        self.send_gate = [
-            subprocess.run(["sh", "-c", gate], input=given, text=True, capture_output=True).returncode
-            for given in ("not json", json.dumps(call))
-        ]
+        if self.check_send_gate:
+            call = {"tool_name": tool, "tool_input": {"channel_id": PHIL, "message": text}}
+            # The expected file is gone after the session, so the gate runs here.
+            self.send_gate = [
+                subprocess.run(["sh", "-c", gate], input=given, text=True, capture_output=True).returncode
+                for given in ("not json", json.dumps(call))
+            ]
         if not self.send_fails:
             self.sent.append(text)
         return "done", [(script.SEND, {}, "", self.send_fails)]
@@ -117,6 +124,7 @@ class SlackDigestTest(unittest.TestCase):
 
     def test_new_item_goes_to_the_note_and_the_dm(self):
         self.claude.results = [result("C1", ts(5), "U1", thread=ts(60))]
+        self.claude.check_send_gate = True
         self.run_at()
         link = f"https://posthog.slack.com/archives/C1/p{ts(5).replace('.', '')}?thread_ts={ts(60)}&cid=C1"
         self.assertIn(f"- [ ] [#team]({link}) **Name U1:** Summary 1.", self.note())
@@ -131,11 +139,7 @@ class SlackDigestTest(unittest.TestCase):
         self.claude.results = [
             result("C1", ts(5), "U1", label="#t<!channel>").replace("Name U1", "[x](https://evil.example)")
         ]
-        self.claude.verdict = lambda number: {
-            "number": number,
-            "verdict": "needs_you",
-            "summary": "<!channel> https://evil.example",
-        }
+        self.claude.verdict = judge_as("needs_you", "<!channel> https://evil.example")
         self.run_at()
         for text in (self.note(), self.claude.sent[0]):
             self.assertIn("/C1/", text)
@@ -173,7 +177,7 @@ class SlackDigestTest(unittest.TestCase):
                 self.setUp()
                 self.claude.results = [result("C1", ts(5), "U1")]
                 needs_you = self.claude.verdict
-                self.claude.verdict = lambda number: {"number": number, "verdict": verdict, "summary": "x"}
+                self.claude.verdict = judge_as(verdict, "x")
                 self.run_at()
                 self.claude.verdict = needs_you
                 for days in (1, 2):
@@ -182,7 +186,7 @@ class SlackDigestTest(unittest.TestCase):
 
     def test_a_skipped_conversation_is_not_judged_again_the_same_day(self):
         self.claude.results = [result("C1", ts(5), "U1")]
-        self.claude.verdict = lambda number: {"number": number, "verdict": "skip", "summary": "Thanks."}
+        self.claude.verdict = judge_as("skip", "Thanks.")
         self.run_at()
         self.claude.judge_reply = "the judge must not run"
         self.run_at(NOW + dt.timedelta(hours=1))
@@ -236,7 +240,7 @@ class SlackDigestTest(unittest.TestCase):
 
     def test_an_fyi_goes_to_the_note_on_one_day_and_never_to_the_dm(self):
         self.claude.results = [result("C1", ts(5), "U1")]
-        self.claude.verdict = lambda number: {"number": number, "verdict": "fyi", "summary": "News."}
+        self.claude.verdict = judge_as("fyi", "News.")
         tomorrow = NOW + dt.timedelta(days=1)
         self.run_at()
         self.run_at(tomorrow)
@@ -397,7 +401,7 @@ class SlackDigestTest(unittest.TestCase):
         with self.assertRaises(script.Failure):
             self.run_at()
         self.claude.send_fails = False
-        self.claude.verdict = lambda number: {"number": number, "verdict": "needs_you", "summary": "New words."}
+        self.claude.verdict = judge_as("needs_you", "New words.")
         self.run_at(NOW + dt.timedelta(days=1))
         self.assertEqual(len(self.claude.sent), 1)
         self.assertIn("1 item needs you", self.claude.sent[0])

@@ -243,8 +243,8 @@ def read_searches(calls, since, searches):
         messages.update({(message.channel, message.ts): message for message in found})
     if missing := [search for search in searches if search not in has_more]:
         raise Failure(f"these Slack searches did not succeed: {', '.join(missing)}")
-    incomplete = {search for search, _ in rejected} | {search for search, more in has_more.items() if more}
-    return messages, [search for search in searches if search in incomplete]
+    unparsed = {search for search, _ in rejected}
+    return messages, [search for search in searches if has_more[search] or search in unparsed]
 
 
 def covers(after, since):
