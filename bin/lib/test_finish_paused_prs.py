@@ -37,6 +37,7 @@ class FakeSwitchboard:
         self.usage = [self.account()]
         self.resumed = []
         self.fail = {}
+        self.timeouts = {}
         self.state_after_resume = "working"
 
     @staticmethod
@@ -67,8 +68,9 @@ class FakeSwitchboard:
         self.sessions.append(session)
         return session
 
-    def run(self, command, **_):
+    def run(self, command, timeout=None, **_):
         name, *args = command[1:]
+        self.timeouts[name] = timeout
         if name in self.fail:
             failure = self.fail[name]
             if isinstance(failure, Exception):
@@ -111,10 +113,12 @@ class FinishPausedPRsTest(unittest.TestCase):
         return [session_id for session_id, _ in self.board.resumed]
 
     def test_resumes_a_released_session_without_letting_go_merge(self):
-        session = self.board.add("a")
+        other = {**note("check the docs"), "id": "n0"}
+        session = self.board.add("a", [other, note()])
         output = self.run_script()
         self.assertEqual(self.board.resumed, [("a", "/go --unattended")])
-        self.assertEqual(session["notes"], [])
+        self.assertEqual(self.board.timeouts["resume"], script.RESUME_TIMEOUT)
+        self.assertEqual(session["notes"], [other])
         self.assertEqual(self.status, 0)
         self.assertEqual(output.splitlines()[-1], "Started 1, skipped 0")
 
@@ -174,6 +178,39 @@ class FinishPausedPRsTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.picks([row]), expected)
 
+    def test_skips_an_account_until_its_five_hour_limit_resets(self):
+        hour = dt.timedelta(hours=1)
+        cases = [
+            ({"percent": 100, "resetsAt": ms(NIGHT + hour)}, []),
+            ({"percent": 100}, []),
+            ({"percent": 100, "resetsAt": ms(NIGHT - hour)}, ["a"]),
+            ({"percent": 99, "resetsAt": ms(NIGHT + hour)}, ["a"]),
+        ]
+        for limit, expected in cases:
+            with self.subTest(limit):
+                row = FakeSwitchboard.account()
+                row["limits"].insert(0, {"kind": "session", **limit})
+                self.assertEqual(self.picks([row]), expected)
+
+    def test_each_limit_flag_replaces_its_default(self):
+        cases = [
+            (["--max-running", "1"], ["a"]),
+            (["--max-running", "3"], ["a", "b", "c"]),
+            (["--max-per-night", "1"], ["a"]),
+            (["--max-weekly-percent", "10"], []),
+            (["--hours", "9-17"], []),
+        ]
+        for args, expected in cases:
+            with self.subTest(args):
+                board = FakeSwitchboard()
+                for name in "abc":
+                    board.add(name)
+                state_dir = self.state_dir / "-".join(args)
+                with mock.patch.object(script.subprocess, "run", side_effect=board.run):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        script.main(args, now=NIGHT, state_dir=state_dir)
+                self.assertEqual([session_id for session_id, _ in board.resumed], expected)
+
     def picks(self, usage):
         board = FakeSwitchboard()
         options = script.parse_args([])
@@ -184,7 +221,7 @@ class FinishPausedPRsTest(unittest.TestCase):
             self.board.add(name, [note(time=NIGHT - dt.timedelta(hours=hours))])
         output = self.run_script()
         self.assertEqual(self.resumed(), ["oldest", "middle"])
-        self.assertIn("Skipped newest (o/r#1): 2 sessions are running", output)
+        self.assertIn("Skipped newest (o/r#1): 2 sessions that this script started are running", output)
 
     def test_a_later_run_counts_the_sessions_that_still_run(self):
         for name in "abc":
@@ -213,7 +250,7 @@ class FinishPausedPRsTest(unittest.TestCase):
         self.board.fail["resume"] = subprocess.TimeoutExpired("sb", 330)
         output = self.run_script()
         self.assertEqual(self.err.getvalue().count("Could not resume"), 2)
-        self.assertIn("Skipped c (o/r#1): 2 sessions are running", output)
+        self.assertIn("Skipped c (o/r#1): 2 sessions that this script started are running", output)
 
     def test_which_sessions_take_a_slot(self):
         hour, day = dt.timedelta(hours=1), dt.timedelta(hours=25)
@@ -224,18 +261,28 @@ class FinishPausedPRsTest(unittest.TestCase):
             ({"state": "waiting"}, day, False),
             ({"state": "a new state"}, hour, True),
             ({"state": "needs_you"}, hour, False),
+            ({"state": "needs_you", "backgroundJobs": 1}, hour, True),
+            ({"state": "needs_you", "backgroundJobs": 1}, day, False),
+            ({"state": "ready_to_merge", "subagents": 1}, hour, True),
             ({"state": "ready_for_review", "waits": []}, hour, False),
             ({"state": "ready_for_review", "waits": [{}]}, hour, True),
             ({"state": "ready_for_review", "backgroundJobs": 1}, hour, True),
             ({"state": "can_continue"}, hour, False),
             ({"state": "can_continue", "subagents": 1}, hour, True),
-            ({"state": "working", "pause": {}, "markedDone": True}, hour, False),
+            ({"state": "working", "pause": {"since": 0}}, hour, False),
+            ({"state": "working", "markedDone": True}, hour, False),
         ]
         for extra, age, expected in cases:
             with self.subTest(extra=extra, age=age):
                 session = {"id": "a", **extra}
                 self.assertEqual(script.takes_slot(session, [("a", NIGHT - age)], NIGHT), expected)
                 self.assertFalse(script.takes_slot(session, [], NIGHT))
+
+    def test_the_latest_attempt_decides_whether_a_session_takes_a_slot(self):
+        for state, latest in (("waiting", dt.timedelta(hours=1)), ("needs_you", dt.timedelta())):
+            with self.subTest(state):
+                attempts = [("a", NIGHT - dt.timedelta(hours=25)), ("a", NIGHT - latest)]
+                self.assertTrue(script.takes_slot({"id": "a", "state": state}, attempts, NIGHT))
 
     def test_the_nightly_limit_spans_midnight_and_resets_the_next_evening(self):
         for name in "abcdef":

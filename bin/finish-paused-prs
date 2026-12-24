@@ -4,16 +4,19 @@
 To release a paused session, add the note "finish" to it in the Switchboard app. The script
 resumes the session with `/go --unattended`, which gets the PR ready to merge and does not merge it.
 
-Usage: finish-paused-prs [--dry-run] [--hours 18-5] [--max-running 2] [--max-per-night 4]
-                         [--max-weekly-percent 80]
+Run it every hour as a Switchboard script loop. The loop's shell does not have ~/.dotfiles/bin on its
+PATH, and two slow resumes can pass the default timeout of 10 minutes:
 
-Run it every hour as a Switchboard script loop. Outside --hours it does nothing. --dry-run ignores
-the hours, resumes nothing, and prints what a run would do and why it skips each released session.
+  sb schedule <session> --every 1h --timeout 15m --script '~/.dotfiles/bin/finish-paused-prs'
+
+Outside --hours it does nothing. --dry-run ignores the hours, resumes nothing, and prints what a run
+would do and why it skips each released session.
 
 A note counts only when you wrote it in the app after the current pause began. sbd records a note
 that `sb note` adds as Claude's, from your own terminal too. Each session gets one attempt a night.
 The oldest release goes first. A session is skipped when its account's weekly usage is at the limit
 or cannot be read. The weekly usage is the limit for all models, not the one for a single model.
+A session is also skipped while its account's 5-hour limit is used up.
 A session that holds queued messages is skipped, because one of them can tell Claude to merge.
 """
 
@@ -41,7 +44,7 @@ USAGE_MAX_AGE = dt.timedelta(hours=2)
 RUNNING_MAX_AGE = dt.timedelta(hours=24)
 START_GRACE = dt.timedelta(minutes=5)
 STOPPED_STATES = {"needs_you", "ready_to_merge", "done", "stale"}
-# Switchboard also gives these states to a session whose waits or background work continue.
+# Switchboard also gives these states to a session whose waits continue.
 IDLE_STATES = {"ready_for_review", "can_continue"}
 
 
@@ -139,6 +142,11 @@ def quota_problem(session, usage, now, max_percent):
         return f"the weekly usage of account {name} is out of date"
     if limit["percent"] >= max_percent:
         return f"account {name} has used {limit['percent']}% of its week"
+    for item in row["limits"]:
+        resets = item.get("resetsAt")
+        # The reading can be older than the reset.
+        if item["kind"] == "session" and item["percent"] >= 100 and (resets is None or from_ms(resets) > now):
+            return f"account {name} has used its 5-hour limit"
     return None
 
 
@@ -164,11 +172,14 @@ def problem(session, usage, attempted, now, max_percent):
 
 def is_running(session):
     """A state that the script does not know counts as running."""
-    if session.get("pause") or session.get("markedDone") or session["state"] in STOPPED_STATES:
+    if session.get("pause") or session.get("markedDone"):
         return False
+    # An hour after the turn ends, Switchboard shows the PR's state even while background work runs.
+    if session.get("backgroundJobs") or session.get("subagents"):
+        return True
     if session["state"] in IDLE_STATES:
-        return any(session.get(key) for key in ("waits", "backgroundJobs", "subagents"))
-    return True
+        return bool(session.get("waits"))
+    return session["state"] not in STOPPED_STATES
 
 
 def takes_slot(session, attempts, now):
@@ -193,7 +204,7 @@ def plan(sessions, usage, attempts, now, options):
     for _, session in sorted(released, key=lambda pair: pair[0]):
         reason = problem(session, usage, attempted, now, options.max_weekly_percent)
         if reason is None and running + len(picks) >= options.max_running:
-            reason = f"{options.max_running} sessions are running"
+            reason = f"{options.max_running} sessions that this script started are running"
         if reason is None and len(attempted) + len(picks) >= options.max_per_night:
             reason = f"{options.max_per_night} sessions were started tonight"
         if reason is None:
@@ -246,11 +257,15 @@ def finish(options, now, state_dir):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--hours", type=parse_hours, default=(18, 5), metavar="START-END")
-    parser.add_argument("--max-running", type=int, default=2, metavar="N")
-    parser.add_argument("--max-per-night", type=int, default=4, metavar="N")
-    parser.add_argument("--max-weekly-percent", type=int, default=80, metavar="N")
+    parser.add_argument("--dry-run", action="store_true", help="print what a run would do, at any hour")
+    parser.add_argument("--hours", type=parse_hours, default="18-5", metavar="START-END",
+                        help="local hours in which it resumes sessions (default: %(default)s)")
+    parser.add_argument("--max-running", type=int, default=2, metavar="N",
+                        help="most sessions started by this script that run at once (default: %(default)s)")
+    parser.add_argument("--max-per-night", type=int, default=4, metavar="N",
+                        help="most resumes to try in a night, failed ones included (default: %(default)s)")
+    parser.add_argument("--max-weekly-percent", type=int, default=80, metavar="N",
+                        help="skip an account that has used this much of its week (default: %(default)s)")
     return parser.parse_args(argv)
 
 
