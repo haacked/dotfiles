@@ -88,7 +88,7 @@ uninstall_claude_config() {
 
     echo ""
     success "Claude configuration uninstalled successfully!"
-    info "Note: MCP servers, permissions, skill overrides, autoDreamEnabled, and inline hooks are not removed by uninstall"
+    info "Note: MCP servers, permissions, skill overrides, and inline hooks are not removed by uninstall"
 }
 
 # Parse command line options
@@ -115,7 +115,7 @@ show_help() {
     echo "  --agents-only       Install only agent files"
     echo "  --skills-only       Install only skills"
     echo "  --mcp-only          Install only MCP servers"
-    echo "  --hooks-only        Install only Claude Code hooks and the auto-dream setting"
+    echo "  --hooks-only        Install only Claude Code hooks"
     echo "  --permissions-only  Install only tool permissions"
     echo "  --no-claude-md, --no-instructions"
     echo "                      Skip the global instructions file"
@@ -125,7 +125,7 @@ show_help() {
     echo "  --no-agents         Skip agent files installation"
     echo "  --no-skills         Skip skills installation"
     echo "  --no-mcp            Skip MCP servers installation"
-    echo "  --no-hooks          Skip Claude Code hooks and the auto-dream setting"
+    echo "  --no-hooks          Skip Claude Code hooks installation"
     echo "  --no-permissions    Skip tool permissions configuration"
     echo "  -h, --help          Show this help message"
     echo ""
@@ -553,12 +553,6 @@ EOF
     # idempotent (jq deep-merge + `unique` on arrays), so re-running is safe.
     if merge_json_settings "$SETTINGS_FILE" "$HOOKS_CONFIG" "hooks"; then
         success "Configured Claude Code hooks"
-    fi
-
-    # A machine opts out with an explicit false. Set the key only when it is missing.
-    if ! jq -e 'has("autoDreamEnabled")' "$SETTINGS_FILE" > /dev/null 2>&1 &&
-        merge_json_settings "$SETTINGS_FILE" '{"autoDreamEnabled": true}' "background memory consolidation"; then
-        success "Enabled background memory consolidation"
     fi
 fi
 
