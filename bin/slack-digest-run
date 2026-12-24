@@ -168,7 +168,8 @@ def run_claude(prompt, *, model, budget, timeout, tool, gate):
 
 def parse_stream(output):
     reply, pending, calls = None, {}, []
-    for line in output.splitlines():
+    # splitlines() also breaks at characters that JSON allows inside a string, such as U+2028.
+    for line in output.split("\n"):
         try:
             event = json.loads(line)
         except ValueError:
@@ -519,7 +520,8 @@ def run(now, dry_run=False):
     state = load_state()
     today = f"{now:%Y-%m-%d}"
     catchup = state.get("catchup") != today
-    since = state.get("read_until", now.timestamp()) - OVERLAP
+    again = state.get("search_again_from")
+    since = state.get("read_until", now.timestamp()) - OVERLAP if again is None else again
     if catchup:
         since = min(since, now.timestamp() - CATCHUP)
     since = max(since, now.timestamp() - LONGEST_READ)
@@ -558,8 +560,10 @@ def run(now, dry_run=False):
     seen.update({conversation[-1].key: conversation[-1].ts for conversation in conversations})
     state = {
         "catchup": today,
-        # An incomplete read keeps the old start, so the next run searches the same period again.
-        "read_until": since + OVERLAP if incomplete else now.timestamp(),
+        "read_until": now.timestamp(),
+        # The next run searches an incomplete period again, but only once. A search with more results than
+        # MAX_PAGES holds never completes, and the period would grow with every run.
+        "search_again_from": since if incomplete and (again is None or since < again) else None,
         "seen": recent(seen, now),
         "queued": recent(queued, now),
         "unsent": unsent,

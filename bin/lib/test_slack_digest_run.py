@@ -317,6 +317,60 @@ class SlackDigestTest(unittest.TestCase):
         self.assertEqual(self.note().count("items can be missing"), 1)
         self.assertEqual(self.claude.fetches[2], self.claude.fetches[0])
 
+    def test_two_runs_at_most_search_from_the_same_start(self):
+        def after(when, seconds):
+            return int(when.timestamp() - seconds)
+
+        hours = [NOW + dt.timedelta(hours=n) for n in range(5)]
+        first = after(NOW, script.CATCHUP)
+        # Each row lists which runs stay incomplete, and where each run starts.
+        for incomplete, starts in (
+            ("", [first, *(after(hour, script.OVERLAP) for hour in hours[:4])]),
+            ("0", [first, first, *(after(hour, script.OVERLAP) for hour in hours[1:4])]),
+            ("01", [first, first, *(after(hour, script.OVERLAP) for hour in hours[1:4])]),
+            ("012", [first, first, *(after(hours[n], script.OVERLAP) for n in (1, 1, 3))]),
+            ("01234", [first, first, *(after(hours[n], script.OVERLAP) for n in (1, 1, 3))]),
+        ):
+            with self.subTest(incomplete=incomplete):
+                self.setUp()
+                read = []
+                for n, hour in enumerate(hours):
+                    self.claude.short_fetches = 2 if str(n) in incomplete else 0
+                    before = len(self.claude.fetches)
+                    self.run_at(hour)
+                    read.append(self.claude.fetches[before])
+                self.assertEqual(read, starts)
+
+    def test_a_catch_up_is_searched_again_whatever_the_day_before_left(self):
+        evening = [NOW + dt.timedelta(hours=n) for n in range(3)]
+        morning = [NOW + dt.timedelta(days=1, hours=n) for n in range(3)]
+        start = int(morning[0].timestamp() - script.CATCHUP)
+        for incomplete_evening in ("", "2", "12", "012"):
+            with self.subTest(incomplete_evening=incomplete_evening):
+                self.setUp()
+                for n, when in enumerate(evening):
+                    self.claude.short_fetches = 2 if str(n) in incomplete_evening else 0
+                    self.run_at(when)
+                read = []
+                for incomplete, when in zip((2, 2, 0), morning):
+                    self.claude.short_fetches = incomplete
+                    before = len(self.claude.fetches)
+                    self.run_at(when)
+                    read.append(self.claude.fetches[before])
+                self.assertEqual(read, [start, start, int(morning[1].timestamp() - script.OVERLAP)])
+
+    def test_a_search_that_is_never_read_in_full_does_not_widen_the_catch_up(self):
+        for days in range(3):
+            for hours in range(3):
+                when = NOW + dt.timedelta(days=days, hours=hours)
+                self.claude.short_fetches = 2
+                before = len(self.claude.fetches)
+                self.run_at(when)
+                self.assertGreaterEqual(
+                    self.claude.fetches[before], int(when.timestamp() - script.CATCHUP - script.OVERLAP - 7200)
+                )
+            self.assertIn("items can be missing", self.note(NOW + dt.timedelta(days=days)))
+
     def test_a_search_with_a_changed_input_does_not_count(self):
         since = 1000
         for change in (
@@ -540,6 +594,19 @@ class GateTest(unittest.TestCase):
                 self.assertEqual(
                     caught.exception.calls, [(script.SEND, {}, "sent", False), (script.SEND, {}, "blocked", True)]
                 )
+
+    def test_only_a_newline_ends_a_stream_event(self):
+        for separator in ("", "\u0085", "\u2028", "\u2029"):
+            with self.subTest(separator=ascii(separator)):
+                text = f"a{separator}b"
+                blocks = (
+                    {"type": "tool_use", "id": "1", "name": script.SEARCH, "input": {}},
+                    {"type": "tool_result", "tool_use_id": "1", "content": text},
+                )
+                output = "".join(
+                    json.dumps({"message": {"content": [block]}}, ensure_ascii=False) + "\n" for block in blocks
+                )
+                self.assertEqual(script.parse_stream(output)[1], [(script.SEARCH, {}, text, False)])
 
     def test_claude_gets_only_the_named_tool_and_no_settings(self):
         reply = json.dumps({"type": "result", "result": "done"})
