@@ -16,6 +16,9 @@ position, 1 when an input could not be read, and 2 on a usage error:
   steps     one row per step for the position report: done, stale, missing, or
             next, with the recorded value and why
 
+A rebase in progress is an error, because HEAD is detached until it ends and no
+state file then matches the branch.
+
 The rules apply in this order. The first one that matches decides.
 
  1. Completion: ci-started, veria (skipped, or at HEAD with any outcome), ci
@@ -53,7 +56,11 @@ The rules apply in this order. The first one that matches decides.
     veria entry and leaves the correctness entries where they are. Correctness
     review then reads the fixes, CI pushes them, and Veria review runs once at
     that head.
- 7. review-code is not at HEAD, and either active-stage is review-code with a
+ 7. active-stage is sync-branch, sync-branch is not recorded, and HEAD's history no
+    longer holds the header's sync-from commit: the step stopped after it rewrote
+    the branch, so finish or undo the rewrite. When HEAD still descends from
+    sync-from, nothing was rewritten and the table decides.
+ 8. review-code is not at HEAD, and either active-stage is review-code with a
     review next-action or the runner holds a reviewed result that is not stale:
     matching validation evidence resumes at the commit, a reviewed result that is
     not stale at validation, a run-review next-action whose reviewed result is from
@@ -61,7 +68,7 @@ The rules apply in this order. The first one that matches decides.
     "Address review findings" commit with review-validated-sha as its parent
     resumes at the bookkeeping, and a stale, failed, or interrupted result needs
     inspection.
- 8. Otherwise the position table: the first step in pipeline order that is missing
+ 9. Otherwise the position table: the first step in pipeline order that is missing
     or stale.
 
    Step (state key)                       Done when
@@ -80,6 +87,8 @@ The rules apply in this order. The first one that matches decides.
    Final simplify (final-simplify)        at HEAD
    Correctness review (correctness-review) at HEAD
    Correctness fix review (correctness-fix-review) at HEAD
+   Sync branch (sync-branch)              entry present, or ci-started present, because the PR
+                                          was then already marked ready
    CI (ci-started)                        at HEAD
    Veria review (veria)                   skipped, or at HEAD with any outcome
    Test plan (test-plan)                  at HEAD with any outcome but not-run
@@ -126,6 +135,7 @@ STEPS = [
     ("Final simplify", "final-simplify"),
     ("Correctness review", "correctness-review"),
     ("Correctness fix review", "correctness-fix-review"),
+    ("Sync branch", "sync-branch"),
     ("CI", "ci-started"),
     ("Veria review", "veria"),
     ("Test plan", "test-plan"),
@@ -264,6 +274,9 @@ class Position:
             return "missing", "no plan recorded"
         if key == "implement":
             return ("done", "") if value else ("missing", "not recorded")
+        if key == "sync-branch":
+            # The step runs once, so commits that later steps add do not make it stale.
+            return ("done", "") if value or "ci-started" in self.entries else ("missing", "not recorded")
         if key == "simplify-commit":
             if not value:
                 return "missing", "not recorded"
@@ -402,6 +415,7 @@ class Position:
             or self.correctness()
             or self.ci_repairs()
             or self.veria_step()
+            or self.sync_branch()
             or self.review_substep()
         )
         if decided:
@@ -520,6 +534,11 @@ class Position:
             self.handback.append("verify that the uncommitted edits came from the Veria review step's address pass; when any did not, remove next-action and record nothing, so the position table sends HEAD back through review")
             return self.result("Veria review", "commit", "the dirty tree holds the Veria review step's uncommitted fixes: commit them without pushing, then the bookkeeping")
         return self.result("Veria review", "bookkeeping", "HEAD moved past ci-started while the Veria review step ran, so the step stopped after a fix commit and before its bookkeeping")
+
+    def sync_branch(self):
+        if self.header.get("active-stage") != "sync-branch" or self.entries.get("sync-branch") or not self.facts["sync_rewrote"]:
+            return None
+        return self.result("Sync branch", "finish-or-undo", "the step stopped after it rewrote the branch and before its bookkeeping")
 
     def review_substep(self):
         if self.at_head("review-code"):
@@ -658,10 +677,24 @@ def read_status(process, script):
     return json.loads(stdout)
 
 
+def is_ancestor(root, ancestor, head, name):
+    result = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, head], capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise InputError(f"could not tell whether {name} is an ancestor of HEAD: {result.stderr.strip()}")
+    return result.returncode == 0
+
+
+def rebase_in_progress(root):
+    git_dir = Path(git(root, "rev-parse", "--absolute-git-dir").decode().strip())
+    return any((git_dir / name).exists() for name in ("rebase-merge", "rebase-apply"))
+
+
 def gather(root, after=None):
     state_path = root / ".notes" / "go-state.md"
     state = parse_state(state_path.read_text()) if state_path.exists() else None
     branch = current_branch(root)
+    if state and not branch and rebase_in_progress(root):
+        raise InputError("a rebase is in progress: finish it or run `git rebase --abort`, then run this script again")
     if state and state["header"].get("branch") != branch:
         state = None
     stage = state["header"].get("active-stage") if state else None
@@ -673,7 +706,7 @@ def gather(root, after=None):
             processes["correctness"] = ("correctness-review.py", runner_status(root, "correctness-review.py"))
     head, parents, subject = git(root, "log", "-1", "--no-show-signature", "--format=%H%x00%P%x00%s", "HEAD").decode().rstrip("\n").split("\0", 2)
     status = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", *PATHSPEC)
-    facts = {"state": state, "branch": branch, "head": head, "dirty": bool(status), "resolved": {}, "ci_started_is_ancestor": False}
+    facts = {"state": state, "branch": branch, "head": head, "dirty": bool(status), "resolved": {}, "ci_started_is_ancestor": False, "sync_rewrote": False}
     if state is None:
         return facts
     entries = state["entries"]
@@ -682,10 +715,11 @@ def gather(root, after=None):
     facts["resolved"] = resolve(root, {sha_token(value) for value in entries.values() if re.fullmatch(r"[0-9a-f]{4,40}", sha_token(value))})
     ci_started = facts["resolved"].get(sha_token(entries.get("ci-started")))
     if after is None and resumes_ancestry_stage(state["header"]) and ci_started:
-        ancestry = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ci_started, head], capture_output=True, text=True)
-        if ancestry.returncode not in (0, 1):
-            raise InputError(f"could not tell whether ci-started is an ancestor of HEAD: {ancestry.stderr.strip()}")
-        facts["ci_started_is_ancestor"] = ancestry.returncode == 0
+        facts["ci_started_is_ancestor"] = is_ancestor(root, ci_started, head, "ci-started")
+    if after is None and stage == "sync-branch":
+        token = sha_token(state["header"].get("sync-from"))
+        before = resolve(root, {token})[token] if re.fullmatch(r"[0-9a-f]{4,64}", token) else None
+        facts["sync_rewrote"] = bool(before) and not is_ancestor(root, before, head, "sync-from")
     facts["correctness"] = {"phase": "pending"}
     for name, (script, process) in processes.items():
         facts[name] = read_status(process, script)

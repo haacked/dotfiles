@@ -1,7 +1,7 @@
 ---
 name: sync-branch
 description: Bring the current branch up to date with its base branch and push it. Picks squash, rebase, or merge from the branch's reviewers, commit authors, commit count, and the PRs stacked on it, or takes the strategy as an argument.
-argument-hint: "[squash|rebase|merge]"
+argument-hint: "[squash|rebase|merge] [--abort-on-conflict]"
 model: sonnet
 metadata:
   execution-tier: balanced
@@ -11,12 +11,13 @@ metadata:
 
 Update the current branch with its base branch, then push it. The `squash` and `resolve-conflicts` skills do the history work; this skill picks the strategy, runs them in order, and pushes. It also finds open PRs stacked on the branch (PRs whose base is this branch, and PRs on top of those), because a squash or rebase leaves their branches built on commits the branch no longer has.
 
-`strategy_arg` = the text after `/sync-branch`: `squash`, `rebase`, `merge`, or empty. Any other text: show the accepted values and **stop**.
+`strategy_arg` = the text after `/sync-branch` once an `--abort-on-conflict` flag (if present) is stripped: `squash`, `rebase`, `merge`, or empty. Any other text: show the accepted values and **stop**. `--abort-on-conflict` aborts a rebase or merge that conflicts instead of resolving it, and returns the branch to where it started, for a caller that nobody is watching.
 
 Example invocations:
 
 - `/sync-branch`
 - `/sync-branch merge`
+- `/sync-branch squash --abort-on-conflict`
 
 ## Strategies
 
@@ -70,7 +71,7 @@ Then run Step 1 again. If `ORG` is empty, or the user leaves an account unclassi
 
 The strategy is `strategy_arg` when given, otherwise `STRATEGY`. Before acting, tell the user which strategy runs and why: quote `REASON`, or say the argument chose it. When the argument differs from `STRATEGY`, also state `REASON` so the user sees what the facts say.
 
-If `BEHIND` is `0`, report that the branch already contains `$BASE` and **stop**.
+If `BEHIND` is `0`, report that the branch already contains `$BASE` and **stop**, unless `strategy_arg` is `squash` and `COMMITS` is more than `1`. That squash still runs, after the same questions below.
 
 Ask the user before running any strategy, merge included, when `UNCLEAR` says that `gh` and origin name different repositories, or that the two could not be compared, while `SOURCE` is `pr`. The base then came from a PR that may belong to another repository. Name the base and that PR, ask whether that base is right, and stop unless the user confirms it. An answer to another question in this step, such as a pick of "Rewrite anyway", does not confirm the base.
 
@@ -89,7 +90,7 @@ For merge, report a non-empty `UNCLEAR` and continue, because a merge rewrites n
 
 ### 4. Update the Branch
 
-**squash**: invoke the `squash` skill with `--parent $REF`. If it reports nothing to squash, continue. If it stops for any other reason, report that and **stop**. Then run the rebase below.
+**squash**: save the output of `git rev-parse HEAD`, then invoke the `squash` skill with `--parent $REF`. If it reports nothing to squash, continue. If it stops for any other reason, report that and **stop**. Then run the rebase below.
 
 **rebase**:
 
@@ -103,7 +104,7 @@ git rebase "$REF"
 git merge --no-edit "$REF"
 ```
 
-If the rebase or merge stops on conflicts, invoke the `resolve-conflicts` skill. Then confirm the operation finished and the branch contains the base:
+If the rebase or merge stops on conflicts and `--abort-on-conflict` was given, list the conflicting files with `git diff --name-only --diff-filter=U`, run `git rebase --abort` or `git merge --abort`, undo a squash that ran with `git reset --keep <the saved sha>`, report the files and that nothing was pushed, and **stop**. Without the flag, invoke the `resolve-conflicts` skill. Then confirm the operation finished and the branch contains the base:
 
 ```bash
 ~/.dotfiles/ai/skills/resolve-conflicts/scripts/conflict-status.sh   # first field must be "none"
