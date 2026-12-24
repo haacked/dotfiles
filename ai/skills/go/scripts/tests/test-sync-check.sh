@@ -87,6 +87,18 @@ advance_main() {
     git checkout -q feature
 }
 
+# push_from_clone <branch> <file> -> a bot pushes a commit from another clone.
+push_from_clone() {
+    git clone -q --branch "$1" "$(git remote get-url origin)" ../clone
+    (
+        cd ../clone
+        git config user.name bot
+        git config user.email "bot[bot]@example.com"
+        commit_file "$2"
+        git_quiet push origin "$1"
+    )
+}
+
 squash() {
     git reset -q --soft "$(git merge-base HEAD origin/main)"
     git_quiet commit -m "squashed"
@@ -162,14 +174,7 @@ squash
 git_quiet push --force-with-lease origin feature
 assert_ineligible "one commit on the current base" "already at most one commit"
 # The base moves in another clone, because a push from this one would update origin/main here.
-git clone -q "$(git remote get-url origin)" ../upstream
-(
-    cd ../upstream
-    git config user.name "Me Myself"
-    git config user.email "me@example.com"
-    commit_file base.txt
-    git_quiet push origin main
-)
+push_from_clone main base.txt
 check eligible 7
 assert_eq "one commit behind the base: eligible" true "$(field .eligible)"
 
@@ -182,14 +187,7 @@ assert_eq "squash before the push: pushed" false "$(field .pushed)"
 git_quiet push --force-with-lease origin feature
 check compare origin/main "$before"
 assert_eq "squash after the push: pushed" true "$(field .pushed)"
-git clone -q --branch feature "$(git remote get-url origin)" ../other
-(
-    cd ../other
-    git config user.name bot
-    git config user.email "bot[bot]@example.com"
-    commit_file snapshot.txt
-    git_quiet push origin feature
-)
+push_from_clone feature snapshot.txt
 check compare origin/main "$before"
 assert_eq "bot commit on top of the push: pushed" true "$(field .pushed)"
 assert_eq "bot commit on top of the push: same" true "$(field .same)"
