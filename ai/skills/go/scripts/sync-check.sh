@@ -15,9 +15,10 @@
 #       pushed    origin's copy of the current branch contains HEAD. It is false
 #                 when HEAD is an older commit of <before>, as after a squash
 #                 that stopped between its reset and its commit.
-#       undoable  `git reset --keep <before>` loses nothing: the tree is clean
-#                 and same is true, or every change is staged and the index
-#                 holds <before>'s files.
+#       undoable  `git reset --keep <before>` loses nothing, and a plain push
+#                 works after it. Either the tree is clean and same is true, or
+#                 every change is staged and the index holds <before>'s files.
+#                 <before> contains every commit of origin's copy of the branch.
 #
 # Neither command changes the branch. Exits 1 when an answer could not be computed.
 
@@ -55,7 +56,8 @@ check_facts() {
     fi
     [[ -z "$NOTES" ]] || add_reason "the base branch is uncertain: $NOTES"
     [[ "$BASE" == "$DEFAULT" ]] || add_reason "the branch is stacked on $BASE"
-    # A glob refspec writes the tracking ref even in a single-branch clone.
+    # Without the glob, git can match another ref when origin has no $BASE branch.
+    # With the glob, a missing branch is not an error, so rev-parse checks for the ref.
     if ! git fetch --quiet origin "+refs/heads/${BASE}*:refs/remotes/origin/${BASE}*" 2>/dev/null ||
         ! git rev-parse --verify --quiet "refs/remotes/origin/$BASE" >/dev/null; then
         add_reason "could not fetch $BASE from origin"
@@ -79,10 +81,10 @@ check_facts() {
 }
 
 eligible() {
-    local pr="$1" draft
+    local pr="$1" pr_state
     BASE="" REF="" NOTES="" DEFAULT=""
-    draft=$(GH_PROMPT_DISABLED=1 gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || draft=""
-    case "$draft" in
+    pr_state=$(GH_PROMPT_DISABLED=1 gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || pr_state=""
+    case "$pr_state" in
         "OPEN true") check_facts "$pr" ;;
         "OPEN false") add_reason "the PR is already ready for review" ;;
         "") add_reason "could not read PR #$pr" ;;
@@ -109,10 +111,10 @@ compare() {
     new=$(change "$ref" HEAD) || die "could not diff HEAD against $ref"
     [[ "$old" != "$new" ]] || same=true
     head=$(git rev-parse HEAD)
-    if [[ "$head" == "$before" ]] || ! git merge-base --is-ancestor "$head" "$before"; then
-        remote=$(origin_tip "$branch") || die "could not read origin/$branch"
-        if [[ -n "$remote" ]]; then
-            fetch_if_missing "$remote" "$branch" || die "could not fetch origin/$branch"
+    remote=$(origin_tip "$branch") || die "could not read origin/$branch"
+    if [[ -n "$remote" ]]; then
+        fetch_if_missing "$remote" "$branch" || die "could not fetch origin/$branch"
+        if [[ "$head" == "$before" ]] || ! git merge-base --is-ancestor "$head" "$before"; then
             if git merge-base --is-ancestor "$head" "$remote"; then
                 pushed=true
             elif (($? != 1)); then
@@ -127,6 +129,9 @@ compare() {
         undoable=$same
     elif [[ -z "$unstaged" && "$(git write-tree)" == "$(git rev-parse "$before^{tree}")" ]]; then
         undoable=true
+    fi
+    if [[ -n "$remote" ]] && ! git merge-base --is-ancestor "$remote" "$before"; then
+        undoable=false
     fi
     jq -n --argjson same "$same" --argjson pushed "$pushed" --argjson undoable "$undoable" --arg head "$head" \
         '{same: $same, pushed: $pushed, undoable: $undoable, head: $head}'

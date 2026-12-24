@@ -27,6 +27,7 @@ if [[ "$1 $2" == "pr view" ]]; then
     exit 0
 fi
 if [[ "$1 $2" == "pr list" && " $* " == *" --head "* && " $* " == *" --jq "* ]]; then
+    [[ -z "${STUB_FAIL_PR_BASE:-}" ]] || exit 1
     printf '%s\t%s\t\n' "${STUB_BASE-main}" 7
     exit 0
 fi
@@ -122,6 +123,7 @@ STUB_VIEW="" assert_ineligible "unreadable PR" "could not read PR #7"
 STUB_PR_JSON=$(pr_json 8) assert_ineligible "another PR" "is #8, not #7"
 STUB_REVIEWS_JSON='[{"state":"COMMENTED","user":{"login":"alice","type":"User"}}]' assert_ineligible "human review" "reviews from alice"
 STUB_FAIL=api assert_ineligible "unreadable reviews" "could not read the reviews"
+STUB_FAIL_PR_BASE=1 assert_ineligible "uncertain base" "the base branch is uncertain"
 
 new_repo
 stub_children feature "[$(pr_row 9 child)]"
@@ -152,12 +154,22 @@ git remote set-url origin "${TESTTMP}/missing/acme/origin.git"
 check eligible 7
 assert_eq "unreachable origin: eligible" false "$(field .eligible)"
 assert_contains "unreachable origin: reason" "could not fetch main" "$(field '.reasons | join("; ")')"
+check compare origin/main "$before"
+assert_eq "unreachable origin: compare exit code" 1 "$rc"
 
 new_repo
 squash
 git_quiet push --force-with-lease origin feature
 assert_ineligible "one commit on the current base" "already at most one commit"
-advance_main 's/^2$/two/'
+# The base moves in another clone, because a push from this one would update origin/main here.
+git clone -q "$(git remote get-url origin)" ../upstream
+(
+    cd ../upstream
+    git config user.name "Me Myself"
+    git config user.email "me@example.com"
+    commit_file base.txt
+    git_quiet push origin main
+)
 check eligible 7
 assert_eq "one commit behind the base: eligible" true "$(field .eligible)"
 
@@ -181,6 +193,15 @@ git clone -q --branch feature "$(git remote get-url origin)" ../other
 check compare origin/main "$before"
 assert_eq "bot commit on top of the push: pushed" true "$(field .pushed)"
 assert_eq "bot commit on top of the push: same" true "$(field .same)"
+
+new_repo
+squash
+git_quiet push --force-with-lease origin feature
+git_quiet commit --amend -m "reworded"
+check compare origin/main "$before"
+assert_eq "reworded after the push: same" true "$(field .same)"
+assert_eq "reworded after the push: pushed" false "$(field .pushed)"
+assert_eq "reworded after the push: undoable" false "$(field .undoable)"
 
 new_repo
 sed_commit 's/^22$/twenty-two/' "unpushed fix"
@@ -228,7 +249,8 @@ check compare origin/main "$before"
 assert_eq "another commit: undoable" false "$(field .undoable)"
 
 new_repo
-advance_main '1i\
+advance_main '18s/.*/eighteen/
+1i\
 zero
 '
 squash
