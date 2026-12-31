@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # install.sh - One-liner bootstrap for a fresh Mac.
 #
-# On Linux it installs only the Claude Code setup. A Coder dev box runs it from
-# its own clone on every start. See install_linux.
+# On Linux it runs only install_linux. A Coder dev box runs it from its own
+# clone on every start.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/haacked/dotfiles/main/install.sh | bash
@@ -89,11 +89,12 @@ link_dotfiles_checkout() {
   info "$DOTFILES points at $checkout"
 }
 
-# Installs only the Claude Code setup. script/bootstrap prompts for input and
-# links ~/.gitconfig and ~/.zshrc, which the dev box template owns. It skips MCP
-# registration because `claude mcp add` rewrites ~/.claude.json. Coder rewrites
-# ~/.claude/CLAUDE.md on every start. That write follows a symlink into the
-# repo, so the shared instructions load as a user rule.
+# Installs only the Claude Code setup and the PostHog CLI. script/bootstrap
+# prompts for input and links ~/.gitconfig and ~/.zshrc, which the dev box
+# template owns. It skips MCP registration because `claude mcp add` rewrites
+# ~/.claude.json. Coder rewrites ~/.claude/CLAUDE.md on every start. That
+# write follows a symlink into the repo, so the shared instructions load as a
+# user rule.
 install_linux() {
   local checkout
   checkout=$(cd "$(dirname "${BASH_SOURCE[0]:-}")" && pwd -P)
@@ -101,6 +102,11 @@ install_linux() {
     error "On Linux, run install.sh from a clone of $REPO_HTTPS."
     exit 1
   fi
+
+  # install-hog.sh removes a hog login that a cloned box copied, so it runs
+  # before every step that can stop this script. The dev box is usable without
+  # hog, so a failed download does not fail the start.
+  "$checkout/ai/install-hog.sh" || warn "Could not install hog. Run $checkout/ai/install-hog.sh to retry."
 
   link_dotfiles_checkout "$checkout"
   "$DOTFILES/ai/install-claude.sh" --no-mcp --instructions-as-rule

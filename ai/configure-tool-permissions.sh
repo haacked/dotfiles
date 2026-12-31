@@ -152,7 +152,7 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
   "autoMode": {
     "allow": [
       "$defaults",
-      "Local shell or script processing (jq, python, grep, cut, awk, cat, head, wc) of files that an earlier, already-approved posthog-cli or execute-sql call against production wrote to disk. For example, building a --keep-ids-file from a saved query result. The production read already happened, so reading that local file back is not a new production access."
+      "Local shell or script processing (jq, python, grep, cut, awk, cat, head, wc) of files that an earlier, already-approved posthog-cli, hog, or execute-sql call against production wrote to disk. For example, building a --keep-ids-file from a saved query result. The production read already happened, so reading that local file back is not a new production access."
     ],
     "environment": [
       "$defaults",
@@ -161,7 +161,7 @@ PERMISSIONS_CONFIG=$(cat <<'EOF'
       "**Source control**: The user works in repositories owned by github.com/PostHog and github.com/haacked, often in several during one session. This entry replaces the default Source control entry. It does not clear any content for a public repository.",
       "**Repository visibility**: Mixed. PostHog/posthog, PostHog/posthog.com, the PostHog SDK repositories, and haacked/dotfiles are public. Treat any other repository as public unless the transcript shows that it is private.",
       "**Default / protected branches**: `master` or `main`, whichever the repository uses as its default branch.",
-      "**Org-specific CLIs**: hogli (PostHog's developer CLI), posthog-cli, and sb (the user's session manager)."
+      "**Org-specific CLIs**: hogli (PostHog's developer CLI), posthog-cli, hog (PostHog's CLI on dev boxes), and sb (the user's session manager)."
     ]
   }
 }

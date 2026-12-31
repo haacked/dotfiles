@@ -1,6 +1,6 @@
 ---
 name: metabase-prod-query
-description: Query PostHog production Metabase. Use when the user wants prod data such as counts, distributions, customer-report debugging, or region comparisons. Not for local dev investigations; use the `posthog-db` MCP for those.
+description: Query PostHog production Metabase, from the Mac only. Use for Postgres query plans, the test cluster, shareable Metabase links, or prod data that the PostHog CLI cannot reach. For other prod data, follow the database access rules in the `posthog-context` skill first. Not for local dev investigations; use the `posthog-db` MCP for those.
 argument-hint: "[--region us|eu|both] [<question or SQL>]"
 model: sonnet
 metadata:
@@ -27,6 +27,7 @@ The four underlying commands:
 - **Never run `metabase:cookie`.** That command prints credentials to the terminal/logs. The `query` command reads the cookie internally.
 - **Use `--save PATH` for `query`.** Results can be large; dumping rows into the conversation transcript bloats context and risks leaking customer data. Save to a file, then read just what you need.
 - **Refresh DB IDs every session.** They change when Metabase metadata is rebuilt. Run `metabase:databases` once at the start.
+- **Run this on the Mac only.** `metabase:login` reads the cookies of a local browser, so it cannot log in on a dev box. Never copy the cookie file to another machine. On a dev box, stop and tell the user to run the query from the Mac.
 - **Never use this for local dev.** Local dev uses the `posthog-db` MCP. This skill is prod-only.
 
 ## Steps

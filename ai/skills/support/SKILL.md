@@ -86,6 +86,7 @@ posthog-cli api call --json conversations-tickets-retrieve '{"id":"{ticket_numbe
 posthog-cli api call --json conversations-tickets-messages-retrieve '{"id":"{ticket_number}","limit":50}'
 ```
 
+- On a machine without `posthog-cli`, run the same tools as `HOG_PROJECT_ID=2 hog --host https://us.posthog.com api call <tool> '<json>'`. The variable and `--host` keep a `posthog.json` in the working folder from choosing another project. `hog` has no `--json` flag. Its dev box login is read-only, so the API key advice below does not apply to it.
 - The CLI is already scoped to project 2, so pass the bare ticket number as `id`. The ticket's UUID works too.
 - `conversations-tickets-list` searches the inbox: `search` matches a ticket number exactly, or a customer name or email; it also filters on `status`, `priority`, `tags`, `assignee`, and `sla`.
 - The thread paginates at 50 by default, 200 max. Read `count` and `next` from the envelope and page through long threads. It includes private internal notes, flagged as `is_private`.
@@ -159,7 +160,7 @@ notes_dir=$(echo "$result" | cut -f2)
 - `status` = `found`: Show the directory and `$notes_dir/notes.md` paths. Read and summarize the first ~30 lines. Offer to continue the investigation. A `zendesk` lookup can legitimately land on a `posthog-{number}` directory, which means the ticket was migrated and the notes are already filed under its in-app number.
 - `status` = `new`: Tell the user nothing exists yet and show where it would be created. For a `zendesk` lookup, run the migration check below first: if the number resolves to an in-app ticket, suggest `/support posthog {in_app_number}` so the notes land under the identity the ticket now has. Otherwise suggest `/support {ticket_type} {ticket_number}`.
 
-A `zendesk` number that finds nothing locally may still have been migrated, with no notes taken yet. `posthog-cli api call --json conversations-tickets-list '{"tags":"[\"zendesk/{number}\"]"}'` resolves whether it was, and gives its in-app number to investigate under.
+A `zendesk` number that finds nothing locally may still have been migrated, with no notes taken yet. `posthog-cli api call --json conversations-tickets-list '{"tags":"[\"zendesk/{number}\"]"}'` resolves whether it was, and gives its in-app number to investigate under. Without `posthog-cli`, use the `hog` form in Step 2 of Investigation Mode.
 
 **Do not create directories or files in Find Mode.**
 

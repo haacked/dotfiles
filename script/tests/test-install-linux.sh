@@ -26,7 +26,20 @@ cat >"$STUB_BIN/claude" <<'EOF'
 #!/bin/sh
 echo "$*" >>"$HOME/claude-calls"
 EOF
-chmod +x "$STUB_BIN/uname" "$STUB_BIN/claude"
+# The curl stub writes an installer that creates a fake hog, so no test reaches
+# the network.
+cat >"$STUB_BIN/curl" <<'EOF'
+#!/bin/sh
+[ -z "${CURL_FAILS:-}" ] || exit 22
+while [ "$1" != "-o" ]; do shift; done
+cat >"$2" <<'INSTALLER'
+mkdir -p "$HOG_INSTALL_DIR"
+printf '#!/bin/sh\necho %s\n' "$HOG_VERSION" >"$HOG_INSTALL_DIR/hog"
+chmod +x "$HOG_INSTALL_DIR/hog"
+INSTALLER
+EOF
+write_passthrough_shims "$STUB_BIN"
+chmod +x "$STUB_BIN"/*
 
 fresh_home() { # name
 	local home="${TEST_ROOT}/$1"
@@ -34,8 +47,8 @@ fresh_home() { # name
 	printf '%s\n' "$home"
 }
 
-run_install() { # home
-	HOME="$1" PATH="$STUB_BIN:$PATH" "$INSTALLER" </dev/null >"$1/install.log" 2>&1
+run_install() { # home, [VAR=value...]
+	env -u CODER_WORKSPACE_ID -u XDG_CONFIG_HOME HOME="$1" PATH="$STUB_BIN:$PATH" "${@:2}" "$INSTALLER" </dev/null >"$1/install.log" 2>&1
 }
 
 resolved() { # directory
@@ -80,6 +93,7 @@ test_fresh_install() {
 	check_eq ".claude.json is untouched" "$(cat "$home/.claude.json")" '{"oauthAccount": {"x": 1}}'
 	assert "hooks are configured" json_true '.hooks.PreToolUse | length > 0' "$home/.claude/settings.json"
 	assert "permissions are configured" json_true '.permissions.allow | index("Bash(~/.dotfiles/ai/skills/*)")' "$home/.claude/settings.json"
+	assert "hog is installed" test -x "$home/.local/bin/hog"
 	assert "claude is never called" test ! -e "$home/claude-calls"
 	assert "no ~/.gitconfig is written" test ! -e "$home/.gitconfig"
 	assert "no ~/.zshrc is written" test ! -e "$home/.zshrc"
@@ -115,6 +129,15 @@ test_existing_paths() {
 	check_eq "a user-owned rule file is kept" "$(cat "$home/.claude/rules/dotfiles.md")" "mine"
 }
 
+test_failed_hog_install_warns() {
+	local home
+	home=$(fresh_home no-hog)
+	CURL_FAILS=1 run_install "$home"
+	check_eq "a failed hog install exits 0" "$?" 0
+	assert "a failed hog install prints a warning" grep -q 'Could not install hog' "$home/install.log"
+	assert "a failed hog install keeps the Claude setup" test -L "$home/.claude/rules/dotfiles.md"
+}
+
 test_foreign_dotfiles_dir_is_kept() {
 	local home
 	home=$(fresh_home foreign)
@@ -122,7 +145,11 @@ test_foreign_dotfiles_dir_is_kept() {
 	touch "$home/.dotfiles/marker"
 	printf '#!/bin/sh\ntouch "$HOME/foreign-installer-ran"\n' >"$home/.dotfiles/ai/install-claude.sh"
 	chmod +x "$home/.dotfiles/ai/install-claude.sh"
-	assert_not "a foreign dotfiles directory fails the install" run_install "$home"
+	mkdir -p "$home/.config/hog"
+	echo other >"$home/.config/hog/devbox-workspace-id"
+	echo login >"$home/.config/hog/credentials.json"
+	assert_not "a foreign dotfiles directory fails the install" run_install "$home" CODER_WORKSPACE_ID=this
+	assert "a start that fails still removes a copied hog login" test ! -e "$home/.config/hog/credentials.json"
 	assert "a foreign dotfiles directory is kept" test -e "$home/.dotfiles/marker"
 	assert "a foreign dotfiles directory stops before ~/.claude" test ! -e "$home/.claude"
 	assert "a foreign checkout's installer never runs" test ! -e "$home/foreign-installer-ran"
@@ -133,6 +160,7 @@ test_fresh_install
 test_second_run_changes_nothing
 test_uninstall_removes_the_rule
 test_existing_paths
+test_failed_hog_install_warns
 test_foreign_dotfiles_dir_is_kept
 
 print_results

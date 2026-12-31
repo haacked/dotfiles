@@ -84,7 +84,7 @@ Write as the user in all public-facing content. Don't refer to yourself as an AI
 
 ### posthog/posthog
 
-- **Never use `posthog-db` to investigate production issues.** It does not have prod data, so for prod investigations use the `metabase-prod-query` skill.
+- **Never use `posthog-db` to investigate production issues.** It does not have prod data. For prod investigations, follow the database access rules in the `posthog-context` skill.
 - **Never use socket IP addresses in PostHog services.** They're the load balancer's IP, so use `X-Forwarded-For` (primary), `X-Real-IP` (fallback), or `Forwarded` (RFC 7239).
 
 See the `posthog-context` skill for repo-specific workflow, full database access rules, production architecture notes, and the SDK repository table.
