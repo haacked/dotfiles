@@ -115,6 +115,8 @@ Scripts live in [`bin/`](bin) and are added to `PATH` via `zsh/zshrc.symlink`.
 | [`git-bclean-local`](bin/git-bclean-local) | Delete local branches whose remote tracking branch is gone (post-merge cleanup), removing their worktrees first. |
 | [`git-delete-others`](bin/git-delete-others) | Delete local branches you didn't create and haven't modified; keeps branches matching your configured prefix. |
 | [`git-https-to-ssh`](bin/git-https-to-ssh) | Convert HTTPS remotes to SSH across every repo under a directory (default `~/dev`). |
+| [`git-sign-agent`](bin/git-sign-agent) | SSH agent for Coder devboxes. It signs git commits and tags with the Mac's Secure Enclave key, also while the screen is locked, and refuses every other request, such as an SSH login. `ssh/config` forwards it in place of Secretive. Set the devbox's `POSTHOG_GIT_SIGNING_KEY` Coder secret to that key's `.pub`. |
+| [`git-sign-agent-service.sh`](bin/git-sign-agent-service.sh) | Manage the `git-sign-agent` macOS LaunchAgent (install, start, stop, status, logs). |
 | [`convert-to-blobless.sh`](bin/convert-to-blobless.sh) | Re-clone an existing repo as a `--filter=blob:none` blobless partial clone, preserving local branches. |
 | [`detect-pr.sh`](bin/detect-pr.sh) | Detect a PR from a URL, number, or current branch and emit TSV or JSON. |
 | [`gh-resolve-threads`](bin/gh-resolve-threads) | List and resolve GitHub PR review threads (outdated, all, or by comment ID). |

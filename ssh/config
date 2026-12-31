@@ -25,5 +25,13 @@ Host phils-macbook-pro macbook
 	HostName 100.119.94.39
 	ForwardAgent yes
 
+# Coder devboxes get an agent that signs git commits and tags with the Secure
+# Enclave key and refuses everything else, so commits there sign while the Mac
+# is locked, and a devbox cannot log in anywhere with that key.
+# IdentityAgent picks the agent that ssh forwards. A ForwardAgent path would
+# lose to the `-o ForwardAgent=yes` that Switchboard passes.
+Match host coder.*,*.coder exec "test -S ~/.local/state/git-sign-agent/agent.sock"
+	IdentityAgent ~/.local/state/git-sign-agent/agent.sock
+
 Host *
 	IdentityAgent "/Users/haacked/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
