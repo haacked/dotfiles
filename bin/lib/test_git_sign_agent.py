@@ -39,7 +39,9 @@ class Agent:
         self.sock = root / "state" / "agent.sock"
         env = {k: v for k, v in os.environ.items() if k != "GIT_SIGN_AGENT_INNER"}
         self.command = [str(BIN), "--key", str(self.key), "--socket", str(self.sock)]
-        self.process = subprocess.Popen(self.command, env=env, stderr=subprocess.DEVNULL)
+        self.log = root / "log"
+        with self.log.open("w") as log:
+            self.process = subprocess.Popen(self.command, env=env, stderr=log)
         deadline = time.time() + 10
         while not self.sock.exists():
             assert self.process.poll() is None and time.time() < deadline, "agent did not start"
@@ -184,18 +186,60 @@ def test_a_second_agent_leaves_the_first_in_place(agent):
     assert agent.sign(sshsig()) == SIGN_RESPONSE
 
 
-def test_exits_when_its_ssh_agent_is_gone():
+@pytest.fixture
+def own_agent():
     root = pathlib.Path(tempfile.mkdtemp(prefix="gsa.", dir="/tmp"))
     agent = Agent(root)
+    yield agent
+    agent.process.kill()
+    agent.process.wait()
+    shutil.rmtree(root)
+
+
+def test_exits_when_its_ssh_agent_is_gone(own_agent):
+    # ssh-agent forks the agent and execs git-sign-agent in the parent, so the child is ssh-agent.
+    children = subprocess.run(["pgrep", "-P", str(own_agent.process.pid)], capture_output=True, text=True, check=True)
+    for pid in children.stdout.split():
+        os.kill(int(pid), 9)
+    with pytest.raises((ConnectionError, struct.error)):
+        own_agent.sign(sshsig())
+    assert own_agent.process.wait(timeout=10) == 1
+    assert not own_agent.sock.exists()
+
+
+def test_removes_its_socket_when_stopped(own_agent):
+    own_agent.process.terminate()
+    assert own_agent.process.wait(timeout=10) == 0
+    assert not own_agent.sock.exists()
+
+
+def test_a_failed_start_removes_a_stale_socket(own_agent):
+    own_agent.process.kill()
+    own_agent.process.wait()
+    assert own_agent.sock.exists()
+    own_agent.key.unlink()
+    env = {k: v for k, v in os.environ.items() if k != "GIT_SIGN_AGENT_INNER"}
+    assert subprocess.run(own_agent.command, env=env, capture_output=True, timeout=20).returncode != 0
+    assert not own_agent.sock.exists()
+
+
+def test_signs_again_after_idle_connections_time_out(own_agent):
+    idle = []
     try:
-        # ssh-agent forks the agent and execs git-sign-agent in the parent, so the child is ssh-agent.
-        children = subprocess.run(["pgrep", "-P", str(agent.process.pid)], capture_output=True, text=True, check=True)
-        for pid in children.stdout.split():
-            os.kill(int(pid), 9)
-        with pytest.raises((ConnectionError, struct.error)):
-            agent.sign(sshsig())
-        assert agent.process.wait(timeout=10) == 1
+        for _ in range(100):
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.connect(str(own_agent.sock))
+            idle.append(conn)
+        time.sleep(11)
+        assert own_agent.sign(sshsig()) == SIGN_RESPONSE
     finally:
-        agent.process.kill()
-        agent.process.wait()
-        shutil.rmtree(root)
+        for conn in idle:
+            conn.close()
+
+
+def test_a_flood_of_refusals_writes_few_log_lines(own_agent):
+    for _ in range(500):
+        own_agent.send(b"\x01")
+    own_agent.process.terminate()
+    own_agent.process.wait(timeout=10)
+    assert len(own_agent.log.read_text().splitlines()) < 20

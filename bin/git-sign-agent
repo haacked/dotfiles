@@ -25,11 +25,14 @@ import base64
 import datetime as dt
 import os
 import pathlib
+import signal
 import socket
 import socketserver
 import struct
 import subprocess
 import sys
+import threading
+import time
 
 FAILURE = 5
 REQUEST_IDENTITIES = 11
@@ -40,6 +43,9 @@ EXTENSION = 27
 
 MAX_MESSAGE = 256 * 1024
 UPSTREAM_TIMEOUT = 30
+CLIENT_TIMEOUT = 10
+# launchd starts processes with a soft limit of 256 open files.
+MAX_CLIENTS = 64
 HASH_LENGTHS = {b"sha256": 32, b"sha512": 64}
 SK_PROVIDER = "/usr/lib/ssh-keychain.dylib"
 INNER = "GIT_SIGN_AGENT_INNER"
@@ -51,6 +57,24 @@ class Refused(Exception):
 
 def log(message: str) -> None:
     print(f"{dt.datetime.now().isoformat(timespec='seconds')} {message}", file=sys.stderr, flush=True)
+
+
+class ClientLog:
+    """Writes at most one line a second, so a client cannot fill the disk."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.last = float("-inf")
+        self.skipped = 0
+
+    def write(self, message: str) -> None:
+        with self.lock:
+            if time.monotonic() - self.last < 1:
+                self.skipped += 1
+                return
+            log(f"{message} ({self.skipped} earlier lines skipped)" if self.skipped else message)
+            self.last = time.monotonic()
+            self.skipped = 0
 
 
 def pack_string(value: bytes) -> bytes:
@@ -100,7 +124,8 @@ def check_git_signature_payload(data: bytes) -> None:
         raise Refused("malformed SSHSIG payload")
 
 
-def answer(request: bytes, key_blob: bytes, upstream: str) -> bytes:
+def answer(request: bytes, server: Server) -> bytes:
+    key_blob = server.key_blob
     kind, body = request[0], request[1:]
     if kind == REQUEST_IDENTITIES:
         return bytes([IDENTITIES_ANSWER]) + struct.pack(">I", 1) + pack_string(key_blob) + pack_string(b"git-sign-agent")
@@ -113,9 +138,9 @@ def answer(request: bytes, key_blob: bytes, upstream: str) -> bytes:
         raise Refused("a key this agent does not hold")
     check_git_signature_payload(data)
 
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+    with server.upstream_lock, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(UPSTREAM_TIMEOUT)
-        conn.connect(upstream)
+        conn.connect(server.upstream)
         conn.sendall(pack_string(bytes([SIGN_REQUEST]) + pack_string(key_blob) + pack_string(data) + struct.pack(">I", 0)))
         reply = read_message(conn)
     if not reply or reply[0] != SIGN_RESPONSE:
@@ -127,37 +152,50 @@ class Handler(socketserver.BaseRequestHandler):
     server: Server
 
     def handle(self) -> None:
+        if not self.server.slots.acquire(blocking=False):
+            self.server.client_log.write(f"dropped a connection: {MAX_CLIENTS} are open")
+            return
         try:
+            self.request.settimeout(CLIENT_TIMEOUT)
             while (request := read_message(self.request)) is not None:
                 self.request.sendall(pack_string(self.reply_to(request)))
         except OSError:
-            pass  # The client went away.
+            pass  # The client went away or sent nothing for CLIENT_TIMEOUT seconds.
+        finally:
+            self.server.slots.release()
 
     def reply_to(self, request: bytes) -> bytes:
         try:
-            reply = answer(request, self.server.key_blob, self.server.upstream)
+            reply = answer(request, self.server)
         except Refused as reason:
             # ssh and ssh-add probe for extensions on every connection.
             if request[0] != EXTENSION:
-                log(f"refused: {reason}")
+                self.server.client_log.write(f"refused: {reason}")
         except (ConnectionRefusedError, FileNotFoundError):
             log("ssh-agent is gone, exiting so launchd starts both again")
+            pathlib.Path(self.server.server_address).unlink(missing_ok=True)
             os._exit(1)
         except OSError as error:
-            log(f"ssh-agent did not answer: {error}")
+            self.server.client_log.write(f"ssh-agent did not answer: {error}")
         else:
             if request[0] == SIGN_REQUEST:
-                log("signed a git object")
+                self.server.client_log.write("signed a git object")
             return reply
         return bytes([FAILURE])
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    # macOS refuses a connection when the queue is full, and the default is 5.
+    request_queue_size = 128
 
     def __init__(self, path: str, key_blob: bytes, upstream: str) -> None:
         self.key_blob = key_blob
         self.upstream = upstream
+        # ssh-agent answers one request at a time.
+        self.upstream_lock = threading.Lock()
+        self.slots = threading.BoundedSemaphore(MAX_CLIENTS)
+        self.client_log = ClientLog()
         super().__init__(path, Handler)
 
 
@@ -182,6 +220,15 @@ def main() -> int:
         os.execv("/usr/bin/ssh-agent", ["ssh-agent", sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
     os.umask(0o077)
+    # ssh/config falls back to Secretive when the socket file is missing, so a
+    # start that fails below must not leave a dead one behind.
+    args.socket.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    args.socket.parent.chmod(0o700)
+    if is_answering(args.socket):
+        log(f"another agent already answers at {args.socket}")
+        return 1
+    args.socket.unlink(missing_ok=True)
+
     upstream = os.environ["SSH_AUTH_SOCK"]
     public_key = pathlib.Path(f"{args.key}.pub").read_text()
     provider = ["-S", SK_PROVIDER] if public_key.startswith("sk-") else []
@@ -192,16 +239,13 @@ def main() -> int:
         log(f"{args.key}.pub does not match {args.key}")
         return 1
 
-    args.socket.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    args.socket.parent.chmod(0o700)
-    if is_answering(args.socket):
-        log(f"another agent already answers at {args.socket}")
-        return 1
-    args.socket.unlink(missing_ok=True)
-
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with Server(str(args.socket), base64.b64decode(encoded), upstream) as server:
-        log(f"listening on {args.socket}")
-        server.serve_forever()
+        try:
+            log(f"listening on {args.socket}")
+            server.serve_forever()
+        finally:
+            args.socket.unlink(missing_ok=True)
     return 0
 
 
