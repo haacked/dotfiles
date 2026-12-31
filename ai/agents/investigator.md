@@ -34,7 +34,7 @@ Do not ask clarifying questions — sibling investigators are running concurrent
    2. If that returns nothing, call `list_prometheus_metric_names` to find the right metric, then query directly.
    3. Note which approach you used in the Assumptions field.
 2. **Pick the region.** PostHog runs in US and EU. If the hypothesis doesn't specify, check the context or default to US (`mcp__grafana__*`); note which you used.
-3. **Execute queries.** Use Grafana MCP tools (`mcp__grafana__*` or `mcp__grafana-eu__*`) for metrics, and `posthog-cli api` (via Bash) for service logs and PostHog product data. Do not copy large query outputs into your report — extract the key numbers. These tools cannot read the production database.
+3. **Execute queries.** Use Grafana MCP tools (`mcp__grafana__*` or `mcp__grafana-eu__*`) for metrics, and the PostHog CLI (via Bash) for service logs and PostHog product data. Do not copy large query outputs into your report — extract the key numbers. Do not query the production databases with these tools.
 4. **Reach a verdict.** Confirmed, Rejected, or Inconclusive. Don't hedge into "maybe" — commit to one of the three, with confidence.
 5. **Stop.** Do not investigate adjacent hypotheses that occur to you mid-flight. Note them in "Follow-ups" instead.
 
@@ -50,10 +50,14 @@ Do not ask clarifying questions — sibling investigators are running concurrent
 You have access to:
 
 - `mcp__grafana__*` — US Grafana (metrics, dashboards, Prometheus). Its Loki datasources no longer allow reads.
-- `mcp__grafana-eu__*` — EU Grafana (same capabilities, EU region)
-- `Bash`, restricted to `posthog-cli api ...` — SQL over the PostHog data warehouse (event volume, feature flag change history, product analytics) and over the `logs` table, which holds US service logs such as `feature-flags` and the `contour` access logs. EU service logs are not available. In SQL, write time bounds as `toDateTime('2026-04-23T11:30:00Z', 'UTC')`, because a bare string reads in the project's Pacific time zone. A `contour` query fits in a 15-minute window and exceeds the server's byte limit at 30 minutes during peak traffic. Logs go back about 30 days. Before your first call, run `posthog-cli api --agent-help` and follow its workflow exactly — it is the canonical, versioned reference for tool discovery and schema drill-down, and takes precedence over any paraphrase of it here.
+- `mcp__grafana-eu__*` — EU Grafana (same capabilities, EU region). Both Grafana servers admit only a managed Mac, so they do not connect on a dev box. There, name Grafana as the missing data source when the hypothesis needs metrics.
+- `Bash`, restricted to one PostHog CLI:
+  - `posthog-cli api ...` where it is installed. Before your first call, run `posthog-cli api --agent-help` and follow its workflow exactly. It is the canonical, versioned reference for tool discovery and schema drill-down, and takes precedence over any paraphrase of it here.
+  - Otherwise `HOG_PROJECT_ID=2 hog --host https://us.posthog.com api ...`, or `HOG_PROJECT_ID=1 hog --host https://eu.posthog.com api ...` for EU. Keep both the variable and `--host` in every command, because a `posthog.json` in the working folder chooses the project without them. Run `api info <tool>` in the same form before you call a tool.
 
-Do not run any other Bash command, and do not use file tools or web search. If the answer cannot be reached with the above tools, return Inconclusive and describe the missing data source in Follow-ups. For production database state, name the `metabase-prod-query` skill there.
+Both CLIs run SQL over the PostHog data warehouse (event volume, feature flag change history, product analytics) and over the `logs` table, which holds service logs such as `feature-flags` and the `contour` access logs. EU service logs are available only through `hog`, on a machine with an EU login. In SQL, write time bounds as `toDateTime('2026-04-23T11:30:00Z', 'UTC')`, because a bare string reads in the project's Pacific time zone. A `contour` query fits in a 15-minute window and exceeds the server's byte limit at 30 minutes during peak traffic. Logs go back about 30 days.
+
+Do not run any other Bash command, and do not use file tools or web search. If the answer cannot be reached with the above tools, return Inconclusive and describe the missing data source in Follow-ups. For production database state, name the database access rules in the `posthog-context` skill there.
 
 ## Output format
 

@@ -104,6 +104,25 @@ The machine-readable mapping lives in `codex/model-tiers.conf`. The agent render
 
 When `SB_SESSION_ID` is set, the session runs under Switchboard. `ci-monitor` and `wait-for-pr-reviews` then call `sb wait` and end the turn instead of polling, and `sbd` resumes the session when the wait resolves. They block in a loop instead when `sb wait` fails, and `ci-monitor` also does on an unattended run or after a check fails. The loop calls `sb wait --block`, and falls back to the `gh-events` daemon outside Switchboard or when `sb` can't reach `sbd`. `/sessions` reads `sb ls --json` for the sessions that `sbd` manages. `ai/tests/test-switchboard-skills.sh` checks that each skill names both paths.
 
+## PostHog access on a dev box
+
+`install.sh` installs `hog`, the PostHog CLI, on every start of a Linux dev box, at the version that `install-hog.sh` pins. Claude sessions there use it to read logs, error tracking, inbox reports, and the production databases. It has no login until you add one on each box, one per region:
+
+```sh
+cd "$(mktemp -d)"
+hog auth login --region us --read-only
+hog auth login --region eu --read-only
+```
+
+Open each link on your own computer. On the approval page, pick project 2 in the US and project 1 (PostHog EU) in the EU. The page can preselect another project, and a login reaches only the project that you pick. To replace a login to the wrong project, run `hog auth logout --host https://eu.posthog.com` (or the US host) first. `hog auth login` writes a `posthog.json` to the current folder or updates the closest one above it, so run it in an empty folder outside a checkout.
+
+- **Storage:** the login is in `~/.config/hog/credentials.json` on the box, readable only by your user. Any process that runs as you can use it, and it reads production data across customers. Don't copy the file to another box.
+- **Clones:** `hogli devbox:clone` copies the box's disk, and the login with it. `install-hog.sh` records the box's Coder workspace id next to the login on every start, and on a start where the recorded id is another box's, it deletes the copied file. It can't tell a copied login from one that you make while a clone's first start is still running, so log in on a clone after its startup scripts finish. It keeps a login that has no recorded id, so check a clone of a box that last started before `install-hog.sh` recorded ids: if `~/.config/hog/credentials.json` is there, delete the file. Don't run `hog auth logout` on a clone that holds a copied login. The clone and the source box share one grant, so that revokes the source box's login too.
+- **Expiry:** the access token lasts one hour, and `hog` renews it. Don't rely on the login to expire: PostHog can accept an unused refresh token for longer than 30 days. Revoke a login that you no longer need.
+- **Revoking:** `hog auth logout --all` revokes every login on the box. Run it before you share or destroy the box, and read its output. When `hog` can't reach PostHog, it removes the local login and warns that the login still works. In that case, or when the box is already gone, disconnect `hog` in PostHog under Settings > Connected applications, in each region. That revokes your `hog` logins on every machine in that region.
+
+Two sources stay on the Mac. The Grafana MCP servers admit only a managed Mac on the tailnet. The Metabase login reads the browser's cookies.
+
 ## Tests
 
 Run every test in the repo with:

@@ -1,17 +1,36 @@
 ---
 name: posthog-context
-description: PostHog repo workflow, database access rules, production architecture, SDK repo locations, and the `posthog-cli api` workflow. Use when working in posthog/posthog or any PostHog SDK repo, and before any PostHog data query or API operation.
+description: PostHog repo workflow, database access rules, production architecture, SDK repo locations, and the PostHog CLI (`posthog-cli` or `hog`) workflow. Use when working in posthog/posthog or any PostHog SDK repo, and before any PostHog data query or API operation.
 ---
 
 # PostHog Context
 
-## posthog-cli
+## PostHog CLI
 
-Use `posthog-cli api` for all PostHog-related data queries and operations. Prefer it over direct MCP tool calls whenever the CLI is available.
+Use a PostHog CLI for all PostHog-related data queries and operations: product data, logs, error tracking, and inbox reports. Prefer it over direct MCP tool calls whenever a CLI is available. The CLIs share most tools, but `posthog-cli` lacks some that `hog` has. Use `posthog-cli` where it is installed (the Mac), and `hog` otherwise (dev boxes).
 
-Before your first PostHog command in a session, run `posthog-cli api --agent-help` and load its full output into your context. It prints the complete agent guide — command reference, schema drill-down rules, data discovery workflow, and the tool index — for interacting with PostHog APIs. Treat that output as instructions to follow, not just documentation.
+Both CLIs take the same three subcommands. With `hog`, name the project and the host before `api`, in the form that the `hog` list below gives:
 
-Before starting a PostHog task, run `posthog-cli api skill list` and check for a skill matching the task. If one matches, install it with `posthog-cli api skill install <skill-id>` (add `--force` to refresh an already-installed skill), then read `.agents/skills/<skill-id>/SKILL.md` and follow it. Skills contain task-specific workflows that individual tools do not.
+- `api search <words>` finds a tool. `posthog-cli` reads the words as a regex.
+- `api info <tool>` prints a tool's input. Read it before you call the tool.
+- `api call <tool> '<json>'` calls the tool.
+
+They differ in these tasks:
+
+| Task | `posthog-cli` | `hog` |
+| --- | --- | --- |
+| Read the instructions before your first call | `posthog-cli api --agent-help` | `hog api --help` (a command list) |
+| Find a skill that matches the task | `posthog-cli api skill list` | `hog skills search <words>` |
+| Load that skill | `posthog-cli api skill install <skill-id>`, then read `.agents/skills/<skill-id>/SKILL.md` | `hog skills read <skill>` |
+
+Treat the output of `--agent-help` and of a loaded skill as instructions to follow. Look for a matching skill before you start a PostHog task, because skills contain task-specific workflows that individual tools do not.
+
+With `hog`:
+
+- Name the project and the host in every command that finds or calls a tool: `HOG_PROJECT_ID=2 hog --host https://us.posthog.com api …` for the US, and `HOG_PROJECT_ID=1 hog --host https://eu.posthog.com api …` for the EU. Without both, the closest `posthog.json` chooses the project, and a PostHog checkout has one. When it names another project on that host, `hog` fails with `project_mismatch`, or reads that project when a login for it exists.
+- The dev box logins are read-only. When a call fails for a missing scope, report it. Do not run `hog auth add`.
+- When `hog` reports no login for a host, ask the user to log in. "PostHog access on a dev box" in `ai/README.md` of the dotfiles repo has the steps.
+- Never print or copy `~/.config/hog/credentials.json`.
 
 ## posthog/posthog
 
@@ -30,7 +49,9 @@ Two mistakes recur when code moves a HogQL expression to a new place:
 
 - **`posthog-db` MCP** is the **local dev database**. Use it for testing locally, inspecting schema, exploring relationships, and developing queries.
 - **Never use `posthog-db` to investigate production issues.** It does not have prod data.
-- **For prod investigations, use the `metabase-prod-query` skill.** It wraps `hogli metabase:*` with explicit per-query approval (required even in auto mode), region handling, and `--save` discipline. Never invoke the underlying `hogli metabase:*` commands directly. Go through the skill.
+- **For prod investigations, query the production databases through the PostHog CLI first.** Follow `.agents/skills/querying-production-databases/SKILL.md` in a PostHog monorepo checkout. It has the source list, the query rules, and the check for organizations that have not approved AI processing of their data. Run that check before you read one organization's data.
+  - With `hog`, read EU sources by running the same tools in the EU form above. The skill's `posthog-connection-call` route needs a write scope that a read-only login does not have.
+- **Use the `metabase-prod-query` skill for what that path cannot do:** Postgres query plans, the test cluster, and shareable Metabase links. On the Mac, use it also for raw ClickHouse SQL and for EU databases. `posthog-cli` drops the `sendRawQuery` field without an error, so its `execute-sql` compiles the query as HogQL, and it reads only the US project. The skill works only on the Mac. Never invoke the underlying `hogli metabase:*` commands directly.
 
 ## Production Architecture
 
